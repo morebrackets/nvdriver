@@ -507,7 +507,9 @@ pub trait Engine {
 
     /// Hardware-scrubs (zeroes) a newly allocated user VRAM range (`NV01_MEMORY_LOCAL_USER` `0x40`)
     /// matching stock 580.178.04 scrub-on-free/alloc guarantees (CE `0xC3B5` `LOCAL_FB` memset).
-    fn scrub_video_memory(&mut self, _gpu: u32, _offset: u64, _bytes: u64) {}
+    fn scrub_video_memory(&mut self, _gpu: u32, _offset: u64, _bytes: u64) -> NvStatus {
+        status::OK
+    }
 
     /// Programs the GV100 hardware PCIe P2P Mailbox (`NV50_P2P` `_nv049876rm` ->
     /// `kbusCreateP2PMappingForMailbox` `_nv039348rm` -> `_nv039581rm` ->

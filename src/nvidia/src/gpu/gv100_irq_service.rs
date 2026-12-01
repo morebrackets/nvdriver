@@ -194,7 +194,6 @@ impl StormGuardedServicer {
         }
 
         if (self.active_mask & PMC_BIT_PGRAPH) != 0 {
-            let mut stuck_pgraph = false;
             for _ in 0..64 {
                 let gr_intr = io.read32(PGRAPH_INTR)?;
                 if gr_intr == 0 {
@@ -255,20 +254,6 @@ impl StormGuardedServicer {
                 if (ctl & 1) == 0 {
                     io.write32(PGRAPH_FIFO, ctl | 1)?;
                 }
-                // Check if a non-SW-method bit refused to clear (true stuck PGRAPH source).
-                if other != 0 && (io.read32(PGRAPH_INTR)? & other) == other {
-                    stuck_pgraph = true;
-                    break;
-                }
-            }
-            // If PGRAPH_FIFO was un-stalled after servicing SW methods, a brand-new SW method
-            // may arrive in the ~1 us window right as we check PMC_INTR_0 below. Do NOT treat
-            // newly arrived legitimate SW methods (`PGRAPH_INTR & 0x10`) as a stuck IRQ storm;
-            // re-arming delivers them cleanly on the next interrupt.
-            if stuck_pgraph {
-                self.active_mask &= !PMC_BIT_PGRAPH;
-                self.stuck_mask |= PMC_BIT_PGRAPH;
-                io.write32(PMC_INTR_EN_CLEAR_0, PMC_BIT_PGRAPH)?;
             }
         }
 
@@ -294,10 +279,11 @@ impl StormGuardedServicer {
         }
 
         // Storm breaker: any bit still asserted in NV_PMC_INTR_0 is quarantined out of
-        // active_mask, EXCEPT a newly arrived PGRAPH SW-method trap (`PGRAPH_INTR & 0x10`)
-        // that landed after `PGRAPH_FIFO |= 1` released the previous SW method.
+        // active_mask, EXCEPT a newly arrived PGRAPH SW-method trap (`PGRAPH_INTR == 0x10`)
+        // that landed right before the PMC recheck (whether after a previous SW method or
+        // on a first trap during another engine's IRQ).
         let mut remaining = io.read32(PMC_INTR_0)? & self.active_mask;
-        if (remaining & PMC_BIT_PGRAPH) != 0 && sw_methods_serviced > 0 {
+        if (remaining & PMC_BIT_PGRAPH) != 0 {
             let fresh_gr = io.read32(PGRAPH_INTR)?;
             if fresh_gr == 0x10 {
                 remaining &= !PMC_BIT_PGRAPH;
@@ -475,5 +461,41 @@ mod tests {
         assert_eq!(out.stuck_mask, PMC_BIT_PGRAPH);
         assert_eq!(out.rearmed_mask, 0);
         assert!(!svc.top_half(&mut gpu).unwrap());
+    }
+
+    #[test]
+    fn first_sw_method_arriving_during_pfifo_irq_does_not_quarantine_pgraph() {
+        struct FirstTrapRaceGpu {
+            base: FakeGpu,
+            pgraph_reads: u32,
+        }
+        impl RegisterIo for FirstTrapRaceGpu {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == PGRAPH_INTR {
+                    self.pgraph_reads += 1;
+                    if self.pgraph_reads == 1 {
+                        return Ok(0);
+                    }
+                    self.base.set(PGRAPH_INTR, 0x10);
+                } else if offset == PMC_INTR_0 && self.pgraph_reads >= 1 {
+                    self.base.set(PGRAPH_INTR, 0x10);
+                }
+                self.base.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.base.write32(offset, value)
+            }
+        }
+        let mut gpu = FirstTrapRaceGpu {
+            base: FakeGpu::new(),
+            pgraph_reads: 0,
+        };
+        gpu.base.set(PFIFO_INTR_0, 1);
+
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+        let out = svc.thread_service(&mut gpu).unwrap();
+        assert_eq!(out.sw_methods_serviced, 0);
+        assert_eq!(out.stuck_mask, 0);
+        assert_eq!(out.rearmed_mask, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
     }
 }

@@ -17,9 +17,9 @@ use crate::uvm::interface_abi::{
 use core::ptr;
 use nv_rs_abi::NvStatus;
 
-pub const NV_ERR_IN_USE: NvStatus = NvStatus(0x22);
-pub const NV_ERR_GPU_UUID_NOT_FOUND: NvStatus = NvStatus(0x5d);
-pub const NV_ERR_INVALID_OBJECT_HANDLE: NvStatus = NvStatus(0x2d);
+pub const NV_ERR_IN_USE: NvStatus = NvStatus(0x17);
+pub const NV_ERR_GPU_UUID_NOT_FOUND: NvStatus = NvStatus(0x12);
+pub const NV_ERR_INVALID_OBJECT_HANDLE: NvStatus = NvStatus(0x33);
 pub const NV_ERR_INSUFFICIENT_RESOURCES: NvStatus = NvStatus(0x1a);
 pub const NV_ERR_NOT_SUPPORTED: NvStatus = NvStatus(0x56);
 

@@ -3,6 +3,41 @@ use super::*;
 use crate::gpu::registers::RegisterIo;
 use std::{collections::BTreeMap, format, string::String, vec::Vec};
 
+#[test]
+fn failed_internal_split_preserves_the_unprocessed_reservation() {
+    let first = Region {
+        base: 0,
+        limit: 0x3fff,
+        reserved_bytes: 0x1000,
+        ..Region::default()
+    };
+    let second = Region {
+        base: 0x4000,
+        limit: 0x7fff,
+        ..first
+    };
+    let mut table = RegionTable::<3>::from_regions(&[first, second]).unwrap();
+    assert_eq!(split_internal_regions(&mut table), Err(Error::Capacity));
+    assert_eq!(table.regions()[2], second);
+    let after = table.regions().to_vec();
+    assert_eq!(split_internal_regions(&mut table), Err(Error::Capacity));
+    assert_eq!(table.regions(), after);
+
+    let whole = Region {
+        reserved_bytes: 0x4000,
+        ..first
+    };
+    let mut table = RegionTable::<1>::from_regions(&[whole]).unwrap();
+    split_internal_regions(&mut table).unwrap();
+    assert_eq!(
+        table.regions(),
+        &[Region {
+            internal_heap: true,
+            ..whole
+        }]
+    );
+}
+
 struct Model {
     registers: BTreeMap<u32, u32>,
     trace: Vec<String>,

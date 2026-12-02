@@ -282,7 +282,7 @@ mod tests {
     use super::*;
     #[test]
     fn matrix_specificity_and_scope() {
-        assert_eq!(PRODUCTS.len(), 1129);
+        assert_eq!(PRODUCTS.len(), 1130);
         for p in &PRODUCTS {
             let got =
                 product(p.device, p.subvendor.unwrap_or(0), p.subdevice.unwrap_or(0)).unwrap();
@@ -294,7 +294,19 @@ mod tests {
             product(0x1db5, 0x10de, 0x1249).unwrap().name,
             "Tesla V100-SXM2-32GB"
         );
+        let rtx3050m = product(0x25a2, 0x1028, 0x0b19).unwrap();
+        assert_eq!(rtx3050m.name, "NVIDIA GeForce RTX 3050 Laptop GPU");
+        assert_eq!(rtx3050m.route, Route::BothGsp);
+        assert!(pci_admitted(3, 2, 0x10de, 0x25a2, 0x1028, 0x0b19));
         assert!(product(0xffff, 0, 0).is_none());
+    }
+    #[test]
+    fn tesla_m10_is_listed() {
+        let card = product(0x13bd, 0x10de, 0x1160).expect("Tesla M10 product entry");
+        assert_eq!(card.name, "NVIDIA Tesla M10");
+        assert_eq!(card.route, Route::Proprietary);
+        assert!(product(0x13bd, 0x10de, 0xffff).is_none());
+        assert!(pci_admitted(3, 2, 0x10de, 0x13bd, 0x10de, 0x1160));
     }
     #[test]
     fn blacklist_and_class() {
@@ -313,6 +325,7 @@ mod tests {
             (0, 0x1e04),       // TU102
             (2, 0x20b0),       // GA100
             (0, 0x2204),       // GA102
+            (2, 0x25a2),       // GA107M (RTX 3050 Mobile, 3D controller)
             (0, 0x2684),       // AD102
             (2, 0x2330),       // GH100
             (2, 0x2900),       // GB100

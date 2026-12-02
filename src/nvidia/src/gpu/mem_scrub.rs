@@ -82,7 +82,7 @@ impl MemScrubber {
                 return Ok(seq);
             }
         }
-        Err(NvStatus(0x28)) // NV_ERR_INSUFFICIENT_RESOURCES
+        Err(NvStatus(0x1a)) // NV_ERR_INSUFFICIENT_RESOURCES
     }
 
     /// Encodes the exact GV100+ Copy Engine (`0xc3b5`) pushbuffer method stream to

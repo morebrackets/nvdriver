@@ -1,5 +1,7 @@
 //! Exact 32-byte `NVC365_NOTIFY_BUF_ENTRY` hardware Access Counter Notification Buffer packet
 //! decoder for Volta, Turing, Ampere, Ada, Hopper, and Blackwell (`clc365.h` in NVIDIA 580.178.04).
+use super::fault_packet::FaultPacket;
+use crate::gpu::chip_arch::ArchFamily;
 
 /// Hardware access counter notification entry size (`NVC365_NOTIFY_BUF_SIZE` = 32 bytes = 8 dwords).
 pub const ENTRY_BYTES: usize = 32;
@@ -102,6 +104,13 @@ impl AccessCounterPacket {
             valid,
         }
     }
+
+    /// Computes the graphics subcontext `ve_id` for `family` from `mmu_engine_id`, matching
+    /// `uvm_hal_turing_access_counter_buffer_parse_entry` (`uvm_turing_access_counter_buffer.c:191-196`).
+    #[inline]
+    pub const fn graphics_ve_id(&self, family: ArchFamily) -> Option<u8> {
+        FaultPacket::graphics_ve_id_from_engine(self.mmu_engine_id, family)
+    }
 }
 
 #[cfg(test)]
@@ -137,7 +146,23 @@ mod tests {
         assert_eq!(pkt.counter_value, 256);
         assert_eq!(pkt.peer_id, 3);
         assert_eq!(pkt.mmu_engine_id, 43);
+        assert_eq!(pkt.graphics_ve_id(ArchFamily::Volta), None);
+        assert_eq!(pkt.graphics_ve_id(ArchFamily::Hopper), None);
         assert!(pkt.valid);
+
+        // Turing/Ampere/Volta GR subcontext 3 (engine_id = 64 + 3 = 67)
+        words[7] = (67 << 20) | (1 << 31);
+        let gr_turing = AccessCounterPacket::decode(&words);
+        assert_eq!(gr_turing.graphics_ve_id(ArchFamily::Turing), Some(3));
+        assert_eq!(gr_turing.graphics_ve_id(ArchFamily::Ampere), Some(3));
+        assert_eq!(gr_turing.graphics_ve_id(ArchFamily::Hopper), None);
+
+        // Hopper/Blackwell GR subcontext 12 (engine_id = 384 + 12 = 396)
+        words[7] = (396 << 20) | (1 << 31);
+        let gr_hopper = AccessCounterPacket::decode(&words);
+        assert_eq!(gr_hopper.graphics_ve_id(ArchFamily::Hopper), Some(12));
+        assert_eq!(gr_hopper.graphics_ve_id(ArchFamily::Blackwell1), Some(12));
+        assert_eq!(gr_hopper.graphics_ve_id(ArchFamily::Turing), None);
 
         AccessCounterPacket::clear_valid_raw(&mut words);
         assert!(!AccessCounterPacket::is_valid_raw(&words));

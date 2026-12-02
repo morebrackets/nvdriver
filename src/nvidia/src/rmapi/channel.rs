@@ -599,6 +599,10 @@ pub trait Engine {
     ) -> NvStatus {
         status::OK
     }
+
+    /// Unmaps `[va, va + size)` from the GPU's RM-managed default VA space and flushes the MMU TLB
+    /// (used to roll back partial scatter DMA mappings when a later segment fails).
+    fn unmap_default_vram(&mut self, _gpu: u32, _va: u64, _size: u64) {}
 }
 
 /// Complete owner of RM-scheduled runlist entries (`channel::Table`), passed into
@@ -1345,33 +1349,45 @@ impl<A: RmAlloc> Table<A> {
 
     /// The error notifier of a new channel: `hObjectError` or the group's, looked up as
     /// a Memory object. A handle that names no usable memory leaves the channel without
-    /// a notifier (the original only asserts).
-    fn notifier(resolver: &dyn Resolver, client: u32, handle: u32) -> Option<Notifier> {
+    /// a notifier (the original only asserts), except non-contiguous scattered video memory
+    /// which is explicitly rejected so notifications are never silently dropped.
+    fn notifier(
+        resolver: &dyn Resolver,
+        client: u32,
+        handle: u32,
+    ) -> Result<Option<Notifier>, NvStatus> {
         if handle == 0 {
-            return None;
+            return Ok(None);
         }
-        let memory = resolver.memory(client, handle)?;
+        let Some(memory) = resolver.memory(client, handle) else {
+            return Ok(None);
+        };
         match memory.backing {
             Backing::System {
                 pages,
                 kernel_mapped,
                 ..
-            } => Some(Notifier {
+            } => Ok(Some(Notifier {
                 memory: handle,
                 pages,
                 video: None,
                 size: memory.size,
                 kernel_mapped,
-            }),
-            Backing::Video { offset, .. } => Some(Notifier {
+            })),
+            Backing::Video {
+                offset,
+                scatter_id: 0,
+                ..
+            } => Ok(Some(Notifier {
                 memory: handle,
                 pages: 0,
                 video: Some(offset),
                 size: memory.size,
                 kernel_mapped: false,
-            }),
+            })),
+            Backing::Video { .. } => Err(status::NOT_SUPPORTED),
             // Virtual memory with a kernel-mapped DMA mapping is not established here.
-            _ => None,
+            _ => Ok(None),
         }
     }
 
@@ -1462,7 +1478,7 @@ impl<A: RmAlloc> Table<A> {
             cleanup_rm_group(self, engine);
             return status::INVALID_STATE;
         };
-        let notifier = Self::notifier(
+        let notifier = match Self::notifier(
             resolver,
             request.client,
             if error != 0 {
@@ -1470,7 +1486,13 @@ impl<A: RmAlloc> Table<A> {
             } else {
                 group.error_notifier
             },
-        );
+        ) {
+            Ok(notifier) => notifier,
+            Err(st) => {
+                cleanup_rm_group(self, engine);
+                return st;
+            }
+        };
         // A group that has channels keeps its subcontext mode.
         let members = self.member_count(request.client, group_handle);
         if members != 0 && group.legacy != (share_handle == 0) {
@@ -1611,9 +1633,14 @@ impl<A: RmAlloc> Table<A> {
                 cleanup_rm_group(self, engine);
                 return status::OBJECT_NOT_FOUND;
             };
-            let Backing::Video { offset: base, .. } = memory.backing else {
+            let Backing::Video {
+                offset: base,
+                scatter_id: 0,
+                ..
+            } = memory.backing
+            else {
                 cleanup_rm_group(self, engine);
-                // USERD in system memory is not established.
+                // USERD in system memory or non-contiguous video memory is not supported.
                 return status::NOT_SUPPORTED;
             };
             let Some(addr) = base.checked_add(userd_offset).filter(|_| {

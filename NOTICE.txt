@@ -10,3 +10,6 @@ The Turing GSP-RM boot ucode image in src/nvidia/src/gpu/ucode/ is derived from
 the MIT-licensed open-kernel source at tag 580.178.04 rather than from
 NVIDIA's firmware packages; its copyright and permission notice is in
 licenses/gsp-rm-boot-tu10x-mit.txt and is distributed with the image.
+The Turing SEC2 Booter images and the generic falcon bootloader in the same
+directory come from the same source tag; their notice is in
+licenses/gsp-booter-tu10x-mit.txt.

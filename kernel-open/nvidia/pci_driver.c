@@ -156,7 +156,7 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
         return 0;
     gpu = nv_rs_gpu_owner_state(owner);
     decision = nv_rs_gpu_pm_suspend_begin(gpu, action,
-                                          nv_rs_runtime_engines(), &gpu_id);
+                                          nv_rs_gpu_owner_runtime_active(owner), &gpu_id);
     if (decision < 0)
         return -EIO;
     if (decision == 0) {
@@ -211,7 +211,14 @@ static int nv_rs_pm_do_resume(struct device *dev)
         return -EIO;
     }
     if ((flags & NV_RS_PM_RESUME_RESTART_RUNTIME) && nv_rs_runtime_engines()) {
+        struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
+        if (lease)
+            nv_rs_pci_pm_resume_enter(lease);
         error = nv_rs_gpu_owner_runtime_start(owner);
+        if (lease) {
+            nv_rs_pci_pm_resume_leave(lease);
+            nv_rs_pci_put(lease);
+        }
         if (error) {
             dev_err(dev, "runtime engine bring-up failed on PM resume (%d)\n", error);
             return -EIO;
@@ -279,7 +286,7 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
     if (!owner)
         return 0;
     decision = nv_rs_gpu_pm_runtime_suspend(nv_rs_gpu_owner_state(owner),
-                                            nv_rs_runtime_engines());
+                                            nv_rs_gpu_owner_runtime_active(owner));
     if (decision == -EAGAIN)
         return -EAGAIN;
     if (decision < 0)
@@ -317,7 +324,15 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
         if (nv_rs_gpu_pm_verify_alive(gpu))
             return -EIO;
         if ((flags & NV_RS_PM_RESUME_RESTART_RUNTIME) && nv_rs_runtime_engines()) {
-            if (nv_rs_gpu_owner_runtime_start(owner))
+            struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
+            if (lease)
+                nv_rs_pci_pm_resume_enter(lease);
+            error = nv_rs_gpu_owner_runtime_start(owner);
+            if (lease) {
+                nv_rs_pci_pm_resume_leave(lease);
+                nv_rs_pci_put(lease);
+            }
+            if (error)
                 return -EIO;
         }
     }

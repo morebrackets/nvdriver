@@ -44,7 +44,6 @@ use crate::gpu::{clock_gating, mc_reset, registers::RegisterIo};
 use crate::mmu::engine_discovery::{
     hardware_engine_count, translate, Column, EngineRecord, Selector,
 };
-use core::num::NonZeroU32;
 use nv_rs_abi::NvStatus;
 
 /// Key of the FIFO clock-gating tables and first register of the override range.
@@ -238,13 +237,7 @@ pub struct Inputs<'a> {
     pub overrides: &'a [init::RegisterOverride],
     pub config: Config,
     pub flags: u32,
-    /// A bound the original does not have: reads of register 0x2638 one
-    /// preempt wait may make before the outer error `TIMEOUT_BOUND`.
-    pub max_preempt_polls: NonZeroU32,
 }
-
-/// Outer error when `Inputs::max_preempt_polls` reads did not end a wait.
-pub const TIMEOUT_BOUND: NvStatus = NvStatus(0xffff);
 
 /// Fields the load stores.
 pub struct State<'a> {
@@ -277,8 +270,10 @@ pub trait Services: mc_reset::Services + clock_gating::Services + lpwr::Services
     fn restricted(&mut self, runlist: u32) -> Result<bool, NvStatus>;
     /// _nv049631rm before the two register writes of a submit.
     fn write_combine_flush(&mut self) -> Result<(), NvStatus>;
-    /// _nv037737rm(gpu, the GPU+2110 object, 0, 0) between two polls.
-    fn service_recovery(&mut self) -> Result<(), NvStatus>;
+    /// _nv037737rm(gpu, the GPU+2110 object, 0, 0) between two polls. The
+    /// original's function returns void, so the wait reads no status from
+    /// it and cannot end on one.
+    fn service_recovery(&mut self);
 }
 
 fn runlist_count(records: &[EngineRecord]) -> Result<u32, NvStatus> {
@@ -361,6 +356,12 @@ fn submit<S: Services>(
 }
 
 /// _nv028101rm without a deferred completion: issue and wait.
+///
+/// The wait is _nv028344rm, which the original does not bound by a poll
+/// count: it ends when the runlist's bit of 0x2638 reads clear, or when the
+/// thread timeout record reads 0x65 at line 0x3e1 (exits 0 and 3). The
+/// service _nv037737rm between two polls returns void, so neither its
+/// outcome nor a slow preempt can end the wait early.
 fn preempt<S: Services>(
     services: &mut S,
     inputs: &Inputs<'_>,
@@ -369,7 +370,7 @@ fn preempt<S: Services>(
     restricted(services, &inputs.gpu, runlist)?;
     services.write32(preempt::PREEMPT, 1 << (runlist & 0x1f))?;
     let mask = 1 << (runlist & 0x1f);
-    for _ in 0..inputs.max_preempt_polls.get() {
+    loop {
         if services.read32(preempt::PREEMPT)? & mask == 0 {
             return Ok(NvStatus::OK);
         }
@@ -377,9 +378,8 @@ fn preempt<S: Services>(
             services.log(LOG_RUNLIST, 0x3e3_1000)?;
             return Ok(NvStatus(3));
         }
-        services.service_recovery()?;
+        services.service_recovery();
     }
-    Err(TIMEOUT_BOUND)
 }
 
 /// _nv028181rm(gpu, fifo, timeout, runlist, 0, 0, 0, 0).

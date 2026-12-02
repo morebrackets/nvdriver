@@ -638,24 +638,55 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     }
 
     /// `uvm_api_set_range_group` (`uvm_range_group.c:300`).
-    fn set_range_group(&mut self, block: &[u8]) -> NvStatus {
-        let base = get64(block, 0);
-        let length = get64(block, 8);
-        let group_id = get64(block, 16);
+    ///
+    /// Layout (`uvm_ioctl.h`, `UVM_SET_RANGE_GROUP_PARAMS`):
+    /// - `+0x00`: `rangeGroupId` (`u64`)
+    /// - `+0x08`: `requestedBase` (`u64`)
+    /// - `+0x10`: `length` (`u64`)
+    /// - `+0x18`: `rmStatus` (`NV_STATUS`)
+    fn set_range_group(
+        &mut self,
+        backend: &mut impl Backend,
+        block: &[u8],
+    ) -> Result<NvStatus, Unavailable> {
+        let group_id = get64(block, 0);
+        let base = get64(block, 8);
+        let length = get64(block, 16);
         if range_invalid(base, length, 0x1000) {
-            return status::INVALID_ADDRESS;
+            return Ok(status::INVALID_ADDRESS);
         }
-        if group_id != 0 && !self.range_groups.contains(&group_id) {
-            return status::OBJECT_NOT_FOUND;
-        }
-        // Only managed VA ranges can be placed in a range group; external/semaphore/sked
-        // ranges fail with NV_ERR_INVALID_ADDRESS (uvm_range_group.c:343).
+        let migratable = if group_id == 0 {
+            true
+        } else {
+            let Some(idx) = self.range_groups.iter().position(|id| *id == group_id) else {
+                return Ok(status::OBJECT_NOT_FOUND);
+            };
+            !self.range_group_prevent_migration[idx]
+        };
+        // Only contiguous managed VA ranges can be placed in a range group; external/semaphore/
+        // sked ranges fail with NV_ERR_INVALID_ADDRESS (uvm_range_group.c:343).
         if !self.is_managed_range(base, length) {
-            return status::INVALID_ADDRESS;
+            return Ok(status::INVALID_ADDRESS);
         }
         let end = base + length - 1;
-        if let Err(st) = self.split_managed_span(base, end, |p| p.range_group_id != group_id) {
-            return st;
+        // If the desired range group is not migratable, every overlapping managed range must
+        // already have a preferred location (uvm_range_group.c:330-340).
+        if !migratable {
+            for range in self.ranges.iter().flatten() {
+                if range.start <= end && base <= range.end {
+                    let RangeKind::Managed { policy, .. } = &range.kind else {
+                        return Ok(status::INVALID_ADDRESS);
+                    };
+                    if policy.preferred_location.is_none() {
+                        return Ok(status::INVALID_ADDRESS);
+                    }
+                }
+            }
+        }
+        if let Err(st) =
+            self.split_managed_span(base, end, |p| !migratable || p.range_group_id != group_id)
+        {
+            return Ok(st);
         }
         for range in self.ranges.iter_mut().flatten() {
             if range.start >= base && range.end <= end {
@@ -664,7 +695,61 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 }
             }
         }
-        status::OK
+        // Non-migratable range group: migrate overlapping managed ranges to their preferred
+        // location (`uvm_range_group.c:359-367`).
+        if !migratable {
+            for i in 0..self.ranges.len() {
+                let Some(range) = self.ranges[i] else {
+                    continue;
+                };
+                if range.start < base || range.end > end {
+                    continue;
+                }
+                let RangeKind::Managed { policy, .. } = range.kind else {
+                    continue;
+                };
+                let Some(pref) = policy.preferred_location else {
+                    continue;
+                };
+                let start = range.start;
+                let len = range.end - range.start + 1;
+                let migrated = match pref {
+                    ProcessorId::Gpu(gpu_id) => {
+                        if let Some(token) = self
+                            .gpus
+                            .iter()
+                            .flatten()
+                            .find(|g| g.properties.id == gpu_id)
+                            .and_then(|g| g.va_space)
+                        {
+                            let st = backend.managed_prefetch_gpu(token, start, len)?;
+                            if st != status::OK {
+                                return Ok(st);
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    ProcessorId::Cpu => {
+                        for gpu in self.gpus.iter().flatten() {
+                            if let Some(token) = gpu.va_space {
+                                backend.managed_unmap_gpu(token, start, len)?;
+                            }
+                        }
+                        true
+                    }
+                };
+                if migrated {
+                    if let Some(r) = self.ranges[i].as_mut() {
+                        if let RangeKind::Managed { policy, .. } = &mut r.kind {
+                            policy.last_prefetch = Some(pref);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(status::OK)
     }
 
     fn peer_pair_bit(a: u8, b: u8) -> Option<(usize, u64)> {
@@ -2630,7 +2715,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             ioctl::UVM_UNREGISTER_GPU => self.unregister_gpu(backend, block)?,
             ioctl::UVM_CREATE_RANGE_GROUP => self.create_range_group(block),
             ioctl::UVM_DESTROY_RANGE_GROUP => self.destroy_range_group(block),
-            ioctl::UVM_SET_RANGE_GROUP => self.set_range_group(block),
+            ioctl::UVM_SET_RANGE_GROUP => self.set_range_group(backend, block)?,
             ioctl::UVM_PREVENT_MIGRATION_RANGE_GROUPS => {
                 self.set_range_groups_migration_policy(block, false)
             }

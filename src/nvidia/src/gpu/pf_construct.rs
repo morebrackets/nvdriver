@@ -17,6 +17,7 @@ struct Store {
     value: Value,
 }
 include!("pf_constructor_metadata.rs");
+include!("gp106_pf_metadata.rs");
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Profile {
     pub architecture: u32,
@@ -42,8 +43,10 @@ impl Profile {
     /// selects legacy3 for a physical device. Display IP is literal0 at ctor.
     pub fn from_normal_pci(input: &PciSelection) -> Result<Self, NvStatus> {
         if input.linux_is_virtfn
-            || (input.boot42 >> 24) & 63 != 0x14
-            || (input.boot42 >> 20) & 15 != 0
+            || !matches!(
+                ((input.boot42 >> 24) & 63, (input.boot42 >> 20) & 15),
+                (0x14, 0) | (0x13, 6)
+            )
         {
             return Err(NvStatus::NOT_SUPPORTED);
         }
@@ -59,8 +62,8 @@ impl Profile {
             return Err(NvStatus::NOT_SUPPORTED);
         }
         Ok(Self {
-            architecture: 0x14,
-            implementation: 0,
+            architecture: (input.boot42 >> 24) & 63,
+            implementation: (input.boot42 >> 20) & 15,
             hidrev: 0,
             tegra_type: 0,
             runtime: RuntimeVariant::PfMonolithic,
@@ -123,7 +126,7 @@ fn container<B: Io>(io: &mut B, base: u16, size: u32) -> Result<(), NvStatus> {
     io.store_gpu(base + 0x24, 32, 0)
 }
 /// Caller supplies a retained logical CPU image base, never a dereferenceable
-/// native RM object. Only the recovered GV100 legacy PF profile is supported;
+/// native RM object. Only the recovered GV100 and GP106 legacy PF profiles are supported;
 /// other actual runtime/chip modes explicitly require their own construction.
 pub fn construct<B: Io>(
     io: &mut B,
@@ -131,25 +134,32 @@ pub fn construct<B: Io>(
     profile: Profile,
     identity: &Identity,
 ) -> Result<Outcome, NvStatus> {
-    if profile
-        != (Profile {
+    let metadata = match profile {
+        Profile {
             architecture: 0x14,
             implementation: 0,
             hidrev: 0,
             tegra_type: 0,
             runtime: RuntimeVariant::PfMonolithic,
             display_ip_version: 0,
-        })
-    {
-        return Err(NvStatus::NOT_SUPPORTED);
-    }
+        } => GV100_PF_METADATA,
+        Profile {
+            architecture: 0x13,
+            implementation: 6,
+            hidrev: 0,
+            tegra_type: 0,
+            runtime: RuntimeVariant::PfMonolithic,
+            display_ip_version: 0,
+        } => GP106_PF_METADATA,
+        _ => return Err(NvStatus::NOT_SUPPORTED),
+    };
     base.get()
         .checked_add(GPU_BYTES as u64)
         .ok_or(NvStatus(0x40))?;
     io.zero_gpu()?;
     // Original006647 zeroedroot/flags0 form. Rust retains the parent owner;
     // no native intrusive parent link or original C++ object is required.
-    for entry in GV100_PF_METADATA {
+    for entry in metadata {
         let value = match entry.value {
             Value::Constant(value) => value,
             Value::Gpu(offset) => base.get().checked_add(offset).ok_or(NvStatus(0x40))?,
@@ -243,6 +253,7 @@ mod tests {
             Ok(())
         }
     }
+    include!("gp106_pf_tests.rs");
     #[test]
     fn actual_full_original_constructor_metadata_identity_lists_allocations_match() {
         let profile = Profile::from_normal_pci(&PciSelection {

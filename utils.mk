@@ -119,11 +119,18 @@ ifeq ($(strip $(RUST_BUILD_PRODUCT_FLAGS)),)
 $(error Cannot resolve Rust build-product configuration)
 endif
 RUST_KERNEL_FLAGS += $(RUST_BUILD_PRODUCT_FLAGS)
+RUST_CALL_PADDING_RECEIPT := $(ROOT)/target/build-product/call-padding.txt
+RUST_CALL_PADDING_STATE := $(if $(filter 1,$(NV_RS_KERNEL_CALL_PADDING)),1:$(NV_RS_KERNEL_CALL_PADDING_BYTES),0)
+ifneq ($(strip $(shell cat $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_RECEIPT)) 2>/dev/null)),$(strip $(RUST_CALL_PADDING_STATE)))
+ifneq ($(shell mkdir -p $(call nv_rs_shell_quote,$(dir $(RUST_CALL_PADDING_RECEIPT))) && printf '%s\n' $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_STATE)) > $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_RECEIPT).tmp).$$$$ && mv -f $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_RECEIPT).tmp).$$$$ $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_RECEIPT)) && echo ok),ok)
+$(error Cannot write Rust call-padding receipt $(RUST_CALL_PADDING_RECEIPT))
+endif
+endif
 # Explicit absolute targets work before OUT is assigned by src/nvidia/Makefile.
 # EXTRA_PREREQS preserves the original first prerequisite used by rustc $<.
-# A changed product receipt invalidates every Rust artifact using these cfgs.
+# Changed receipts invalidate every Rust artifact using these cfgs or padding flags.
 NV_RS_PRIOR_DEFAULT_GOAL := $(.DEFAULT_GOAL)
 $(ROOT)/kernel-open/nvidia/libnv_rs_abi.rlib \
 $(ROOT)/kernel-open/nvidia/libnv_rs_core.rlib \
-$(ROOT)/kernel-open/nvidia/libnv_rs_kernel.a: .EXTRA_PREREQS := $(RUST_BUILD_PRODUCT_RECEIPT)
+$(ROOT)/kernel-open/nvidia/libnv_rs_kernel.a: .EXTRA_PREREQS := $(RUST_BUILD_PRODUCT_RECEIPT) $(RUST_CALL_PADDING_RECEIPT)
 .DEFAULT_GOAL := $(NV_RS_PRIOR_DEFAULT_GOAL)

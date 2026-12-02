@@ -1048,7 +1048,7 @@ impl GspContinuationAssembler {
         let remaining = self.expected_len.saturating_sub(self.written);
         let take = chunk.len().min(remaining);
         if self.written + take > out.len() {
-            return Err(NvStatus(0x03)); // NV_ERR_BUFFER_TOO_SMALL
+            return Err(NvStatus(0x02)); // NV_ERR_BUFFER_TOO_SMALL
         }
         out[self.written..self.written + take].copy_from_slice(&chunk[..take]);
         self.written += take;

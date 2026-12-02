@@ -438,14 +438,15 @@ struct Replay<'a> {
     name: &'a str,
 }
 impl<'a> Replay<'a> {
+    fn is_access(token: &str) -> bool {
+        !matches!(token.as_bytes()[0], b'm' | b'a' | b'v' | b'e' | b'D' | b'g')
+    }
     fn new(name: &'a str, events: &'a str) -> Self {
         Self {
             // Mapping, allocation, diagnostic and cleanup markers are fixture events.
             tokens: events
                 .split_whitespace()
-                .filter(|token| {
-                    !matches!(token.as_bytes()[0], b'm' | b'a' | b'v' | b'e' | b'D' | b'g')
-                })
+                .filter(|token| Self::is_access(token))
                 .collect(),
             position: 0,
             name,
@@ -714,5 +715,382 @@ fn reproduce_physical_v100_transcript() {
     std::println!(
         "{matched} transcript accesses equal, {service} service accesses, {gaps:?} lost, {} predicted",
         predicted.len()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// GP106 (chip HAL 0x20, Pascal). Measured with tools/gp106/bar2_setup.py, which
+// runs the same original instructions as the GV100 harness: the only BAR2-path
+// binding that changes is KernelBus+1c0, where 039578 (`return 0`) replaces the
+// GV100 flush-pointer setup 039577.
+// ---------------------------------------------------------------------------
+
+/// The `small` case of the GP106 oracle: 32 MiB visible, 16 MiB hidden, 4 MiB
+/// RM aperture at the measured reservation point. GP106 allocates one page, so
+/// the test page is the first one and `flush_page` is never read.
+fn gp106() -> Inputs {
+    Inputs {
+        visible_limit: 0x3f_ffff,
+        hidden_base: 0x40_0000,
+        hidden_limit: 0x50_0fff,
+        rm_aperture_limit: 0x3f_ffff,
+        reserved_base: 0x7_fffa_0000,
+        default_window: 0x7_fff0_0000,
+        // Ignored with FlushPointer::Absent; 039578 allocates no flush page.
+        flush_page: 0,
+        verify_page: 0x7_fdf7_e000,
+    }
+}
+
+/// The GP106 6 GiB board class: 32 MiB visible, 16 MiB hidden, 16 MiB RM
+/// aperture, default window at framebuffer end - 1 MiB.
+fn gp106_6g() -> Inputs {
+    Inputs {
+        visible_limit: 0x1ff_ffff,
+        hidden_base: 0x200_0000,
+        hidden_limit: 0x200_0fff,
+        rm_aperture_limit: 0xff_ffff,
+        reserved_base: 0x0001_7ffa_0000,
+        default_window: 0x0001_7ff0_0000,
+        flush_page: 0,
+        verify_page: 0x0001_7fdf_e000,
+    }
+}
+
+#[test]
+fn gp106_plan_never_needs_a_flush_page() {
+    let plan = Plan::build(gp106(), FlushPointer::Absent).unwrap();
+    assert_eq!(plan.flush_pointer(), FlushPointer::Absent);
+    assert!(!plan.flush_pointer().present());
+    assert_eq!(plan.flush_pointer_va(), None);
+    // Same page levels as the GV100 `small` plan: the ranges are identical.
+    let gv = Plan::new(small()).unwrap();
+    assert_eq!(gv.flush_pointer_va(), Some(gv.flush_va()));
+    assert_eq!(plan.page_directory(), gv.page_directory());
+    assert_eq!(plan.page_tables(), gv.page_tables());
+    assert_eq!(plan.level_pages(), gv.level_pages());
+    assert_eq!(plan.page_levels_va(), gv.page_levels_va());
+    // The VA limit and the reserved extent are unchanged by the chip.
+    assert_eq!(plan.va_limit(), 0x50_0fff);
+    assert_eq!(plan.reserved_end_offset(), gv.reserved_end_offset());
+    // The flush page is not part of a plan without a flush pointer: an
+    // unaligned or overlapping value is accepted because it is never used.
+    let mut inputs = gp106();
+    inputs.flush_page = 0x1234;
+    assert!(Plan::build(inputs, FlushPointer::Absent).is_ok());
+    assert_eq!(Plan::new(inputs), Err(Error::Layout));
+    let mut inputs = gp106();
+    inputs.flush_page = plan.page_tables();
+    assert!(Plan::build(inputs, FlushPointer::Absent).is_ok());
+    assert_eq!(Plan::new(inputs), Err(Error::Layout));
+    // The test page is still validated.
+    let mut inputs = gp106();
+    inputs.verify_page = plan.page_tables();
+    assert_eq!(
+        Plan::build(inputs, FlushPointer::Absent),
+        Err(Error::Layout)
+    );
+    // A six GiB plan keeps the 16 MiB aperture and the measured window.
+    let six = Plan::build(gp106_6g(), FlushPointer::Absent).unwrap();
+    assert_eq!(six.va_limit(), 0x200_0fff);
+    assert!(six.level_pages() > gv.level_pages());
+    assert_eq!(six.verify_va(), 0);
+}
+
+#[test]
+fn gv100_plan_defaults_to_bus_flush_page() {
+    assert_eq!(
+        Plan::new(v100()).unwrap().flush_pointer(),
+        FlushPointer::Present
+    );
+    assert_eq!(
+        Plan::build(v100(), FlushPointer::Present).unwrap(),
+        Plan::new(v100()).unwrap()
+    );
+}
+
+#[test]
+fn gp106_sequence_skips_the_flush_page_and_flushes_with_the_register() {
+    let plan = Plan::build(gp106(), FlushPointer::Absent).unwrap();
+    let mut model = Model::new(0x7fff0);
+    let mut window = primed(0x7fff0);
+    init_locked(&mut model, &mut window, &plan).unwrap();
+    let trace = model.trace.clone();
+    // Same opening as the GV100 sequence: the default window moves up by 1 MiB.
+    assert_eq!(
+        trace[..4],
+        [
+            "r:1700:7fff0",
+            "w:1700:7fffa",
+            "r:1700:7fffa",
+            "w:1700:7fffa"
+        ]
+    );
+    // No flush page is allocated and no flush page is ever read through BAR2.
+    assert!(!trace.iter().any(|token| token.starts_with("R:3f7")));
+    assert_eq!(
+        trace.iter().filter(|token| token.as_str() == "f").count(),
+        6
+    );
+    // Every flush after a mapping is the register flush; the commit tail that
+    // 039577 implies (flush page + flush + invalidate) does not happen.
+    assert_eq!(
+        trace.iter().filter(|token| *token == "w:70000:1").count(),
+        5
+    );
+    assert_eq!(
+        trace
+            .iter()
+            .filter(|token| *token == "w:100cbc:80000005")
+            .count(),
+        3
+    );
+    // BAR2 accesses in the measured order: no flush-page entry stores.
+    let through_bar2: Vec<&str> = trace
+        .iter()
+        .filter(|token| token.starts_with("R:") || token.starts_with("W:"))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        through_bar2,
+        [
+            "W:3fc000:7fdf7e01",
+            "W:3fc004:0",
+            "W:0:abcdabcd",
+            "W:4:abcdabcd",
+            "W:8:abcdabcd",
+            "W:c:abcdabcd",
+            "R:0:abcdabdd",
+            "R:4:abcdabdd",
+            "R:8:abcdabdd",
+            "R:c:abcdabdd",
+            "W:3fc000:8",
+            "W:3fc004:0"
+        ]
+    );
+    // The test entry is sparse again and the window is back at the default.
+    assert_eq!(model.translate(0), None);
+    assert_eq!(model.entry(plan.entry(0).unwrap()), SPARSE_PTE);
+    assert_eq!(model.word(0x7_fdf7_e000), PATTERN + 0x10);
+    assert_eq!(model.window, 0x7fff0);
+    teardown(&mut model, &mut window, &plan).unwrap();
+    assert_eq!(model.block, 0x407f_ffa1);
+}
+
+#[test]
+fn gp106_polling_and_verify_failures_behave_as_the_original() {
+    let plan = Plan::build(gp106(), FlushPointer::Absent).unwrap();
+    // Bind timeout: the original returns 0x65 and destroys BAR2.
+    let mut model = Model::new(0x7fff0);
+    model.bind = [0x4u32, 0x4, 0x4].into_iter().collect();
+    model.checks = [NvStatus(0x65).0; 3].into_iter().collect();
+    let mut window = primed(0x7fff0);
+    assert_eq!(
+        init_locked(&mut model, &mut window, &plan),
+        Err(Error::Timeout(Wait::Bind))
+    );
+    // Flush timeout after the page levels: the register flush is the one that
+    // times out, and the run stops there.
+    let mut model = Model::new(0x7fff0);
+    model.flush = [1u32, 1].into_iter().collect();
+    model.checks = [NvStatus(0x65).0].into_iter().collect();
+    let mut window = primed(0x7fff0);
+    assert_eq!(
+        init_locked(&mut model, &mut window, &plan),
+        Err(Error::Timeout(Wait::Flush))
+    );
+    // Invalidate queue timeout.
+    let mut model = Model::new(0x7fff0);
+    model.mmu = [0u32].into_iter().collect();
+    model.checks = [NvStatus(0x10).0].into_iter().collect();
+    let mut window = primed(0x7fff0);
+    assert_eq!(
+        init_locked(&mut model, &mut window, &plan),
+        Err(Error::Wait(Wait::InvalidateQueue, NvStatus(0x10)))
+    );
+    // Pattern-test failure: the first BAR2 read is the first test word here,
+    // because there is no flush read in front of it.
+    for (read, check) in [(1, 0), (4, 3)] {
+        let mut model = Model::new(0x7fff0);
+        model.corrupt_bar2_read = read;
+        let mut window = primed(0x7fff0);
+        assert_eq!(
+            init_locked(&mut model, &mut window, &plan),
+            Err(Error::Verify(Check::PraminToBar2(check)))
+        );
+        assert_eq!(model.translate(0), None);
+    }
+    let mut model = Model::new(0x7fff0);
+    model.cache_status = Some(NvStatus(0x55));
+    let mut window = primed(0x7fff0);
+    assert_eq!(
+        init_locked(&mut model, &mut window, &plan),
+        Err(Error::Cache(NvStatus(0x55)))
+    );
+}
+
+/// Every GP106 oracle row must replay with no event left over.
+#[test]
+#[ignore = "requires the GP106 BAR2 setup oracle from tools/gp106/bar2_setup.py"]
+fn compare_original_gp106_bar2_setup() {
+    let value = std::env::var_os("NV_RS_GP106_BAR2_ORACLE")
+        .unwrap_or_else(|| "target/gp106-bar2/original-bar2-setup.txt".into());
+    let path = std::path::PathBuf::from(value);
+    // Cargo runs the test with the package directory as the working directory.
+    let path = if path.is_absolute() || path.exists() {
+        path
+    } else {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(path)
+    };
+    let fixture = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    let (mut count, mut complete, mut stopped, mut accesses) = (0, 0, 0, 0usize);
+    for line in fixture.lines() {
+        let fields: Vec<&str> = line.split(';').collect();
+        let [name, inputs, status, layout, events] = fields.as_slice() else {
+            panic!("malformed GP106 BAR2 setup oracle");
+        };
+        let words = |text: &str| -> Vec<u64> {
+            text.split_whitespace()
+                .map(|word| u64::from_str_radix(word, 16).unwrap())
+                .collect()
+        };
+        let status = u32::from_str_radix(status, 16).unwrap();
+        count += 1;
+        if *name == "teardown" {
+            let mut replay = Replay::new(name, events);
+            unbind(&mut replay).unwrap();
+            assert_eq!(status, 0, "{line}");
+            assert!(replay.done(), "{line}");
+            assert_eq!(replay.tokens.len(), 3);
+            complete += 1;
+            continue;
+        }
+        let [reserved_base, megabytes, visible_limit, hidden_base, hidden_limit, rm_aperture_limit, register, cache, flush_page, verify_page] =
+            words(inputs)[..]
+        else {
+            panic!("malformed GP106 BAR2 setup oracle");
+        };
+        let plan = Plan::build(
+            Inputs {
+                visible_limit,
+                hidden_base,
+                hidden_limit,
+                rm_aperture_limit,
+                reserved_base,
+                default_window: (megabytes << 20) - 0x10_0000,
+                flush_page,
+                verify_page,
+            },
+            FlushPointer::Absent,
+        )
+        .unwrap_or_else(|error| panic!("{name} {inputs}: {error:?}"));
+        assert_eq!(
+            words(layout),
+            [
+                plan.directory_offset(),
+                plan.table_offset(),
+                plan.reserved_end_offset(),
+                plan.instance_block(),
+                plan.page_directory(),
+                plan.page_tables(),
+                plan.va_limit(),
+                u64::from(plan.directory_count()),
+                u64::from(plan.table_count()),
+            ],
+            "{name} {inputs}"
+        );
+        // The one fixture mapping below the page levels is the test page.
+        let chosen: Vec<&str> = events
+            .split_whitespace()
+            .filter(|token| token.starts_with("v:"))
+            .collect();
+        let policy = [
+            format!(
+                "v:{:x}:{:x}",
+                plan.page_levels_va(),
+                plan.level_pages() * 0x1000
+            ),
+            format!("v:{:x}:1000", plan.verify_va()),
+        ];
+        let mut window = pramin::Window::new();
+        if cache != 0 {
+            window.observe_window(register as u32).unwrap();
+        }
+        let mut replay = Replay::new(name, events);
+        let outcome = init_locked(&mut replay, &mut window, &plan);
+        accesses += replay.position;
+        let mut position = 0;
+        let mut markers_in_prefix = 0;
+        for token in events.split_whitespace() {
+            if position == replay.position {
+                break;
+            }
+            markers_in_prefix += usize::from(token.starts_with("v:"));
+            position += usize::from(Replay::is_access(token));
+        }
+        let (recorded_markers, replayed_markers) = match outcome {
+            Err(Error::Timeout(Wait::Bind)) => (0, 0),
+            Err(Error::Timeout(Wait::Flush) | Error::Wait(_, _)) => {
+                // GP106's first BAR2 store starts the verification mapping.
+                let wrote_verify_pte = replay.tokens[..replay.position]
+                    .iter()
+                    .any(|token| token.starts_with("W:"));
+                (2, 1 + usize::from(wrote_verify_pte))
+            }
+            _ => (2, 2),
+        };
+        assert_eq!(
+            chosen.as_slice(),
+            &policy[..recorded_markers],
+            "{name} {inputs}"
+        );
+        assert_eq!(markers_in_prefix, replayed_markers, "{name} {inputs}");
+        match outcome {
+            Ok(()) => {
+                assert_eq!(status, 0, "{name} {inputs}");
+                assert!(replay.done(), "{name} {inputs}");
+                complete += 1;
+            }
+            Err(Error::Verify(_)) => {
+                assert_eq!(status, 0x72, "{name} {inputs}");
+                assert!(replay.done(), "{name} {inputs}");
+                complete += 1;
+            }
+            Err(Error::Timeout(Wait::Bind)) => {
+                assert_eq!(status, 0x65, "{name} {inputs}");
+                assert!(replay.done() && events.contains(" D"), "{name} {inputs}");
+                stopped += 1;
+            }
+            Err(Error::Timeout(Wait::Flush)) => {
+                // The native flush logs its timeout and InitLocked continues
+                // to success. The Rust executor returns at the failing poll.
+                assert_eq!(status, 0, "{name} {inputs}");
+                assert!(replay.last().starts_with("r:70000:"), "{name} {inputs}");
+                assert_eq!(replay.tokens[replay.position - 2], "tc:2a3:65");
+                stopped += 1;
+            }
+            Err(Error::Wait(wait, code)) => {
+                // InitLocked continues after the native invalidate diagnostic
+                // in these rows. Compare the poll's status and the final OK.
+                assert_eq!(status, 0, "{name} {inputs}");
+                assert_eq!(
+                    replay.last(),
+                    format!("tc:{:x}:{:x}", wait.line(), code.0),
+                    "{name} {inputs}"
+                );
+                stopped += 1;
+            }
+            Err(error) => panic!("{name} {inputs}: {error:?}"),
+        }
+    }
+    assert!(
+        count >= 110 && complete >= 90 && stopped >= 10,
+        "{count} {complete} {stopped}"
+    );
+    std::println!(
+        "{count} GP106 cases, {complete} complete, {stopped} stopped early, {accesses} accesses"
     );
 }

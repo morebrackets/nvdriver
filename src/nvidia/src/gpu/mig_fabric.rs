@@ -86,7 +86,7 @@ impl MigManager {
             start = start.saturating_add(width);
         }
         if chosen_mask == 0 {
-            return Err(NvStatus(0x28)); // NV_ERR_INSUFFICIENT_RESOURCES
+            return Err(NvStatus(0x1a)); // NV_ERR_INSUFFICIENT_RESOURCES
         }
 
         for (slot, entry) in self.instances.iter_mut().enumerate() {
@@ -102,7 +102,7 @@ impl MigManager {
                 return Ok(swizz_id);
             }
         }
-        Err(NvStatus(0x28))
+        Err(NvStatus(0x1a))
     }
 
     /// Destroys a MIG GPU Instance and frees its slices.
@@ -111,7 +111,7 @@ impl MigManager {
             if let Some(gi) = *entry {
                 if gi.swizz_id == swizz_id {
                     if gi.active_ci_mask != 0 {
-                        return NvStatus(0x59); // NV_ERR_STATE_IN_USE
+                        return NvStatus(0x63); // NV_ERR_STATE_IN_USE
                     }
                     self.used_slice_mask &= !gi.slice_mask;
                     *entry = None;
@@ -132,7 +132,7 @@ impl MigManager {
                 if gi.swizz_id == swizz_id {
                     let bit = 1u8 << ci_id;
                     if (gi.active_ci_mask & bit) != 0 {
-                        return NvStatus(0x59);
+                        return NvStatus(0x63);
                     }
                     gi.active_ci_mask |= bit;
                     return NvStatus::OK;
@@ -199,7 +199,7 @@ impl FabricImexState {
                 return NvStatus::OK;
             }
         }
-        NvStatus(0x28)
+        NvStatus(0x1a)
     }
 
     pub fn lookup_imex_handle(&self, handle: u64) -> Option<ImexExport> {
@@ -230,11 +230,11 @@ mod tests {
         assert_eq!(mig.used_slice_mask, 0xff);
         assert_eq!(
             mig.create_gpu_instance(MigProfile::OneG),
-            Err(NvStatus(0x28))
+            Err(NvStatus(0x1a))
         );
 
         assert_eq!(mig.create_compute_instance(gi1, 0), NvStatus::OK);
-        assert_eq!(mig.destroy_gpu_instance(gi1), NvStatus(0x59)); // CI still active
+        assert_eq!(mig.destroy_gpu_instance(gi1), NvStatus(0x63)); // CI still active
         assert_eq!(mig.destroy_gpu_instance(gi2), NvStatus::OK);
         assert_eq!(mig.used_slice_mask, 0x0f);
 

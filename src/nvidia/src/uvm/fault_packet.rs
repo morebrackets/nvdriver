@@ -128,24 +128,38 @@ impl FaultPacket {
         }
     }
 
-    /// Computes the graphics subcontext `ve_id` for `family` (`uvm_hal_*_fault_buffer_get_ve_id`).
+    /// Computes the graphics subcontext `ve_id` for `family` from a raw `mmu_engine_id`
+    /// (`uvm_hal_*_fault_buffer_get_ve_id`).
     ///
-    /// On Hopper and Blackwell, `NV_PFAULT_MMU_ENG_ID_GRAPHICS = 384 (0x180)` (`gh100/dev_fault.h`);
-    /// on Volta/Turing/Ampere/Ada, `NV_PFAULT_MMU_ENG_ID_GRAPHICS = 0`.
-    pub const fn graphics_ve_id(&self, family: ArchFamily) -> Option<u8> {
+    /// - Hopper/Blackwell (`gh100/dev_fault.h`, `gb100/dev_fault.h`): `NV_PFAULT_MMU_ENG_ID_GRAPHICS = 384 (0x180)`
+    /// - Volta/Turing/Ampere/Ada (`gv100/dev_fault.h`, `tu102/dev_fault.h`, `ga100/dev_fault.h`, `uvm_hal.c`):
+    ///   `NV_PFAULT_MMU_ENG_ID_GRAPHICS = 64 (0x40)`
+    /// - Maxwell/Pascal: no graphics subcontexts (`None`).
+    pub const fn graphics_ve_id_from_engine(engine_id: u16, family: ArchFamily) -> Option<u8> {
         let base: u16 = match family {
             ArchFamily::Hopper
             | ArchFamily::Blackwell1
             | ArchFamily::Blackwell2
             | ArchFamily::Rubin => 384,
-            ArchFamily::Volta | ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada => 0,
+            ArchFamily::Volta | ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada => 64,
             ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => return None,
         };
-        if self.engine_id >= base && (self.engine_id - base) < 64 {
-            Some((self.engine_id - base) as u8)
+        if engine_id >= base && (engine_id - base) < 64 {
+            Some((engine_id - base) as u8)
         } else {
             None
         }
+    }
+
+    /// Computes the graphics subcontext `ve_id` for `family` (`uvm_hal_*_fault_buffer_get_ve_id`).
+    ///
+    /// Only GPC clients (`ClientType::Gpc`) can generate graphics subcontext faults; HUB clients
+    /// (including Blackwell `HUB_HOST`/`HUB_ESC*`, which may carry `engine_id >= 384`) return `None`.
+    pub const fn graphics_ve_id(&self, family: ArchFamily) -> Option<u8> {
+        if !matches!(self.client_type, ClientType::Gpc) {
+            return None;
+        }
+        Self::graphics_ve_id_from_engine(self.engine_id, family)
     }
 }
 
@@ -195,5 +209,57 @@ mod tests {
 
         FaultPacket::clear_valid_raw(&mut words);
         assert!(!FaultPacket::is_valid_raw(&words));
+    }
+
+    #[test]
+    fn volta_through_ada_use_graphics_engine_base_64_and_reject_hub_clients() {
+        let mut words = [0u32; 8];
+        // GPC client_type=0, valid=1
+        words[7] = 1 << 31;
+
+        // Volta/Turing/Ampere/Ada: NV_PFAULT_MMU_ENG_ID_GRAPHICS = 64..=127
+        for family in [
+            ArchFamily::Volta,
+            ArchFamily::Turing,
+            ArchFamily::Ampere,
+            ArchFamily::Ada,
+        ] {
+            // Non-GR engine IDs below 64 (e.g. 0, BAR1=4, CE0=15) must NOT decode as GR ve_id
+            for non_gr in [0u32, 4, 15, 63, 128, 384] {
+                words[6] = non_gr;
+                let pkt = FaultPacket::decode(&words);
+                assert_eq!(pkt.graphics_ve_id(family), None, "{family:?} eng={non_gr}");
+            }
+            // Valid GR subcontext range 64..=127 -> ve_id 0..=63
+            for (eng, expected) in [(64u32, 0u8), (69, 5), (127, 63)] {
+                words[6] = eng;
+                let pkt = FaultPacket::decode(&words);
+                assert_eq!(
+                    pkt.graphics_ve_id(family),
+                    Some(expected),
+                    "{family:?} eng={eng}"
+                );
+            }
+        }
+
+        // HUB client (bit 20 set) must never report a graphics ve_id, even with engine_id >= 384
+        // (e.g. Blackwell HUB_HOST / HUB_ESC* faults).
+        words[6] = 384;
+        words[7] = (1 << 20) | (1 << 31);
+        let hub_pkt = FaultPacket::decode(&words);
+        assert_eq!(hub_pkt.client_type, ClientType::Hub);
+        assert_eq!(hub_pkt.graphics_ve_id(ArchFamily::Blackwell1), None);
+        assert_eq!(hub_pkt.graphics_ve_id(ArchFamily::Hopper), None);
+
+        words[6] = 64;
+        let hub_volta = FaultPacket::decode(&words);
+        assert_eq!(hub_volta.graphics_ve_id(ArchFamily::Volta), None);
+
+        // Maxwell and Pascal have no graphics subcontexts.
+        words[7] = 1 << 31;
+        words[6] = 64;
+        let pkt = FaultPacket::decode(&words);
+        assert_eq!(pkt.graphics_ve_id(ArchFamily::Maxwell2), None);
+        assert_eq!(pkt.graphics_ve_id(ArchFamily::Pascal), None);
     }
 }

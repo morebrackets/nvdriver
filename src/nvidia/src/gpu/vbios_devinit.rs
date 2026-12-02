@@ -850,7 +850,7 @@ pub fn parse_inforom_ecc(raw: &[u8]) -> Result<InfoRomEcc, NvStatus> {
             ]);
             (sbe, dbe)
         }
-        _ => return Err(NvStatus(0x31)), // NV_ERR_NOT_SUPPORTED
+        _ => return Err(NvStatus(0x56)), // NV_ERR_NOT_SUPPORTED
     };
     Ok(InfoRomEcc {
         header,
@@ -892,7 +892,7 @@ pub fn parse_inforom_pbl(raw: &[u8]) -> Result<InfoRomPbl, NvStatus> {
         (2, 0) => 128u16,
         (2, 1) => 40u16,
         (3, 0) => 128u16,
-        _ => return Err(NvStatus(0x31)),
+        _ => return Err(NvStatus(0x56)),
     };
     let page_size_log2 = raw[8];
     let retired_count = raw[9];

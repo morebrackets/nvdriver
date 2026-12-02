@@ -4,8 +4,10 @@
 //!
 //! Layout and top-down WPR2 address math are verified directly against
 //! `nv-kernel.o_binary` (580.178.04):
-//! - `_nv041392rm` (`kgspInitWprMeta_TU102`: Turing / Ampere / Ada)
-//! - `_nv041391rm` (`kgspInitWprMeta_GH100`: Hopper / Blackwell)
+//! - `_nv041392rm` = `kgspPopulateWprMeta_TU102` (`arch/turing/kernel_gsp_tu102.c`),
+//!   Turing / Ampere / Ada
+//! - `_nv041391rm` = `kgspPopulateWprMeta_GH100` (`arch/hopper/kernel_gsp_gh100.c`),
+//!   Hopper / Blackwell
 
 use nv_rs_abi::NvStatus;
 
@@ -1724,10 +1726,11 @@ impl GspFirmwareChipFamily {
     }
 }
 
-/// BAR0 registers used by `kgspBootstrapRiscvOSEarly` / `kgspBootstrap` across
-/// Turing (`TU10x`), Ampere (`GA100`/`GA10x`), Ada (`AD10x`), Hopper (`GH100`),
-/// and Blackwell (`GB10x`/`GB20x`), verified in `_nv041407rm`, `_nv041420rm`,
-/// `_nv041253rm`, `_nv041223rm`, `_nv041222rm`, and `_nv013979rm` `[A]`.
+/// BAR0 registers used by the GSP-RM bootstrap (`kgspBootstrap_HAL`, dispatching to
+/// `kgspBootstrap_TU102` / `kgspBootstrap_GH100`) across Turing (`TU10x`), Ampere
+/// (`GA100`/`GA10x`), Ada (`AD10x`), Hopper (`GH100`), and Blackwell (`GB10x`/`GB20x`),
+/// verified in `_nv041407rm`, `_nv041420rm`, `_nv041253rm`, `_nv041223rm`, `_nv041222rm`,
+/// and `_nv013979rm` `[A]`.
 pub mod riscv_reg {
     pub const NV_PGSP_FALCON_MAILBOX0: u32 = 0x0011_0040;
     pub const NV_PGSP_FALCON_MAILBOX1: u32 = 0x0011_0044;

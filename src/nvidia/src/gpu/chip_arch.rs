@@ -203,7 +203,7 @@ pub fn profile_for(boot42_arch: u32, boot42_impl: u32) -> Option<ChipProfile> {
             (ArchFamily::Volta, _) => (0xc3c0, 0xc397, 0xc36f, 0xc3b5),
             (ArchFamily::Turing, _) => (0xc5c0, 0xc597, 0xc46f, 0xc5b5),
             (ArchFamily::Ampere, 0) => (0xc6c0, 0xc697, 0xc56f, 0xc6b5),
-            (ArchFamily::Ampere, _) => (0xc7c0, 0xc797, 0xc56f, 0xc6b5),
+            (ArchFamily::Ampere, _) => (0xc7c0, 0xc797, 0xc56f, 0xc7b5),
             (ArchFamily::Ada, _) => (0xc9c0, 0xc997, 0xc56f, 0xc7b5),
             (ArchFamily::Hopper, _) => (0xcbc0, 0xcb97, 0xc86f, 0xc8b5),
             (ArchFamily::Blackwell1, _) => (0xcdc0, 0xcd97, 0xc96f, 0xc9b5),
@@ -213,10 +213,8 @@ pub fn profile_for(boot42_arch: u32, boot42_impl: u32) -> Option<ChipProfile> {
     let usermode_class = match family {
         ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => None,
         ArchFamily::Volta => Some(0xc361),
-        ArchFamily::Turing => Some(0xc461),
-        ArchFamily::Ampere
-        | ArchFamily::Ada
-        | ArchFamily::Hopper
+        ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada => Some(0xc461),
+        ArchFamily::Hopper
         | ArchFamily::Blackwell1
         | ArchFamily::Blackwell2
         | ArchFamily::Rubin => Some(0xc661),
@@ -456,6 +454,21 @@ mod tests {
             profile_for(0x18, 0x0).unwrap().gsp_firmware,
             Some("gsp_ga10x.bin")
         );
+        // GA100 uses AMPERE_DMA_COPY_A (0xc6b5); GA10x (including GA107 / RTX 3050 Mobile)
+        // and AD10x use AMPERE_DMA_COPY_B (0xc7b5) and TURING_USERMODE_A (0xc461).
+        let ga100 = profile_for(0x17, 0x0).unwrap();
+        assert_eq!(ga100.copy_engine_class, 0xc6b5);
+        assert_eq!(ga100.usermode_class, Some(0xc461));
+        let ga107 = profile_for(0x17, 0x7).unwrap();
+        assert_eq!(ga107.compute_class, 0xc7c0);
+        assert_eq!(ga107.channel_class, 0xc56f);
+        assert_eq!(ga107.copy_engine_class, 0xc7b5);
+        assert_eq!(ga107.usermode_class, Some(0xc461));
+        assert_eq!(ga107.gsp_firmware, Some("gsp_ga10x.bin"));
+        let ad107 = profile_for(0x19, 0x7).unwrap();
+        assert_eq!(ad107.copy_engine_class, 0xc7b5);
+        assert_eq!(ad107.usermode_class, Some(0xc461));
+        assert_eq!(profile_for(0x18, 0x0).unwrap().usermode_class, Some(0xc661));
     }
 
     #[test]

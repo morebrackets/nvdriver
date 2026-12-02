@@ -63,7 +63,7 @@ impl SriovVgpuManager {
         }
         if vram_size == 0 || self.next_vram_offset.saturating_add(vram_size) > self.total_vram_bytes
         {
-            return Err(NvStatus(0x28)); // NV_ERR_INSUFFICIENT_RESOURCES
+            return Err(NvStatus(0x1a)); // NV_ERR_INSUFFICIENT_RESOURCES
         }
         for (idx, slot) in self.vfs.iter_mut().enumerate() {
             if slot.is_none() {
@@ -80,7 +80,7 @@ impl SriovVgpuManager {
                 return Ok(gfid);
             }
         }
-        Err(NvStatus(0x28))
+        Err(NvStatus(0x1a))
     }
 
     /// Enables or disables live-migration sysmem/VRAM dirty-page tracking for `gfid`.

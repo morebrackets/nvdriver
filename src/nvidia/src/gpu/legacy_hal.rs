@@ -16,6 +16,7 @@ pub trait Io {
 
 pub struct LegacyHal {
     base: NonZeroU64,
+    index: u32,
     image: [u8; 0x50],
 }
 
@@ -23,9 +24,17 @@ impl LegacyHal {
     /// Original 006656 root-form object; typed shared Rust registry owns parent
     /// links and lifetime instead of a fabricated native C++ parent.
     pub fn gv100(base: NonZeroU64) -> Result<Self, NvStatus> {
+        Self::selected(base, 0x23)
+    }
+    /// Shared original006656 root metadata, with an actually registered HAL.
+    pub fn selected(base: NonZeroU64, index: u32) -> Result<Self, NvStatus> {
+        if !matches!(index, 0x20 | 0x23) {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
         base.get().checked_add(0x50).ok_or(NvStatus(0x40))?;
         let mut object = Self {
             base,
+            index,
             image: [0; 0x50],
         };
         for (offset, value) in [
@@ -50,7 +59,7 @@ impl LegacyHal {
     }
 
     pub fn index(&self) -> u32 {
-        35
+        self.index
     }
 
     pub fn setup_labels(&self) -> &'static [u64; 2] {
@@ -75,11 +84,11 @@ impl LegacyHal {
         io.store_gpu(0xde0, 32, u64::from(boot0))?;
         io.store_gpu(0xde4, 32, u64::from(boot42))?;
         let mut slots = [false; 113];
-        slots[35] = true;
+        slots[self.index as usize] = true;
         let Some(index) = crate::hardware::chip_dispatch(key, boot42, &slots) else {
             return Ok(NvStatus(0x56));
         };
-        if index != 35 {
+        if index != self.index as usize {
             return Err(NvStatus(0x40));
         }
         io.store_gpu(0x9e8, 32, index as u64)?;
@@ -1286,7 +1295,8 @@ pub mod pre_gsp_boot {
     }
 
     /// Encode WPR1 region query via self-indexed `NV_PFB_PRI_MMU_WPR_INFO` (`0x100cd4`,
-    /// REA `_nv016745rm`/`_nv016948rm`).
+    /// REA `_nv016745rm`/`_nv016948rm`). Full bounds/access decoding is
+    /// `acr_wpr_region::read_region`; register `0x100cd0` is VPR.
     pub fn encode_wpr_query_mmio() -> [MmioOp; 4] {
         [
             MmioOp::Write32 {

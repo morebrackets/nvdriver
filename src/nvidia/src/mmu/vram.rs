@@ -8,6 +8,8 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 use nv_rs_abi::NvStatus;
+/// Register read by the original `_nv041679rm` local-memory-size HAL.
+pub const LOCAL_MEMORY_RANGE: u32 = 0x0010_0ce0;
 static NEXT: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Range {
@@ -38,6 +40,16 @@ pub fn usable_bytes(raw: u32) -> u64 {
     } else {
         bytes
     }
+}
+
+/// Read the original local-memory-size HAL through a caller-owned register reader.
+///
+/// The caller selects the matching HAL and holds its register lock. This performs
+/// one read, preserves the reader's error, and does not infer capacity from BAR1.
+/// Zero remains zero, as in `_nv041679rm`; this does not establish DRAM readiness
+/// or subtract firmware, display, or allocator reservations.
+pub fn read_usable_bytes<E>(read: impl FnOnce(u32) -> Result<u32, E>) -> Result<u64, E> {
+    read(LOCAL_MEMORY_RANGE).map(usable_bytes)
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Discovered {
@@ -414,6 +426,26 @@ mod tests {
         for &(raw, expected) in original::VECTORS {
             assert_eq!(usable_bytes(raw), expected);
         }
+    }
+    #[test]
+    fn local_memory_reader_preserves_capacity_ecc_and_read_failures() {
+        for (raw, expected) in [
+            (0x6a, 6u64 << 30),
+            (0x3a, 3u64 << 30),
+            (0x20a, 32u64 << 30),
+            (0x4000_006a, (6u64 << 30) / 16 * 15),
+            (0, 0),
+        ] {
+            let bytes = read_usable_bytes(|offset| {
+                assert_eq!(offset, LOCAL_MEMORY_RANGE);
+                Ok::<_, NvStatus>(raw)
+            });
+            assert_eq!(bytes, Ok(expected));
+        }
+        assert_eq!(
+            read_usable_bytes(|_| Err::<u32, _>(NvStatus(0x65))),
+            Err(NvStatus(0x65))
+        );
     }
     #[test]
     fn discovered_protection_ranges_and_owned_allocator_never_overlap() {

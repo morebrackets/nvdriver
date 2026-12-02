@@ -54,7 +54,7 @@ impl GspLiveQueue {
         elements: u32,
     ) -> Result<u32, NvStatus> {
         if elements == 0 || elements > self.free_slots() {
-            return Err(NvStatus(0x28)); // NV_ERR_INSUFFICIENT_RESOURCES
+            return Err(NvStatus(0x1a)); // NV_ERR_INSUFFICIENT_RESOURCES
         }
         self.write_ptr = (self.write_ptr + elements) % self.elem_count;
         self.tx_seq = self.tx_seq.wrapping_add(1);

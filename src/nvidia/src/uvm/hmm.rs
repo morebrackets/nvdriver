@@ -99,7 +99,7 @@ impl HmmContext {
                 return Ok(seq);
             }
         }
-        Err(NvStatus(0x28)) // NV_ERR_INSUFFICIENT_RESOURCES
+        Err(NvStatus(0x1a)) // NV_ERR_INSUFFICIENT_RESOURCES
     }
 
     /// Handles Linux `mmu_notifier` `invalidate_range_start`: bumps sequence and evicts

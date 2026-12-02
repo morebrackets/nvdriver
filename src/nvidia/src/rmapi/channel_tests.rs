@@ -1193,6 +1193,7 @@ fn image_has_the_words_of_the_traced_kernel_channel() {
                 bytes: 0x20_0000,
                 page: 0x20_0000,
                 pte_kind: 0,
+                scatter_id: 0,
             },
         },
     };

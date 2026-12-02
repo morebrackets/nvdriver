@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -29,16 +30,185 @@ LOG_OUT = ROOT / "reports/vfio-guest-serial.log"
 REPORT_OUT = ROOT / "reports/vfio-guest-result.json"
 
 KMODS_ORDER = [
-    ("netfs", "kernel/fs/netfs/netfs.ko"),
-    ("fscache", "kernel/fs/fscache/fscache.ko"),
-    ("9pnet", "kernel/net/9p/9pnet.ko"),
-    ("9pnet_virtio", "kernel/net/9p/9pnet_virtio.ko"),
-    ("9p", "kernel/fs/9p/9p.ko"),
+    ("netfs", "kernel/fs/netfs/netfs.ko", True),
+    ("fscache", "kernel/fs/fscache/fscache.ko", False),  # merged into netfs in Linux 6.8+
+    ("9pnet", "kernel/net/9p/9pnet.ko", True),
+    ("9pnet_virtio", "kernel/net/9p/9pnet_virtio.ko", True),
+    ("9p", "kernel/fs/9p/9p.ko", True),
 ]
+
+
+def resolve_host_kmod(kbase: Path, rel: str) -> Path | None:
+    """Locate a host kernel module whether uncompressed (.ko) or compressed (.ko.zst/.xz/.gz)."""
+    for suffix in ("", ".zst", ".xz", ".gz"):
+        cand = kbase / f"{rel}{suffix}"
+        if cand.exists():
+            return cand
+    return None
+
+
+def stage_kmod(src: Path, dst_dir: Path, mod_name: str) -> Path:
+    """Copy or decompress a host kernel module into dst_dir as <mod_name>.ko for busybox insmod."""
+    dst = dst_dir / f"{mod_name}.ko"
+    if src.suffix == ".ko":
+        shutil.copy2(src, dst)
+    elif src.suffix == ".zst":
+        subprocess.run(["zstd", "-d", "-q", "-f", str(src), "-o", str(dst)], check=True, timeout=30)
+    elif src.suffix == ".xz":
+        with dst.open("wb") as out_f:
+            subprocess.run(["xz", "-d", "-c", str(src)], stdout=out_f, check=True, timeout=30)
+    elif src.suffix == ".gz":
+        with dst.open("wb") as out_f:
+            subprocess.run(["gzip", "-d", "-c", str(src)], stdout=out_f, check=True, timeout=30)
+    else:
+        raise ValueError(f"Unsupported kernel module compression suffix: {src}")
+    return dst
+
+
+def check_clean_unload(out: str, driver: str) -> bool:
+    """Verify clean driver teardown for both pre-GSP (GV100) and GSP-RM (Turing–Blackwell) GPUs."""
+    if driver != "rust":
+        return True
+    for bad in (
+        "BUG:",
+        "Oops:",
+        "unload: falcon reset failed",
+        "unload: GSP mailbox0",
+        "unload: BAR0 reads all-ones",
+        "GSP-RM not confirmed stopped",
+    ):
+        if bad in out:
+            return False
+    if "ga10x: GSP-RM up" in out or "ga10x: booter-unload" in out:
+        return "NV_RS_VFIO_RMMOD_OK" in out
+    return "4752001a 00000000" in out
 
 
 def sh(cmd: str, check: bool = True, timeout: int = 60) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, shell=True, text=True, capture_output=True, check=check, timeout=timeout)
+
+
+def target_gpu_dev_nodes(
+    bdf: str,
+    dev_root: Path = Path("/dev"),
+    proc_root: Path = Path("/proc"),
+    sys_root: Path = Path("/sys"),
+) -> list[str]:
+    """Resolve device nodes belonging to the target GPU `bdf`.
+
+    Resolves the GPU's exact `/dev/nvidia<minor>` from `/proc/driver/nvidia/gpus/<bdf>/information`
+    and its DRM nodes from `/sys/bus/pci/devices/<bdf>/drm` and `/dev/dri/by-path/pci-<bdf>-*`,
+    avoiding false rejections when another GPU on a multi-GPU host is busy. Shared control nodes
+    (`/dev/nvidiactl`, `/dev/nvidia-modeset`, `/dev/nvidia-uvm*`) are included only when `bdf` is
+    the sole NVIDIA GPU under `/proc/driver/nvidia/gpus` (e.g. an Optimus laptop).
+    """
+    nodes: list[str] = []
+    seen: set[str] = set()
+
+    def add_node(path: Path) -> None:
+        if not (path.is_char_device() or path.is_file()):
+            return
+        resolved = str(path.resolve())
+        if resolved not in seen:
+            seen.add(resolved)
+            nodes.append(resolved)
+
+    gpus_dir = proc_root / "driver/nvidia/gpus"
+    gpu_dirs = sorted(p for p in gpus_dir.iterdir() if p.is_dir()) if gpus_dir.exists() else []
+    target_info: Path | None = None
+    for gd in gpu_dirs:
+        if gd.name.lower() == bdf.lower():
+            candidate = gd / "information"
+            if candidate.is_file():
+                target_info = candidate
+            break
+
+    minor_found = False
+    if target_info is not None:
+        m = re.search(r"^\s*Device Minor:\s*(\d+)\s*$", target_info.read_text(errors="replace"), re.M)
+        if m:
+            minor_found = True
+            add_node(dev_root / f"nvidia{m.group(1)}")
+
+    # Target GPU's DRM card/render nodes from sysfs and /dev/dri/by-path.
+    sys_drm = sys_root / "bus/pci/devices" / bdf / "drm"
+    if sys_drm.exists():
+        for entry in sorted(sys_drm.iterdir()):
+            if entry.name.startswith(("card", "renderD")):
+                add_node(dev_root / "dri" / entry.name)
+    by_path = dev_root / "dri/by-path"
+    if by_path.exists():
+        for p in sorted(by_path.glob(f"pci-{bdf}-*")):
+            add_node(p)
+
+    # Include shared NVIDIA control/modeset nodes only when this is the sole NVIDIA GPU
+    # (on multi-GPU hosts, another GPU's client legitimately holds /dev/nvidiactl).
+    if len(gpu_dirs) == 1 and target_info is not None:
+        for shared in ("nvidiactl", "nvidia-modeset", "nvidia-uvm", "nvidia-uvm-tools"):
+            add_node(dev_root / shared)
+    elif not minor_found and not gpu_dirs and dev_root.exists():
+        # Procfs unavailable: fall back conservatively to all nvidia* nodes if no minor was resolved.
+        for p in sorted(dev_root.glob("nvidia*")):
+            add_node(p)
+
+    return nodes
+
+
+def check_no_active_gpu_clients(
+    bdf: str,
+    dev_root: Path = Path("/dev"),
+    proc_root: Path = Path("/proc"),
+    sys_root: Path = Path("/sys"),
+) -> None:
+    """Refuse to unbind a GPU from stock nvidia while host clients hold its device nodes.
+
+    Stock nvidia.ko's nv_pci_remove() waits indefinitely while nvl->usage_count != 0.
+    Checking the target GPU's resolved `/dev/nvidia<minor>` and DRI nodes prevents hanging
+    unbind without blocking on clients attached to a different GPU on multi-GPU hosts.
+    """
+    nodes = target_gpu_dev_nodes(bdf, dev_root=dev_root, proc_root=proc_root, sys_root=sys_root)
+    if not nodes:
+        return
+    is_root = os.geteuid() == 0
+    if is_root:
+        cmd = ["fuser", "-v", *nodes]
+        clean_rc = 1
+    else:
+        # Run fuser as root so other users' GPU processes cannot be hidden by /proc permissions.
+        # Map fuser's exit code 1 ("no processes found") to sentinel 42 so a sudo failure (which
+        # also exits 1) can never be mistaken for an idle GPU.
+        cmd = [
+            "sudo",
+            "-n",
+            "--",
+            "sh",
+            "-c",
+            'fuser -v "$@"; rc=$?; if [ "$rc" -eq 0 ]; then exit 0; elif [ "$rc" -eq 1 ]; then exit 42; else exit "$rc"; fi',
+            "fuser-check",
+            *nodes,
+        ]
+        clean_rc = 42
+    try:
+        res = subprocess.run(
+            cmd,
+            text=True,
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"cannot verify active clients before unbinding {bdf}: {exc}") from exc
+    if res.returncode == 0:
+        detail = (res.stdout + res.stderr).strip()
+        raise RuntimeError(
+            f"refusing to unbind {bdf} from stock nvidia while processes hold GPU nodes:\n{detail}"
+        )
+    if res.returncode != clean_rc:
+        detail = (res.stdout + res.stderr).strip()
+        raise RuntimeError(
+            f"cannot guarantee complete GPU client visibility before unbinding {bdf} "
+            f"(exit code {res.returncode}): {detail}"
+        )
 
 
 def ensure_vfio_bound(bdf: str) -> None:
@@ -54,6 +224,8 @@ def ensure_vfio_bound(bdf: str) -> None:
         drv = drv_link.resolve().name
         if drv == "vfio-pci":
             return
+        if drv == "nvidia":
+            check_no_active_gpu_clients(bdf)
         sh(f"echo {bdf} | sudo tee /sys/bus/pci/drivers/{drv}/unbind >/dev/null")
 
     sh(f"echo vfio-pci | sudo tee /sys/bus/pci/devices/{bdf}/driver_override >/dev/null")
@@ -74,11 +246,16 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
 
     kver = os.uname().release
     kbase = Path(f"/lib/modules/{kver}")
-    for _, rel in KMODS_ORDER:
-        src = kbase / rel
-        if not src.exists():
-            raise FileNotFoundError(f"Missing host kernel module: {src}")
-        shutil.copy2(src, fs / "kmods" / src.name)
+    staged_kmods: list[str] = []
+    for mod_name, rel, required in KMODS_ORDER:
+        src = resolve_host_kmod(kbase, rel)
+        if src is None:
+            if required:
+                raise FileNotFoundError(f"Missing host kernel module: {kbase / rel} (tried .ko/.ko.zst/.ko.xz/.ko.gz)")
+            continue
+        stage_kmod(src, fs / "kmods", mod_name)
+        staged_kmods.append(f"{mod_name}.ko")
+    insmod_9p_lines = "\n".join(f"insmod /kmods/{ko}" for ko in staged_kmods)
 
     if not VMLINUZ.exists():
         VMLINUZ.parent.mkdir(parents=True, exist_ok=True)
@@ -120,6 +297,11 @@ touch /dev/nvidiactl /dev/nvidia-uvm
 mount --bind /dev/nvidia-rs-rmapi-ctl /dev/nvidiactl
 mount --bind /dev/nvidia-rs-uvm /dev/nvidia-uvm
 ln -sf ../nvidiactl /dev/char/195:255
+if [ -e /dev/nvidia-rs-modeset ]; then
+    touch /dev/nvidia-modeset
+    mount --bind /dev/nvidia-rs-modeset /dev/nvidia-modeset
+    ln -sf ../nvidia-modeset /dev/char/195:254
+fi
 i=0
 while [ "$i" -lt "$GPU_COUNT" ]; do
     if [ -e "/dev/nvidia-rs-rmapi-gpu$i" ]; then
@@ -164,11 +346,7 @@ mount -t tmpfs -o mode=1777 tmpfs /dev/shm
 mount -t tmpfs tmpfs /tmp
 
 echo "NV_RS_VFIO_BOOT_OK"
-insmod /kmods/netfs.ko
-insmod /kmods/fscache.ko
-insmod /kmods/9pnet.ko
-insmod /kmods/9pnet_virtio.ko
-insmod /kmods/9p.ko
+{insmod_9p_lines}
 
 mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=1048576 hostusr /usr
 mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576 repo /repo
@@ -208,7 +386,7 @@ echo "NV_RS_VFIO_RUN_START"
 RC=$?
 echo "NV_RS_VFIO_RUN_END rc=$RC"
 {unload_block}
-dmesg | grep -E 'nvidia_rs|NVRM|4752001a|BUG|Oops' | tail -n 80
+dmesg | grep -E 'nvidia_rs|ga10x|NVRM|4752001a|BUG|Oops' | tail -n 120
 sync
 poweroff -f
 """
@@ -326,7 +504,7 @@ def main() -> int:
             except json.JSONDecodeError:
                 pass
 
-    clean_unload = ("4752001a 00000000" in out) if args.driver == "rust" else True
+    clean_unload = check_clean_unload(out, args.driver)
     rmmod_ok = "NV_RS_VFIO_RMMOD_OK" in out
     passed = (not timed_out) and (rc == 0) and (run_rc == 0) and rmmod_ok and clean_unload and (
         suite_json is None or suite_json.get("passed") is True

@@ -78,7 +78,7 @@ impl CbcBackingStore {
             || tag_count == 0
             || self.next_tag.saturating_add(tag_count) > self.total_tags
         {
-            return Err(NvStatus(0x28)); // NV_ERR_INSUFFICIENT_RESOURCES
+            return Err(NvStatus(0x1a)); // NV_ERR_INSUFFICIENT_RESOURCES
         }
         for slot in self.allocs.iter_mut() {
             if slot.is_none() {
@@ -92,7 +92,7 @@ impl CbcBackingStore {
                 return Ok(start);
             }
         }
-        Err(NvStatus(0x28))
+        Err(NvStatus(0x1a))
     }
 
     /// Releases all compbit tags owned by `owner_handle`.

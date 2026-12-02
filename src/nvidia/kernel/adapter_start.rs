@@ -198,7 +198,7 @@ fn log_inventory(lease: &GpuLease) -> Result<(), i32> {
     log_register_inventory(lease)?;
     // Report whether the packed firmware container is installed and well
     // formed. Nothing is decoded or sent to the GPU here.
-    let mut guard = unsafe { lease.lock_register_io() }?;
+    let guard = unsafe { lease.lock_register_io() }?;
     let pci = guard.pci_token();
     drop(guard);
     let (error, records, bytes) = match unsafe { LoadedPack::request_gv100(pci) } {

@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """Check the built diagnostic module before any load; no hardware access."""
-import hashlib,json,os,re,struct,subprocess,sys
+import hashlib,json,os,re,shutil,struct,subprocess,sys
 from pathlib import Path
 root=Path(__file__).resolve().parents[1]
 args=sys.argv[1:];obj=Path(args[0]) if args else root/'kernel-open/nvidia/nv-rust.o_binary';module=Path(args[1]) if len(args)>1 else root/'kernel-open/nvidia_rs.ko';object_only='--object-only' in args;committed_run=not args
 # Binutils headings are parsed below; keep their output independent of the user locale.
-def run(*args):return subprocess.check_output(args,text=True,env=dict(os.environ,LC_ALL="C"))
+def run(*args):
+ if args[0]=='modinfo':
+  executable=shutil.which('modinfo') or shutil.which('modinfo',path='/usr/sbin:/sbin')
+  if executable is None:raise SystemExit('modinfo is required for module checks; install kmod or add modinfo to PATH')
+  args=(executable,*args[1:])
+ return subprocess.check_output(args,text=True,env=dict(os.environ,LC_ALL="C"))
 EXEC,ALLOC,SYMTAB,RELA,REL,SHN_UNDEF,SHN_LORESERVE,SHN_XINDEX,SHT_SYMTAB_SHNDX,STT_FUNC,STT_SECTION=4,2,2,4,9,0,0xff00,0xffff,18,2,3
 # A relocation target's identity comes from the ELF tables, not from the names a tool prints: a
 # printed string can be another entity's 256-character truncation, so it attributes nothing. objdump

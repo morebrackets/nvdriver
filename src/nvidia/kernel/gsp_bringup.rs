@@ -9,7 +9,7 @@
 //! REA symbols wired from `nv-kernel.o_binary` (580.178.04):
 //! - `_nv054965rm` / `_nv054967rm`: `rpc_message_header_v` init
 //! - `_nv000343rm` / `_nv000342rm`: `GspMsgQueueSendCommand` / `ReceiveStatusMessage`
-//! - `_nv013893rm`: `CONTINUATION_RECORD` (`0x47`) fragmentation & reassembly
+//! - `_nv013893rm`: `CONTINUATION_RECORD` (`0x47`) fragmentation (send side only, #60)
 //! - `_nv041450rm`: `kgspWaitForRmInitDone` (`GSP_INIT_DONE` `0x1001`, `GSP_RUN_CPU_SEQUENCER` `0x1002`, `GSP_POST_NOCAT_RECORD` `0x1020`)
 //! - `_nv054434rm`: `ALLOC_ROOT` (`0x02`)
 //! - `_nv054866rm`: `rpcRmApiAlloc` (`GSP_RM_ALLOC` `0x67`)
@@ -796,7 +796,7 @@ impl SequencerHost for GspPciHost<'_> {
 /// (`GspPciHost` in live kernel mode, or a synthetic GSP-RM responder in unit tests).
 ///
 /// Mirrors the exact 580.178.04 RPC dispatch sequence (`_nv013008rm` / `_nv013890rm` /
-/// `_nv013893rm` `CONTINUATION_RECORD` fragmentation & reassembly) and handles async
+/// `_nv013893rm` `CONTINUATION_RECORD` fragmentation, send side only) and handles async
 /// `GSP_RUN_CPU_SEQUENCER` (`0x1002`) and `GSP_POST_NOCAT_RECORD` (`0x1020`) events
 /// arriving on the status queue while waiting for a synchronous RPC reply.
 pub struct GspRpcEngine {

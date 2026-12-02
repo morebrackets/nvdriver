@@ -256,13 +256,21 @@ pub fn control_size_matches(cmd: u32, size: u32) -> bool {
 }
 
 /// Static synthetic descriptors for controls handled outside the 580 class export table
-/// (`0x3d0f` OS-Unix 620 control, `0x20801802` bus info v1).
+/// (`0x3d0f` OS-Unix 620 control, `0x20800802` BIOS info v1, `0x20801802` bus info v1).
 const SYNTH_CMD_3D0F: ControlMethod = ControlMethod {
     class: 0,
     id: 0x0000_3d0f,
     flags: 0x48,
     access_right: 0,
     param_size: 4,
+    handler: 0,
+};
+const SYNTH_CMD_2080_0802: ControlMethod = ControlMethod {
+    class: 0x4b01b3,
+    id: 0x2080_0802,
+    flags: 0x48,
+    access_right: 0,
+    param_size: 16,
     handler: 0,
 };
 const SYNTH_CMD_2080_1802: ControlMethod = ControlMethod {
@@ -287,6 +295,7 @@ pub fn control_info(cmd: u32) -> Option<&'static ControlMethod> {
     }
     match cmd {
         0x0000_3d0f => Some(&SYNTH_CMD_3D0F),
+        0x2080_0802 => Some(&SYNTH_CMD_2080_0802),
         0x2080_1802 => Some(&SYNTH_CMD_2080_1802),
         _ => None,
     }
@@ -336,6 +345,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let slot = self.client_slot(handle)?;
         self.clients[slot].map(|client| client.owner)
     }
+    /// The process a client was allocated by (`RmClient::ProcID`); 0 for a client the kernel made.
+    pub fn client_pid(&self, handle: u32) -> Option<u32> {
+        let slot = self.client_slot(handle)?;
+        self.clients[slot].map(|client| client.pid)
+    }
     /// Parent and class of a live object; the client's root object has parent 0.
     pub fn object(&self, client: u32, handle: u32) -> Option<ObjectRef> {
         self.client_slot(client)?;
@@ -358,6 +372,40 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         self.clients[slot].as_ref().map(|entry| &entry.share)
     }
 
+    /// Cross-process share policy (`_nv000655rm` -> `serverDupResource` ->
+    /// `clientCanShareResource`): `caller` may take a reference to `(client, handle)` when it
+    /// owns the client, has the same non-zero PID, is admin, or the resource was shared with
+    /// it through `NV_ESC_RM_SHARE` (`_nv000663rm`). Returns the resource slot.
+    fn share_check(&self, caller: &Caller, client: u32, handle: u32) -> Result<usize, NvStatus> {
+        let Some(slot) = self.resource_slot(client, handle) else {
+            return Err(status::OBJECT_NOT_FOUND);
+        };
+        let Some(res) = self.resources[slot] else {
+            return Err(status::OBJECT_NOT_FOUND);
+        };
+        let src_owner = self.client_owner(client);
+        let src_pid = self
+            .client_slot(client)
+            .and_then(|s| self.clients[s])
+            .map_or(0, |c| c.pid);
+        let allowed = src_owner == Some(caller.owner)
+            || caller.admin
+            || (caller.pid != 0 && src_pid == caller.pid)
+            || res.shared_all
+            || (res.shared_pid != 0 && caller.pid != 0 && res.shared_pid == caller.pid);
+        if !allowed {
+            return Err(status::INSUFFICIENT_PERMISSIONS);
+        }
+        Ok(slot)
+    }
+
+    /// The share policy of [`Self::dup_resource`] for kernel paths that take a reference to
+    /// a user's object without an RM dup of their own (the integrated UVM node's
+    /// `uvm_rm_user_object_t` arguments, which the original dups through RM).
+    pub fn may_share(&self, caller: &Caller, client: u32, handle: u32) -> Result<(), NvStatus> {
+        self.share_check(caller, client, handle).map(|_| ())
+    }
+
     /// `serverDupResource` (`NV_ESC_RM_DUP_OBJECT`): duplicates `(src_client, src_handle)`
     /// into `(dst_client, dst_parent, *dst_handle)`.
     pub fn dup_resource(
@@ -378,28 +426,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if !self.object_exists(dst_client, dst_parent) {
             return Err(status::INVALID_OBJECT_PARENT);
         }
-        let Some(src_slot) = self.resource_slot(src_client, src_handle) else {
-            return Err(status::OBJECT_NOT_FOUND);
-        };
+        let src_slot = self.share_check(caller, src_client, src_handle)?;
         let Some(src) = self.resources[src_slot] else {
             return Err(status::OBJECT_NOT_FOUND);
         };
-        // Enforce cross-process share policy (`_nv000655rm` -> `serverDupResource` ->
-        // `clientCanShareResource`): same owner, same non-zero PID, admin, or explicitly
-        // shared via `NV_ESC_RM_SHARE` (`_nv000663rm`).
-        let src_owner = self.client_owner(src_client);
-        let src_pid = self
-            .client_slot(src_client)
-            .and_then(|s| self.clients[s])
-            .map_or(0, |c| c.pid);
-        let allowed = src_owner == Some(caller.owner)
-            || caller.admin
-            || (caller.pid != 0 && src_pid == caller.pid)
-            || src.shared_all
-            || (src.shared_pid != 0 && caller.pid != 0 && src.shared_pid == caller.pid);
-        if !allowed {
-            return Err(status::INSUFFICIENT_PERMISSIONS);
-        }
         let handle = if *dst_handle == 0 {
             self.generate_resource_handle(dst_client_slot)?
         } else {

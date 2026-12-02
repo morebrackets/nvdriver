@@ -53,6 +53,7 @@ unsafe extern "C" {
         caching: u32,
     ) -> u32;
     fn nv_rs_rmapi_os_map_register(
+        gpu_id: u32,
         offset: u64,
         length: u64,
         write_only: bool,
@@ -60,6 +61,7 @@ unsafe extern "C" {
         address: *mut u64,
     ) -> u32;
     fn nv_rs_rmapi_os_map_video(
+        gpu_id: u32,
         offset: u64,
         length: u64,
         descriptor: i32,
@@ -210,11 +212,12 @@ impl OsMemory for KernelOs {
         #[cfg(not(nv_rs_edu_guest))]
         let bar1_offset = offset.wrapping_add(super::bar1_identity_base(gpu));
         #[cfg(nv_rs_edu_guest)]
-        let bar1_offset = {
-            let _ = gpu;
-            offset
-        };
-        match unsafe { nv_rs_rmapi_os_map_video(bar1_offset, length, descriptor, &mut address) } {
+        let bar1_offset = offset;
+        // SAFETY: out pointer is a live local; node mutex is held. The C side refuses a
+        // descriptor whose device node is not `gpu`.
+        match unsafe {
+            nv_rs_rmapi_os_map_video(gpu, bar1_offset, length, descriptor, &mut address)
+        } {
             0 => Ok(address),
             error => Err(NvStatus(error)),
         }
@@ -223,16 +226,17 @@ impl OsMemory for KernelOs {
     /// BAR0 register-window mapping (`0xc361` usermode doorbell, `0x90e6` PMC page).
     fn map_register(
         &mut self,
-        _gpu: u32,
+        gpu: u32,
         offset: u64,
         length: u64,
         write_only: bool,
         descriptor: i32,
     ) -> Result<u64, NvStatus> {
         let mut address = 0u64;
-        // SAFETY: out pointer is a live local; node mutex is held.
+        // SAFETY: out pointer is a live local; node mutex is held. The C side refuses a
+        // descriptor whose device node is not `gpu`.
         match unsafe {
-            nv_rs_rmapi_os_map_register(offset, length, write_only, descriptor, &mut address)
+            nv_rs_rmapi_os_map_register(gpu, offset, length, write_only, descriptor, &mut address)
         } {
             0 => Ok(address),
             error => Err(NvStatus(error)),

@@ -1,4 +1,9 @@
-//! GA10x (Ampere GA102..GA107) GSP-RM 580.178.04 on real hardware: the parts that need no hardware.
+//! GA10x (Ampere GA102..GA107) and Turing (TU102..TU117) GSP-RM 580.178.04 on real hardware: the parts that need no
+//! hardware.
+//!
+//! Turing boots the same way (`kgspBootstrap_TU102` serves both in 580.178.04) with its own HALs: Booter and the
+//! FWSEC of a `FALCON_UCODE_DESC_V2` are loaded without the BROM, the GSP-RM heap is the LibOS2 one, and the firmware
+//! is `gsp_tu10x.bin`.
 //!
 //! The live boot (`kernel/ga10x_gsp.rs`) runs FWSEC-FRTS from the VBIOS on the GSP falcon, Booter Load on SEC2, the
 //! RISC-V bootloader and GSP-RM, then talks to GSP-RM through the shared-memory message queues. Everything here is
@@ -14,7 +19,14 @@
 //! `g_rpc-structures.h`, `nvfw/hs.h`). The sequence was checked call by call against NVIDIA's open 580.178.04 kernel
 //! modules on an RTX 3090.
 
-use crate::gpu::gsp_boot::GspFwWprMeta;
+use crate::gpu::gsp_boot::{GspFirmwareChipFamily, GspFwWprMeta};
+
+pub const fn is_turing(family: GspFirmwareChipFamily) -> bool {
+    matches!(
+        family,
+        GspFirmwareChipFamily::Tu10x | GspFirmwareChipFamily::Tu11x
+    )
+}
 
 /// Why a firmware image, the VBIOS or a GSP-RM message was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,6 +137,22 @@ pub const fn align_down(v: u64, a: u64) -> u64 {
     v & !(a - 1)
 }
 
+/// What one PD0 page of the BAR1 window covers: 256 PTEs of 2 MiB.
+pub const BAR1_PD0_SPAN: u64 = 512 << 20;
+
+/// The 1:1 video-memory window nvdriver's kernel side puts in BAR1: `(bytes, PD0 pages)`. It is as long as BAR1, but
+/// no longer than video memory rounded up to one PD0. BAR1 can be shorter than one PD0 covers (256 MiB when Resizable
+/// BAR is off or the resize found no room), so the page count rounds up and the last PD0 is partial. `None`: no BAR1
+/// or no video memory, or more than the 512 GiB the window's single PD1 page reaches.
+pub const fn bar1_identity_extent(bar1_size: u64, fb_length: u64) -> Option<(u64, usize)> {
+    let fb = align_up(fb_length, BAR1_PD0_SPAN);
+    let len = if bar1_size < fb { bar1_size } else { fb };
+    if len == 0 || len > (512 << 30) {
+        return None;
+    }
+    Some((len, len.div_ceil(BAR1_PD0_SPAN) as usize))
+}
+
 /// Main GR context buffer size matching 580.178.04 `kgraphicsGetMainCtxBufferSize_IMPL`
 /// (`bIncludeSubctxHeader = true`): when per-subcontext headers are supported (`0x20800a48`),
 /// round `gr_size[0]` (`0x20800a32`) up to 4 KiB and append `max_subctx * 4 KiB`
@@ -176,7 +204,9 @@ impl VbiosFwsec {
 
 const ROM_SIG: u16 = 0xaa55;
 const NPDE: u32 = 0x4544_504e;
-const FALCON_APP_FWSEC: u8 = 0x85;
+/// `FALCON_UCODE_ENTRY_APPID_FIRMWARE_SEC_LIC` and `_FWSEC_PROD`: the production entries
+/// `s_vbiosParseFwsecUcodeDescFromBit` accepts.
+const FALCON_APP_FWSEC: [u8; 2] = [0x05, 0x85];
 
 /// Walks the PCI images, finds the BIT table, its falcon-ucode table (`'p'` version 2) and FWSEC's descriptor in
 /// it. A truncated image record ends the image walk; the BIT entries and the falcon table entries are each checked
@@ -249,9 +279,22 @@ pub fn find_fwsec(rom: &[u8]) -> Result<VbiosFwsec> {
     }
     for i in 0..count {
         let e = table + header + i * len;
-        if v.rd8(rom, e)? == FALCON_APP_FWSEC {
-            let data = v.rd32(rom, e + 2)?;
-            v.desc = v.translate(data);
+        if !FALCON_APP_FWSEC.contains(&v.rd8(rom, e)?) {
+            continue;
+        }
+        // s_vbiosParseFwsecUcodeDescFromBit: an entry whose fixed descriptor is unreadable, unversioned, or not a V2
+        // of at least 60 bytes or a V3 of at least 44 is skipped
+        let desc = v.translate(v.rd32(rom, e + 2)?);
+        let Ok(hdr) = rd32(rom, desc as usize) else {
+            continue;
+        };
+        let fixed = match ((hdr >> 8) & 0xff, hdr >> 16) {
+            (2, 60..) => 60,
+            (3, 44..) => 44,
+            _ => continue,
+        };
+        if hdr & 1 != 0 && span(rom, desc as usize, fixed).is_ok() {
+            v.desc = desc;
             return Ok(v);
         }
     }
@@ -434,6 +477,105 @@ pub fn parse_fwsec(rom: &[u8], v: &VbiosFwsec) -> Result<Fwsec> {
     })
 }
 
+/// FWSEC in a Turing VBIOS (`FALCON_UCODE_DESC_V2`), loaded by the generic falcon bootloader from a code and a data
+/// buffer in system memory (`s_vbiosFillFlcnUcodeFromDescV2`, `kernel_gsp_fwsec.c`). The ROM holds the IMEM image right
+/// after the descriptor and the DMEM image `DMEMOffset` bytes into it; the signatures are already in the image.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FwsecV2 {
+    /// ROM offsets of the IMEM and DMEM images.
+    pub rom_code: u32,
+    pub rom_data: u32,
+    pub imem_size: u32,
+    pub imem_ns_pa: u32,
+    pub imem_ns_size: u32,
+    pub imem_sec_pa: u32,
+    pub imem_sec_size: u32,
+    pub dmem_pa: u32,
+    pub dmem_size: u32,
+    /// DMEM offset of the application interface table.
+    pub interface: u32,
+}
+
+impl FwsecV2 {
+    /// Bytes of the code buffer; the data buffer starts here (both 256-byte aligned).
+    pub const fn code_bytes(&self) -> u32 {
+        align_up(self.imem_size as u64, 256) as u32
+    }
+
+    pub const fn data_bytes(&self) -> u32 {
+        align_up(self.dmem_size as u64, 256) as u32
+    }
+}
+
+/// `s_vbiosParseFwsecUcodeDescFromBit` (V2 branch) and `s_vbiosFillFlcnUcodeFromDescV2`, with their range checks.
+pub fn parse_fwsec_v2(rom: &[u8], v: &VbiosFwsec) -> Result<FwsecV2> {
+    let d = v.desc as usize;
+    let hdr = rd32(rom, d)?;
+    let size = hdr >> 16;
+    if hdr & 1 == 0 || (hdr >> 8) & 0xff != 2 || size < 60 {
+        return Err(Error::Unsupported);
+    }
+    let f = |o: usize| rd32(rom, d + o);
+    let (interface, imem_phys, imem_load, imem_virt) = (f(16)?, f(20)?, f(24)?, f(28)?);
+    let (imem_sec_base, imem_sec_size, dmem_off, dmem_phys, dmem_load) =
+        (f(32)?, f(36)?, f(40)?, f(44)?, f(48)?);
+    let rom_code = v.desc.checked_add(size).ok_or(Error::Truncated)?;
+    let rom_data = rom_code.checked_add(dmem_off).ok_or(Error::Truncated)?;
+    span(rom, rom_code as usize, imem_load as usize)?;
+    span(rom, rom_data as usize, dmem_load as usize)?;
+    let fw = FwsecV2 {
+        rom_code,
+        rom_data,
+        imem_size: imem_load,
+        imem_ns_pa: imem_phys,
+        imem_ns_size: imem_load
+            .checked_sub(imem_sec_size)
+            .ok_or(Error::BadLayout)?,
+        imem_sec_pa: imem_sec_base
+            .checked_sub(imem_virt)
+            .and_then(|o| o.checked_add(imem_phys))
+            .ok_or(Error::BadLayout)?,
+        imem_sec_size: align_up(u64::from(imem_sec_size), 256) as u32,
+        dmem_pa: dmem_phys,
+        dmem_size: dmem_load,
+        interface,
+    };
+    let fits = |pa: u32, len: u32, room: u32| {
+        u64::from(pa) + u64::from(len) <= u64::from(room) && pa < room
+    };
+    if !fits(fw.imem_ns_pa, fw.imem_size, fw.code_bytes())
+        || !fits(fw.dmem_pa, fw.dmem_size, fw.data_bytes())
+        || interface >= dmem_load
+    {
+        return Err(Error::BadLayout);
+    }
+    Ok(fw)
+}
+
+/// `RM_FLCN_BL_DMEM_DESC` (`rmflcnbl.h`): what the generic bootloader loads.
+pub const BL_DMEM_DESC_BYTES: usize = 0x54;
+/// `ctxDma` 4: the FBIF aperture `s_prepareHsFalconWithLoader` points at coherent system memory.
+pub const BL_CTX_DMA: u32 = 4;
+
+/// The bootloader's DMEM descriptor for `fw` with its code at `code_dma` and its data at `data_dma`
+/// (`s_prepareHsFalconWithLoader`); reserved, signature, entry point, argc and argv are 0.
+pub fn write_bl_dmem_desc(
+    out: &mut [u8],
+    code_dma: u64,
+    data_dma: u64,
+    fw: &FwsecV2,
+) -> Result<()> {
+    zero(span_mut(out, 0, BL_DMEM_DESC_BYTES)?);
+    wr32(out, 0x20, BL_CTX_DMA)?;
+    wr64(out, 0x24, code_dma)?;
+    wr32(out, 0x2c, fw.imem_ns_pa)?;
+    wr32(out, 0x30, fw.imem_ns_size)?;
+    wr32(out, 0x34, fw.imem_sec_pa)?;
+    wr32(out, 0x38, fw.imem_sec_size)?;
+    wr64(out, 0x40, data_dma)?;
+    wr32(out, 0x48, fw.dmem_size)
+}
+
 /// Patches FWSEC's DMEM (a copy in the image buffer, `dmem` = its DMEM part) through the DMEM-mapper application
 /// interface: the command to run and its arguments (nouveau `nvkm_gsp_fwsec_patch`; FRTS: the FRTS region, 4 KiB
 /// units). Every table, record and the command's whole argument block are checked against `dmem` first. Returns
@@ -497,6 +639,10 @@ pub struct Booter {
     pub data_off: u32,
     /// Offset of the first signature in the file.
     pub sigs_off: u32,
+    /// The non-secure code (`osCodeOffset` / `osCodeSize`) in the image: Turing loads it into IMEM ahead of the
+    /// secure code (`s_prepareHsFalconDirect`).
+    pub ns_off: u32,
+    pub ns_size: u32,
 }
 
 pub fn parse_booter(blob: &[u8]) -> Result<Booter> {
@@ -542,10 +688,16 @@ pub fn parse_booter(blob: &[u8]) -> Result<Booter> {
         sig_base_img: patch_loc,
     };
     ucode.check()?;
+    let (ns_off, ns_size) = (rd32(blob, lh)?, rd32(blob, lh + 4)?);
+    if u64::from(ns_off) + u64::from(ns_size) > u64::from(data_size) {
+        return Err(Error::BadLayout);
+    }
     Ok(Booter {
         ucode,
         data_off,
         sigs_off,
+        ns_off,
+        ns_size,
     })
 }
 
@@ -571,7 +723,24 @@ pub struct FbLayout {
     pub nonwpr_size: u64,
 }
 
-/// `NV_USABLE_FB_SIZE_IN_MB` (0x1183a4) and `NV_PDISP_VGA_WORKSPACE_BASE` (0x625f04): the FB size, the VGA
+/// Turing's FB size in MiB (`kmemsysReadUsableFbSize_GP102`): `NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE` (0x100ce0) gives
+/// `LOWER_MAG` (9:4) << (`LOWER_SCALE` (3:0) + 20) bytes, 15/16 of it with `ECC_MODE` (30) on. A priv error reads 0
+/// (refused by [`fb_layout`]).
+pub fn local_memory_range_mb(reg: u32) -> u32 {
+    if reg & 0xfff0_0000 == 0xbad0_0000 || reg == u32::MAX {
+        return 0;
+    }
+    let bytes = u64::from((reg >> 4) & 0x3f) << ((reg & 0xf) + 20);
+    let bytes = if reg & (1 << 30) != 0 {
+        bytes / 16 * 15
+    } else {
+        bytes
+    };
+    (bytes >> 20) as u32
+}
+
+/// `NV_USABLE_FB_SIZE_IN_MB` (0x1183a4; Turing: [`local_memory_range_mb`]) and `NV_PDISP_VGA_WORKSPACE_BASE`
+/// (0x625f04): the FB size, the VGA
 /// workspace and the FRTS region below it.
 pub fn fb_layout(usable_fb_mb: u32, vga_workspace: u32) -> Result<FbLayout> {
     fb_layout_for_family(usable_fb_mb, vga_workspace, true)
@@ -598,8 +767,10 @@ pub fn fb_layout_for_family(
         let a = u64::from(vga_workspace & 0xffff_ff00) << 8;
         if a < base {
             fb_size - 0x2_0000
-        } else {
+        } else if a < fb_size {
             a
+        } else {
+            return Err(Error::BadLayout);
         }
     };
     let frts_size = if has_frts { 0x10_0000 } else { 0 };
@@ -615,14 +786,21 @@ pub fn fb_layout_for_family(
 
 impl FbLayout {
     /// The WPR2 contents below FRTS for a bootloader of `boot_size` and a GSP-RM image of `elf_size` bytes
-    /// (LibOS3 bare-metal heap: r570 `ga102` sizing, as nouveau).
-    pub fn place_wpr2(&mut self, boot_size: u64, elf_size: u64) -> Result<()> {
+    /// (`kgspPopulateWprMeta_TU102` with `_kgspCalculateFwHeapSize` / `kgspGetFwHeapSize_IMPL`): the heap is the
+    /// OS carveout (LibOS3 22 MiB, Turing's LibOS2 0) + 8 MiB + 96 KiB per GB of FB + 96 MiB of client allocations,
+    /// at least 88 MiB (LibOS2 64 MiB), and inside the 256 MiB at the top of FB the VBIOS scrubbed.
+    pub fn place_wpr2(&mut self, boot_size: u64, elf_size: u64, libos2: bool) -> Result<()> {
         let gb = self.fb_size.div_ceil(1 << 30);
-        let heap = ((22u64 << 20)
+        let (carveout, min) = if libos2 {
+            (0, 64u64 << 20)
+        } else {
+            (22u64 << 20, 88u64 << 20)
+        };
+        let heap = (carveout
             + (8u64 << 20)
             + align_up((96u64 << 10) * gb, 1 << 20)
             + align_up((48u64 << 10) * 2048, 1 << 20))
-        .max(88 << 20);
+        .max(min);
         self.boot_size = boot_size;
         self.boot_addr = align_down(
             self.frts_addr
@@ -637,6 +815,10 @@ impl FbLayout {
                 .ok_or(Error::BadLayout)?,
             0x1_0000,
         );
+        let scrubbed = (256u64 << 20)
+            .checked_sub((2 << 20) + align_up(self.fb_size - self.elf_addr, 1 << 20))
+            .ok_or(Error::BadLayout)?;
+        let heap = heap.min(align_down(scrubbed, 1 << 20));
         self.heap_addr = align_down(
             self.elf_addr.checked_sub(heap).ok_or(Error::BadLayout)?,
             0x10_0000,
@@ -948,6 +1130,7 @@ impl RpcReply {
 /// RPC function and event numbers (`rpc_global_enums.h`, 580.178.04).
 pub mod function {
     pub const FREE: u32 = 10;
+    pub const DUP_OBJECT: u32 = 21;
     pub const UNLOADING_GUEST_DRIVER: u32 = 47;
     pub const GET_GSP_STATIC_INFO: u32 = 65;
     pub const GSP_SET_SYSTEM_INFO: u32 = 72;
@@ -964,6 +1147,82 @@ pub mod function {
     pub const EVENT_PERF_BRIDGELESS_INFO_UPDATE: u32 = 0x100f;
     pub const EVENT_GSP_LOCKDOWN_NOTICE: u32 = 0x101c;
     pub const EVENT_GSP_POST_NOCAT_RECORD: u32 = 0x1020;
+}
+
+/// Converts a client `NV2080_ENGINE_TYPE_*` value (`cl2080_notification.h`) into GSP-RM's
+/// internal `RM_ENGINE_TYPE_*` enum (`gpu_engine_type.h` / `gpuGetRmEngineType_IMPL`, 580.126.09)
+/// used to index `GspStaticConfigInfo.engineCaps` / `runlist[]`.
+pub const fn nv2080_to_rm_engine_type(nv2080: u32) -> Option<usize> {
+    let rm = match nv2080 {
+        0x00..=0x12 => nv2080,                 // NULL, GR0..7, COPY0..9
+        0x13..=0x1a => nv2080 + 0x0a,          // NVDEC0..7 -> 0x1d..0x24
+        0x1b..=0x1d => nv2080 + 0x0a,          // NVENC0..2 -> 0x25..0x27
+        0x1e..=0x2a => nv2080 + 0x0b,          // VP..FBFLCN -> 0x29..0x35
+        0x2b..=0x32 => nv2080 + 0x0b,          // NVJPEG0..7 -> 0x36..0x3d
+        0x33 => 0x3e,                          // OFA0
+        0x34..=0x3d => nv2080 - 0x21,          // COPY10..19 -> 0x13..0x1c
+        0x3e => 0x3f,                          // OFA1
+        0x3f => 0x28,                          // NVENC3
+        0x40..=0x53 => (nv2080 - 0x40) + 0x09, // COMP_DECOMP_COPY0..19 -> COPY0..19
+        _ => return None,
+    };
+    Some(rm as usize)
+}
+
+/// Maps `NV2080_ENGINE_TYPE_*` for video/media Falcons to `ENGDESCRIPTOR`
+/// (`MKENGDESC(classId(OBJ*), inst)` from `g_eng_desc_nvoc.h`, 580.126.09).
+pub const fn media_eng_desc(nv2080_engine: u32) -> Option<u32> {
+    match nv2080_engine {
+        0x13..=0x1a => Some((0x8f_99e1 << 8) | (nv2080_engine - 0x13)), // ENG_NVDEC(0..7)
+        0x1b..=0x1d => Some((0xe9_7b6c << 8) | (nv2080_engine - 0x1b)), // ENG_NVENC(0..2)
+        0x3f => Some((0xe9_7b6c << 8) | 3),                             // ENG_NVENC(3)
+        0x2b..=0x32 => Some((0x2b_3a54 << 8) | (nv2080_engine - 0x2b)), // ENG_NVJPG(0..7)
+        0x33 => Some(0xdd_7bab << 8),                                   // ENG_OFA(0)
+        0x3e => Some((0xdd_7bab << 8) | 1),                             // ENG_OFA(1)
+        _ => None,
+    }
+}
+
+/// Multi-generation GSP-RM media/video engine classes (Turing through Blackwell):
+/// NVDEC (`*b0`), NVENC (`*b7`), NVJPG (`*d1`), and OFA (`*fa`).
+pub const fn is_gsp_media_class(class: u32) -> bool {
+    matches!(
+        class,
+        // NVDEC
+        0xb8b0
+            | 0xc4b0
+            | 0xc6b0
+            | 0xc7b0
+            | 0xc9b0
+            | 0xcdb0
+            | 0xceb0
+            | 0xcfb0
+            | 0xd1b0
+            // NVENC
+            | 0xb4b7
+            | 0xc4b7
+            | 0xc7b7
+            | 0xc9b7
+            | 0xceb7
+            | 0xcfb7
+            | 0xd0b7
+            | 0xd1b7
+            // NVJPG
+            | 0xb8d1
+            | 0xc4d1
+            | 0xc9d1
+            | 0xcdd1
+            | 0xcfd1
+            // OFA
+            | 0xb8fa
+            | 0xc6fa
+            | 0xc7fa
+            | 0xc9fa
+            | 0xcdfa
+            | 0xcefa
+            | 0xcffa
+            | 0xd1fa
+    )
 }
 
 // ---- boot RPC payloads ----
@@ -1269,6 +1528,181 @@ mod tests {
     }
 
     #[test]
+    fn turing_booters_parse_from_the_580_bindata() {
+        // g_bindata_kgspGetBinArchiveBooterLoadUcode_TU102.c: header {0, 0x100, 0x8500, 0x6200, 1, 0x100, 0x8400},
+        // patch location 0x8700, one 16-byte signature, patch meta {fuse 0, engine 1 (SEC2), ucode 0xd}
+        let b = parse_booter(include_bytes!("ucode/booter_load_tu102.bin")).unwrap();
+        assert_eq!((b.ns_off, b.ns_size), (0, 0x100));
+        assert_eq!((b.ucode.imem_base_img, b.ucode.imem_size), (0x100, 0x8400));
+        assert_eq!((b.ucode.dmem_base_img, b.ucode.dmem_size), (0x8500, 0x6200));
+        assert_eq!(
+            (b.ucode.sig_base_img, b.ucode.sig_count, b.ucode.sig_size),
+            (0x8700, 1, 16)
+        );
+        assert_eq!(
+            (b.ucode.fuse_ver, b.ucode.engine_id, b.ucode.ucode_id),
+            (0, 1, 0xd)
+        );
+        // ksec2ReadUcodeFuseVersion is 0 on Turing: s_patchBooterUcodeSignature takes the last signature
+        assert_eq!(b.ucode.signature_index(0).unwrap(), 0);
+        let b = parse_booter(include_bytes!("ucode/booter_load_tu116.bin")).unwrap();
+        assert_eq!(
+            (
+                b.ucode.imem_size,
+                b.ucode.dmem_base_img,
+                b.ucode.sig_base_img
+            ),
+            (0x8300, 0x8400, 0x8600)
+        );
+        let u = parse_booter(include_bytes!("ucode/booter_unload_tu102.bin")).unwrap();
+        assert_eq!(
+            (u.ns_size, u.ucode.imem_size, u.ucode.dmem_base_img),
+            (0x100, 0x4b00, 0x4c00)
+        );
+        let u = parse_booter(include_bytes!("ucode/booter_unload_tu116.bin")).unwrap();
+        assert_eq!((u.ucode.imem_size, u.ucode.sig_base_img), (0x4a00, 0x4d00));
+    }
+
+    fn rom_with_fwsec_v2(desc: &[u32; 15], len: usize) -> (Vec<u8>, VbiosFwsec) {
+        let mut rom = vec![0u8; len];
+        for (i, v) in desc.iter().enumerate() {
+            wr32(&mut rom, 0x400 + 4 * i, *v).unwrap();
+        }
+        (
+            rom,
+            VbiosFwsec {
+                desc: 0x400,
+                ..VbiosFwsec::default()
+            },
+        )
+    }
+
+    const V2: [u32; 15] = [
+        60 << 16 | 2 << 8 | 1,
+        0,
+        0,
+        0,
+        0x40,
+        0,
+        0x300,
+        0,
+        0x100,
+        0x180,
+        0x300,
+        0,
+        0x120,
+        0,
+        0,
+    ];
+
+    #[test]
+    fn fwsec_v2_layout_follows_the_descriptor() {
+        let (rom, v) = rom_with_fwsec_v2(&V2, 0x1000);
+        let f = parse_fwsec_v2(&rom, &v).unwrap();
+        assert_eq!((f.rom_code, f.rom_data), (0x43c, 0x73c));
+        assert_eq!((f.imem_ns_pa, f.imem_ns_size), (0, 0x180));
+        assert_eq!((f.imem_sec_pa, f.imem_sec_size), (0x100, 0x200));
+        assert_eq!(
+            (f.code_bytes(), f.data_bytes(), f.interface),
+            (0x300, 0x200, 0x40)
+        );
+        assert!(parse_fwsec(&rom, &v).is_err());
+        let mut d = [0u8; BL_DMEM_DESC_BYTES];
+        write_bl_dmem_desc(&mut d, 0x1_2345_6700, 0x8900, &f).unwrap();
+        assert_eq!(rd32(&d, 0x20).unwrap(), 4);
+        assert_eq!(
+            (rd32(&d, 0x24).unwrap(), rd32(&d, 0x28).unwrap()),
+            (0x2345_6700, 1)
+        );
+        assert_eq!(
+            (rd32(&d, 0x34).unwrap(), rd32(&d, 0x38).unwrap()),
+            (0x100, 0x200)
+        );
+        assert_eq!(
+            (rd64(&d, 0x40).unwrap(), rd32(&d, 0x48).unwrap()),
+            (0x8900, 0x120)
+        );
+    }
+
+    #[test]
+    fn fwsec_v2_is_found_through_the_bit_table_as_app_05() {
+        let mut rom = rom_with_fwsec();
+        rom[0x304] = 0x05;
+        for (i, v) in V2.iter().enumerate() {
+            wr32(&mut rom, 0x400 + 4 * i, *v).unwrap();
+        }
+        let v = find_fwsec(&rom).unwrap();
+        assert_eq!(v.desc, 0x400);
+        assert_eq!(parse_fwsec_v2(&rom, &v).unwrap().rom_data, 0x73c);
+        rom[0x304] = 0x45;
+        assert!(find_fwsec(&rom).is_err());
+        // a 0x05 entry with a V1 descriptor first: skipped for the 0x85 entry after it
+        rom[0x303] = 2;
+        rom[0x304] = 0x05;
+        wr32(&mut rom, 0x306, 0x800).unwrap();
+        wr32(&mut rom, 0x800, 60 << 16 | 1 << 8 | 1).unwrap();
+        rom[0x30a] = 0x85;
+        wr32(&mut rom, 0x30c, 0x400).unwrap();
+        assert_eq!(find_fwsec(&rom).unwrap().desc, 0x400);
+        rom[0x30a] = 0x45;
+        assert!(find_fwsec(&rom).is_err());
+        // a 0x05 entry whose V2 header is the ROM's last word: its body is missing, the 0x85 after it is taken
+        rom[0x30a] = 0x85;
+        let end = rom.len() - 4;
+        wr32(&mut rom, 0x306, end as u32).unwrap();
+        wr32(&mut rom, end, 60 << 16 | 2 << 8 | 1).unwrap();
+        assert_eq!(find_fwsec(&rom).unwrap().desc, 0x400);
+    }
+
+    #[test]
+    fn vga_workspace_past_the_end_of_fb_is_refused() {
+        assert!(fb_layout(8192, u32::MAX).is_err());
+        assert_eq!(
+            fb_layout(8192, 0x01ff_f008).unwrap().vga_addr,
+            0x1_fff0_0000
+        );
+    }
+
+    #[test]
+    fn fwsec_v2_out_of_range_is_refused() {
+        // the DMEM image ends at 0x73c + 0x120: one byte short of ROM
+        let (rom, v) = rom_with_fwsec_v2(&V2, 0x85b);
+        assert!(parse_fwsec_v2(&rom, &v).is_err());
+        for (field, value) in [(9usize, 0x400u32), (4, 0x120), (11, 0x100), (5, 0x10)] {
+            let mut d = V2;
+            d[field] = value;
+            let (rom, v) = rom_with_fwsec_v2(&d, 0x1000);
+            assert!(parse_fwsec_v2(&rom, &v).is_err(), "field {field}");
+        }
+    }
+
+    #[test]
+    fn turing_fb_size_comes_from_the_local_memory_range() {
+        assert_eq!(local_memory_range_mb(8 << 4 | 10), 8192);
+        assert_eq!(local_memory_range_mb(1 << 4 | 13), 8192);
+        // ECC on a 16 GiB T4: 15/16
+        assert_eq!(local_memory_range_mb(1 << 30 | 1 << 4 | 14), 15360);
+        assert_eq!(local_memory_range_mb(0xbadf_1100), 0);
+        assert!(fb_layout(local_memory_range_mb(u32::MAX), 0).is_err());
+    }
+
+    #[test]
+    fn turing_heap_is_libos2() {
+        // an 8 GiB TU104 with the VGA workspace at the end of FB and a 30 MB GSP-RM image
+        let mut l = fb_layout(8192, 0).unwrap();
+        assert_eq!(l.frts_addr, 0x1_ffe0_0000);
+        l.place_wpr2(0x1000, 30_000_000, true).unwrap();
+        assert_eq!((l.boot_addr, l.elf_addr), (0x1_ffdf_f000, 0x1_fe16_0000));
+        // 0 + 8 + 1 + 96 MiB
+        assert_eq!((l.heap_addr, l.heap_size), (0x1_f780_0000, 0x690_0000));
+        assert_eq!((l.wpr2_addr, l.nonwpr_addr), (0x1_f770_0000, 0x1_f760_0000));
+        // a heap that would reach below the scrubbed 256 MiB is cut to fit
+        let mut l = fb_layout(8192, 0).unwrap();
+        l.place_wpr2(0x1000, 200 << 20, true).unwrap();
+        assert_eq!(l.heap_size, 51 << 20);
+    }
+
+    #[test]
     fn truncated_booters_are_refused() {
         let full = include_bytes!("ucode/booter_load_ga102.bin");
         for len in [0usize, 8, 0x20, 0x340, 0x356, 0x1000] {
@@ -1297,7 +1731,7 @@ mod tests {
         let mut l = fb_layout(24576, 1).unwrap();
         assert_eq!((l.vga_addr, l.vga_size), (0x5_fff0_0000, 0x10_0000));
         assert_eq!(l.frts_addr, 0x5_ffe0_0000);
-        l.place_wpr2(0x6000, 74_985_472).unwrap();
+        l.place_wpr2(0x6000, 74_985_472, false).unwrap();
         assert_eq!(l.boot_addr, 0x5_ffdf_a000);
         assert_eq!(l.elf_addr, 0x5_fb67_0000);
         assert_eq!((l.heap_addr, l.heap_size), (0x5_f350_0000, 0x810_0000));
@@ -1366,6 +1800,7 @@ mod tests {
         rom[0x303] = 1;
         rom[0x304] = 0x85;
         wr32(&mut rom, 0x306, 0x400).unwrap();
+        wr32(&mut rom, 0x400, 44 << 16 | 3 << 8 | 1).unwrap(); // FALCON_UCODE_DESC_V3 header
         rom
     }
 
@@ -1495,5 +1930,156 @@ mod tests {
         assert_eq!(main_ctx_buffer_size(0x15_6000, 64, true), 0x19_6000);
         // Without per-subcontext header support, keep the raw base size.
         assert_eq!(main_ctx_buffer_size(0x9_d800, 64, false), 0x9_d800);
+    }
+
+    #[test]
+    fn nv2080_to_rm_engine_type_and_media_eng_desc_match_580() {
+        assert_eq!(nv2080_to_rm_engine_type(0x01), Some(0x01)); // GR0
+        assert_eq!(nv2080_to_rm_engine_type(0x0b), Some(0x0b)); // COPY2
+        assert_eq!(nv2080_to_rm_engine_type(0x34), Some(0x13)); // COPY10
+        assert_eq!(nv2080_to_rm_engine_type(0x13), Some(0x1d)); // NVDEC0
+        assert_eq!(nv2080_to_rm_engine_type(0x1a), Some(0x24)); // NVDEC7
+        assert_eq!(nv2080_to_rm_engine_type(0x1b), Some(0x25)); // NVENC0
+        assert_eq!(nv2080_to_rm_engine_type(0x1d), Some(0x27)); // NVENC2
+        assert_eq!(nv2080_to_rm_engine_type(0x3f), Some(0x28)); // NVENC3
+        assert_eq!(nv2080_to_rm_engine_type(0x1e), Some(0x29)); // VP
+        assert_eq!(nv2080_to_rm_engine_type(0x22), Some(0x2d)); // SW
+        assert_eq!(nv2080_to_rm_engine_type(0x26), Some(0x31)); // SEC2
+        assert_eq!(nv2080_to_rm_engine_type(0x2b), Some(0x36)); // NVJPEG0
+        assert_eq!(nv2080_to_rm_engine_type(0x33), Some(0x3e)); // OFA0
+        assert_eq!(nv2080_to_rm_engine_type(0x3e), Some(0x3f)); // OFA1
+        assert_eq!(nv2080_to_rm_engine_type(0xff), None);
+
+        assert_eq!(media_eng_desc(0x13), Some(0x8f99_e100)); // ENG_NVDEC(0)
+        assert_eq!(media_eng_desc(0x1b), Some(0xe97b_6c00)); // ENG_NVENC(0)
+        assert_eq!(media_eng_desc(0x3f), Some(0xe97b_6c03)); // ENG_NVENC(3)
+        assert_eq!(media_eng_desc(0x2b), Some(0x2b3a_5400)); // ENG_NVJPG(0)
+        assert_eq!(media_eng_desc(0x33), Some(0xdd7b_ab00)); // ENG_OFA(0)
+        assert_eq!(media_eng_desc(0x3e), Some(0xdd7b_ab01)); // ENG_OFA(1)
+        assert_eq!(media_eng_desc(0x01), None);
+
+        assert!(is_gsp_media_class(0xc7b7)); // Ampere/Ada NVENC
+        assert!(is_gsp_media_class(0xc7b0)); // Ampere/Ada NVDEC
+        assert!(is_gsp_media_class(0xc4d1)); // Ampere NVJPG
+        assert!(is_gsp_media_class(0xc6fa)); // Ampere OFA
+        assert!(!is_gsp_media_class(0xc7c0)); // Compute, not media
+    }
+
+    #[test]
+    fn bar1_identity_extent_rounds_the_last_pd0_up() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        // GA107 (RTX A2000 8GB Laptop), BAR1 left at its 256 MiB power-on size: one partial PD0.
+        assert_eq!(
+            bar1_identity_extent(256 * MIB, 8 * GIB),
+            Some((256 * MIB, 1))
+        );
+        // The smallest size the card's Resizable BAR capability offers.
+        assert_eq!(bar1_identity_extent(64 * MIB, 8 * GIB), Some((64 * MIB, 1)));
+        // Whole PD0s are counted as before.
+        assert_eq!(
+            bar1_identity_extent(512 * MIB, 8 * GIB),
+            Some((512 * MIB, 1))
+        );
+        assert_eq!(bar1_identity_extent(8 * GIB, 8 * GIB), Some((8 * GIB, 16)));
+        // BAR1 longer than video memory: the window stops at video memory rounded up to one PD0.
+        assert_eq!(bar1_identity_extent(16 * GIB, 8 * GIB), Some((8 * GIB, 16)));
+        assert_eq!(
+            bar1_identity_extent(16 * GIB, 8 * GIB - 64 * MIB),
+            Some((8 * GIB, 16))
+        );
+        // No BAR1, no video memory, or more than one PD1 page reaches.
+        assert_eq!(bar1_identity_extent(0, 8 * GIB), None);
+        assert_eq!(bar1_identity_extent(256 * MIB, 0), None);
+        assert_eq!(bar1_identity_extent(1024 * GIB, 1024 * GIB), None);
+        assert_eq!(
+            bar1_identity_extent(512 * GIB, 512 * GIB),
+            Some((512 * GIB, 1024))
+        );
+    }
+
+    #[test]
+    fn ga107m_rtx3050_mobile_4gib_headless_wpr2_and_sysinfo() {
+        use crate::gpu::chip_arch::BootId;
+        use crate::gpu::gsp_boot::GspFirmwareChipFamily;
+        use crate::gpu::gsp_ucode;
+
+        let id = BootId::from_pmc_boot(0xb770_00a1, 0x1770_00a1);
+        let family = GspFirmwareChipFamily::from_boot_id(&id);
+        assert_eq!(family, GspFirmwareChipFamily::Ga10x);
+        assert!(gsp_ucode::bootloader_for(family).is_some());
+        let profile = id.profile().expect("GA107 profile");
+        assert_eq!(profile.boot42_arch, 0x17);
+        assert_eq!(profile.boot42_impl, 0x7);
+        assert_eq!(profile.compute_class, 0xc7c0);
+        assert_eq!(profile.three_d_class, 0xc797);
+        assert_eq!(profile.channel_class, 0xc56f);
+        assert_eq!(profile.copy_engine_class, 0xc7b5);
+        assert_eq!(profile.usermode_class, Some(0xc461));
+        assert_eq!(profile.gsp_firmware, Some("gsp_ga10x.bin"));
+        assert_eq!(
+            GspFirmwareChipFamily::from_boot_id(&BootId::from_pmc_boot(0x1770_00a1, 0x1770_0000)),
+            GspFirmwareChipFamily::Ga10x
+        );
+
+        // Headless Optimus GA107M (4 GiB VRAM, VGA workspace register = 0):
+        // VGA workspace defaults to top 1 MiB, FRTS reserves 1 MiB below it.
+        let mut l = fb_layout_for_family(4096, 0, true).unwrap();
+        assert_eq!(l.fb_size, 4096u64 << 20);
+        assert_eq!(l.vga_addr, (4096u64 << 20) - 0x10_0000);
+        assert_eq!(l.vga_size, 0x10_0000);
+        assert_eq!(l.frts_size, 0x10_0000);
+        assert_eq!(l.frts_addr, l.vga_addr - 0x10_0000);
+
+        let boot_len = gsp_ucode::bootloader_for(family).unwrap().image.len() as u64;
+        l.place_wpr2(boot_len, 74_985_472, false).unwrap();
+        assert!(l.nonwpr_addr < l.wpr2_addr);
+        assert!(l.wpr2_addr < l.heap_addr);
+        assert!(l.heap_addr + l.heap_size <= l.elf_addr);
+        assert!(l.elf_addr + l.elf_size <= l.boot_addr);
+        assert!(l.boot_addr + l.boot_size <= l.frts_addr);
+        assert_eq!(l.wpr2_addr + l.wpr2_size, l.frts_addr + l.frts_size);
+        // Must leave > 3.5 GiB client VRAM below non-WPR heap on a 4 GiB card.
+        assert!(l.nonwpr_addr > (3500u64 << 20));
+
+        // 4092 MiB usable FB variant (NV_USABLE_FB_SIZE_IN_MB trimmed by 4 MiB).
+        let mut l_trim = fb_layout_for_family(4092, 0, true).unwrap();
+        l_trim.place_wpr2(boot_len, 74_985_472, false).unwrap();
+        assert_eq!(l_trim.fb_size, 4092u64 << 20);
+        assert!(l_trim.nonwpr_addr > (3500u64 << 20));
+
+        // RTX 3050 Mobile (10de:25a2, Dell 1028:0b19, 32-bit BAR0, 4 GiB BAR1, FLR+, I/O BAR).
+        let mut buf = vec![0u8; SYSTEM_INFO_BYTES];
+        let s = SystemInfo {
+            bar0: 0x7100_0000,
+            bar1: 0x60_0000_0000,
+            bar3: 0x61_0000_0000,
+            io: 0x3000,
+            bdf: 0x0100,
+            pci_config_mirror_base: 0x08_8000,
+            pci_config_mirror_size: 0x1000,
+            vendor: 0x10de,
+            device: 0x25a2,
+            subsystem_vendor: 0x1028,
+            subsystem_device: 0x0b19,
+            revision: 0xa1,
+            behind_bridge: true,
+            flr_supported: true,
+            bar0_64b: false,
+            is_passthru: false,
+            link_cap: 0x0043_f104,
+            host_page_size: 4096,
+            ..SystemInfo::default()
+        };
+        write_system_info(&mut buf, &s).unwrap();
+        assert_eq!(rd64(&buf, 0x00).unwrap(), 0x7100_0000);
+        assert_eq!(rd64(&buf, 0x08).unwrap(), 0x60_0000_0000);
+        assert_eq!(rd64(&buf, 0x18).unwrap(), 0x3000);
+        assert_eq!(rd16(&buf, 0x58).unwrap(), 0x10de);
+        assert_eq!(rd16(&buf, 0x5a).unwrap(), 0x25a2);
+        assert_eq!(rd16(&buf, 0x5c).unwrap(), 0x1028);
+        assert_eq!(rd16(&buf, 0x5e).unwrap(), 0x0b19);
+        assert_eq!(rd32(&buf, 0x60).unwrap(), 0xa1);
+        assert_eq!(buf[0x7e], 0); // 32-bit BAR0
     }
 }

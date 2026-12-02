@@ -34,9 +34,13 @@ const VF_MMU_INVALIDATE_PDB: u32 = 0xb8_0000 + 0x30a0;
 const VF_MMU_INVALIDATE_UPDB: u32 = 0xb8_0000 + 0x30a4;
 const VF_MMU_INVALIDATE: u32 = 0xb8_0000 + 0x30b0;
 
-/// Kernel-side video memory: 512 MiB at the top of the client heap.
-pub(crate) const INTERNAL_BYTES: u64 = 512 << 20;
-const INTERNAL_PAGES: usize = (INTERNAL_BYTES >> 12) as usize;
+/// Kernel-side video memory at the top of the client heap: a 32nd of the heap, 128 to 512 MiB (an 8 GiB Turing card
+/// keeps room for its CUDA working set; peak use measured there with llama.cpp was 11 MiB).
+pub(crate) const fn internal_bytes(heap: u64) -> u64 {
+    let b = heap / 32;
+    let b = if b < (128 << 20) { 128 << 20 } else if b > (512 << 20) { 512 << 20 } else { b };
+    b & !0x1f_ffff
+}
 
 /// `SPLIT_VAS_SERVER_RM_MANAGED_VA_START` / `_SIZE`: GSP-RM's range in a kernel-managed VA space.
 pub(crate) const SPLIT_VAS_START: u64 = 0x1_0000_0000;
@@ -65,8 +69,14 @@ pub(crate) struct Ga10xMem {
     map: *mut u64,
     pub int_used: u64,
     pub int_peak: u64,
+    int_pages: usize,
     /// VRAM [0, bar1_mapped) is at BAR1 [0, bar1_mapped).
     pub bar1_mapped: u64,
+    /// A TU10x / TU11x GPU: its engines are exposed by NVIDIA's rule for a Turing (`gsp_split_turing`).
+    pub turing: bool,
+    /// Turing: `NV2080_CTRL_CE_UPDATE_CLASS_DB_PARAMS.stubbedCeMask` (bit i: COPYi has no physical engine), with
+    /// the copy engines GSP-RM gave no runlist added.
+    pub ce_stubbed: u32,
 }
 
 impl Ga10xMem {
@@ -83,13 +93,15 @@ impl Ga10xMem {
         self.bar1_phys = bar1_phys;
         self.bar1_size = bar1_size;
         let heap = info.heap_limit - info.heap_base + 1;
-        if heap < 2 * INTERNAL_BYTES {
+        let internal = internal_bytes(heap);
+        if heap < 2 * internal {
             return Err(ENOSPC);
         }
+        self.int_pages = (internal >> 12) as usize;
         self.int_top = (info.heap_limit + 1) & !0x1f_ffff;
-        self.int_floor = self.int_top - INTERNAL_BYTES;
+        self.int_floor = self.int_top - internal;
         self.client_last = self.int_floor - 1;
-        let p = crate::ga10x_gsp::alloc_zeroed(INTERNAL_PAGES / 8).cast::<u64>();
+        let p = crate::ga10x_gsp::alloc_zeroed(self.int_pages / 8).cast::<u64>();
         if p.is_null() {
             return Err(ENOMEM);
         }
@@ -99,6 +111,14 @@ impl Ga10xMem {
 
     pub fn fini(&mut self) {
         if !self.map.is_null() {
+            crate::ga10x_gsp::note(
+                self.regs.0,
+                b"kernel-side video memory: peak, in use at teardown, reserved\0",
+                self.int_peak,
+                self.int_used,
+                (self.int_pages as u64) << 12,
+                0,
+            );
             crate::ga10x_gsp::free(self.map.cast());
             self.map = core::ptr::null_mut();
         }
@@ -183,7 +203,7 @@ impl Ga10xMem {
         let floor_page = (self.int_floor >> 12) as usize;
         let r = (step - floor_page % step) % step;
         let mut i = r;
-        while i + n <= INTERNAL_PAGES {
+        while i + n <= self.int_pages {
             match (i..i + n).find(|&k| self.bit(k)) {
                 None => {
                     self.set_bits(i, n, true);
@@ -283,15 +303,23 @@ impl Ga10xMem {
     /// Maps video memory 1:1 into BAR1 under GSP-RM's BAR1 root (2 MiB pages), then checks a word both ways. The
     /// extent is published (`bar1_mapped`) only once the invalidate and the check succeeded; on any failure the
     /// tables go back.
+    ///
+    /// The window can be shorter than video memory and shorter than one PD0 covers (`fw::bar1_identity_extent`). The
+    /// last PD0 is then filled only as far as BAR1 goes; its other PTEs stay invalid (`alloc` zeroes the page).
     #[inline(never)]
     pub fn bar1_identity(&mut self) -> Result<(), i32> {
-        let len = self
-            .bar1_size
-            .min(fw::align_up(self.info.fb_length, 512 << 20));
-        let n_pd0 = (len >> 29) as usize; // one PD0 (256 x 2 MiB) per 512 MiB
-        if n_pd0 == 0 || len > (512 << 30) {
+        let Some((len, n_pd0)) = fw::bar1_identity_extent(self.bar1_size, self.info.fb_length)
+        else {
+            crate::ga10x_gsp::error(
+                self.regs.0,
+                b"BAR1 window: no usable extent (BAR1 bytes, video memory bytes)\0",
+                self.bar1_size,
+                self.info.fb_length,
+                0,
+                0,
+            );
             return Err(EINVAL);
-        }
+        };
         let root = self.info.bar1_pde;
         let old = self.rd64(root);
         let pd2 = self.alloc(0x1000, 0x1000);
@@ -438,11 +466,28 @@ impl Ga10xMem {
         Some(child)
     }
 
+    /// Looks up the child table of an MMU v2 directory entry without allocating.
+    fn pde_child_ro(&self, table: u64, off: u64) -> Option<u64> {
+        let e = self.rd64(table + off);
+        if (e >> 1) & 3 != 0 {
+            Some(((e >> 8) & ((1 << 46) - 1)) << 12)
+        } else {
+            None
+        }
+    }
+
     /// Maps one 4 KiB page at `va` in the kernel-managed space with root `root` (PD3): PD3 (4 x 8 B, VA 48:47), PD2
     /// (512 x 8 B, 46:38), PD1 (512 x 8 B, 37:29), PD0 (256 x 16 B, 28:21; the small-page table in the upper 8
-    /// bytes), PT (512 x 8 B, 20:12). `sys`: coherent system memory.
+    /// bytes), PT (512 x 8 B, 20:12). `sys`: coherent system memory. `kind`: `NV_MMU_VER2_PTE_KIND` (bits 63:56).
     #[inline(never)]
-    pub fn map4k(&mut self, root: u64, va: u64, pa: u64, sys: bool) -> Result<(), i32> {
+    pub fn map4k_kind(
+        &mut self,
+        root: u64,
+        va: u64,
+        pa: u64,
+        sys: bool,
+        kind: u8,
+    ) -> Result<(), i32> {
         let pd2 = self.pde_child(root, ((va >> 47) & 3) * 8).ok_or(ENOMEM)?;
         let pd1 = self
             .pde_child(pd2, ((va >> 38) & 0x1ff) * 8)
@@ -453,16 +498,52 @@ impl Ga10xMem {
         let pt = self
             .pde_child(pd0, ((va >> 21) & 0xff) * 16 + 8)
             .ok_or(ENOMEM)?;
-        // PTE: valid, aperture 0 video / 2 coherent system (+ VOL), address 53:8, kind 0
-        let pte = (pa >> 4) | 1 | if sys { (2 << 1) | (1 << 3) } else { 0 };
+        // PTE: valid, aperture 0 video / 2 coherent system (+ VOL), address 53:8, kind 63:56
+        let pte = (pa >> 4)
+            | 1
+            | if sys { (2 << 1) | (1 << 3) } else { 0 }
+            | (u64::from(kind) << 56);
         self.wr64(pt + ((va >> 12) & 0x1ff) * 8, pte);
         Ok(())
+    }
+
+    /// Maps one 4 KiB page with kind 0 (pitch).
+    #[inline(never)]
+    pub fn map4k(&mut self, root: u64, va: u64, pa: u64, sys: bool) -> Result<(), i32> {
+        self.map4k_kind(root, va, pa, sys, 0)
+    }
+
+    /// Clears one 4 KiB PTE at `va` in the kernel-managed space with root `root`, if present.
+    #[inline(never)]
+    pub fn unmap4k(&mut self, root: u64, va: u64) {
+        let Some(pd2) = self.pde_child_ro(root, ((va >> 47) & 3) * 8) else {
+            return;
+        };
+        let Some(pd1) = self.pde_child_ro(pd2, ((va >> 38) & 0x1ff) * 8) else {
+            return;
+        };
+        let Some(pd0) = self.pde_child_ro(pd1, ((va >> 29) & 0x1ff) * 8) else {
+            return;
+        };
+        let Some(pt) = self.pde_child_ro(pd0, ((va >> 21) & 0xff) * 16 + 8) else {
+            return;
+        };
+        self.wr64(pt + ((va >> 12) & 0x1ff) * 8, 0);
     }
 
     /// `GspStaticConfigInfo.engineCaps` by `NV2080_ENGINE_TYPE` (on an RTX 3090: GR0 1, COPY0..4 9..0xd, NVDEC0
     /// 0x13, NVENC0 0x1b, SW 0x22, SEC2 0x26, OFA 0x33). NVIDIA's kernel side exposes all but SEC2 and COPY4 (its
     /// GET_ENGINES_V2 and CE_GET_ALL_CAPS answers on this card; CE4 work faults with RC 71 when a client uses it).
     pub fn engine_exposed(&self, t: u32) -> bool {
+        if self.turing {
+            // TU1xx: every engine with a class (no SEC2 class) but the copy engines GSP-RM reports stubbed
+            // (`kceUpdateClassDB_KERNEL`, `gpuUpdateEngineTable_IMPL`); COPY4 is a real engine on a TU116
+            return nv_rs_core::gpu::gsp_split_turing::engine_exposed(
+                &self.info.engine_caps,
+                self.ce_stubbed,
+                t,
+            );
+        }
         if t == 0x26 || t == 0xd || t >= 96 {
             return false;
         }

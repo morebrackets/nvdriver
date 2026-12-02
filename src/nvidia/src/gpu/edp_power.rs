@@ -47,7 +47,7 @@ impl EdpPowerSequencer {
         if self.last_transition_ms != 0
             && now_ms.saturating_sub(self.last_transition_ms) < u64::from(self.power_off_to_on_ms)
         {
-            return NvStatus(0x59); // NV_ERR_STATE_IN_USE (T12 cooldown active)
+            return NvStatus(0x63); // NV_ERR_STATE_IN_USE (T12 cooldown active)
         }
         self.state = EdpPanelState::PowerRailOn;
         self.last_transition_ms = now_ms;
@@ -60,7 +60,7 @@ impl EdpPowerSequencer {
             return NvStatus(0x40);
         }
         if now_ms.saturating_sub(self.last_transition_ms) < u64::from(self.power_on_to_ml_ms) {
-            return NvStatus(0x59); // T1/T3 delay not yet satisfied
+            return NvStatus(0x63); // NV_ERR_STATE_IN_USE (T1/T3 delay not yet satisfied)
         }
         self.state = EdpPanelState::MainLinkTrained;
         self.last_transition_ms = now_ms;
@@ -92,12 +92,12 @@ mod tests {
     fn edp_enforces_power_on_to_ml_and_t12_cooldown() {
         let mut edp = EdpPowerSequencer::new();
         assert_eq!(edp.power_on_rail(1000), NvStatus::OK);
-        assert_eq!(edp.enable_main_link(1100), NvStatus(0x59)); // < 200ms
+        assert_eq!(edp.enable_main_link(1100), NvStatus(0x63)); // < 200ms
         assert_eq!(edp.enable_main_link(1250), NvStatus::OK);
         assert_eq!(edp.enable_backlight(1300), NvStatus::OK);
 
         edp.power_off(2000);
-        assert_eq!(edp.power_on_rail(2200), NvStatus(0x59)); // T12 < 500ms
+        assert_eq!(edp.power_on_rail(2200), NvStatus(0x63)); // T12 < 500ms
         assert_eq!(edp.power_on_rail(2600), NvStatus::OK);
     }
 }

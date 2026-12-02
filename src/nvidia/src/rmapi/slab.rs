@@ -223,10 +223,18 @@ impl<T, const CAP: usize, A: RmAlloc> Slab<T, CAP, A> {
     /// Returns the index of a free (`None`) slot, growing the backing slab if needed.
     /// Returns `None` if `CAP != 0` is reached or memory allocation fails.
     pub fn alloc_slot(&mut self) -> Option<usize> {
-        if let Some(pos) = self.slots.as_slice().iter().position(Option::is_none) {
-            return Some(pos);
+        self.alloc_slot_from(0)
+    }
+
+    /// Like `alloc_slot`, but begins searching for a free (`None`) slot at `start_hint`
+    /// so multi-segment allocations avoid quadratic rescans over already-filled slots.
+    pub fn alloc_slot_from(&mut self, start_hint: usize) -> Option<usize> {
+        let slice = self.slots.as_slice();
+        let start = start_hint.min(slice.len());
+        if let Some(rel) = slice[start..].iter().position(Option::is_none) {
+            return Some(start + rel);
         }
-        if CAP != 0 && self.slots.as_slice().len() >= CAP {
+        if CAP != 0 && slice.len() >= CAP {
             return None;
         }
         self.slots.push_none()

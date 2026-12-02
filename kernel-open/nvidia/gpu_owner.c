@@ -36,6 +36,7 @@ struct nv_rs_gpu_owner {
     struct completion runtime_hshub_done;
     wait_queue_head_t runtime_wq;
     struct task_struct *runtime_task;
+    atomic_t runtime_starting;
     bool runtime_started;
     bool runtime_parked;
     bool runtime_stop_req;
@@ -76,12 +77,56 @@ module_param(live_pci_irq, bool, 0444);
 MODULE_PARM_DESC(live_pci_irq, "Storm-guarded PCI IRQ arming in LiveEngine (default on; pass 0 to disable)");
 bool nv_rs_live_pci_irq(void) { return live_pci_irq; }
 static unsigned int v100_hbm_ndiv = 0;
-module_param(v100_hbm_ndiv, uint, 0644);
+static atomic_t v100_hbm_ndiv_gen = ATOMIC_INIT(0);
+static int v100_hbm_ndiv_set(const char *val, const struct kernel_param *kp)
+{
+    int ret = param_set_uint(val, kp);
+    if (ret == 0) {
+        smp_wmb();
+        atomic_inc(&v100_hbm_ndiv_gen);
+    }
+    return ret;
+}
+static const struct kernel_param_ops v100_hbm_ndiv_ops = {
+    .set = v100_hbm_ndiv_set,
+    .get = param_get_uint,
+};
+module_param_cb(v100_hbm_ndiv, &v100_hbm_ndiv_ops, &v100_hbm_ndiv, 0644);
 MODULE_PARM_DESC(v100_hbm_ndiv, "Live GV100/V100 HBM2 PLL NDIV target (runtime-writable via sysfs; default 0=stock 877.5MHz safe across all silicon bins; opt-in 82=1107MHz V100S +26%, 80=1080MHz +23%, 78=1053MHz +20%, 67=905MHz)");
 u32 nv_rs_v100_hbm_ndiv(void) { return READ_ONCE(v100_hbm_ndiv); }
+u32 nv_rs_v100_hbm_ndiv_gen(void)
+{
+    u32 gen = (u32)atomic_read(&v100_hbm_ndiv_gen);
+    smp_rmb();
+    return gen;
+}
 static char v100_hbm_ndiv_map[256] = "";
-module_param_string(v100_hbm_ndiv_map, v100_hbm_ndiv_map, sizeof(v100_hbm_ndiv_map), 0644);
+static atomic_t v100_hbm_ndiv_map_gen = ATOMIC_INIT(0);
+static int v100_hbm_ndiv_map_set(const char *val, const struct kernel_param *kp)
+{
+    int ret = param_set_copystring(val, kp);
+    if (ret == 0) {
+        smp_wmb();
+        atomic_inc(&v100_hbm_ndiv_map_gen);
+    }
+    return ret;
+}
+static const struct kernel_param_ops v100_hbm_ndiv_map_ops = {
+    .set = v100_hbm_ndiv_map_set,
+    .get = param_get_string,
+};
+static struct kparam_string v100_hbm_ndiv_map_kps = {
+    .maxlen = sizeof(v100_hbm_ndiv_map),
+    .string = v100_hbm_ndiv_map,
+};
+module_param_cb(v100_hbm_ndiv_map, &v100_hbm_ndiv_map_ops, &v100_hbm_ndiv_map_kps, 0644);
 MODULE_PARM_DESC(v100_hbm_ndiv_map, "Optional per-PCI-BDF GV100 HBM2 NDIV overrides, e.g. '0000:81:00.0=67,82:00.0=82' (runtime-writable via sysfs)");
+u32 nv_rs_v100_hbm_ndiv_map_gen(void)
+{
+    u32 gen = (u32)atomic_read(&v100_hbm_ndiv_map_gen);
+    smp_rmb();
+    return gen;
+}
 size_t nv_rs_v100_hbm_ndiv_map_copy(u8 *out, size_t cap)
 {
     size_t n;
@@ -99,6 +144,33 @@ void nv_rs_hbm_clock_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv, u
             from_khz / 1000, (from_khz % 1000) / 100,
             to_khz / 1000, (to_khz % 1000) / 100,
             from_ndiv, to_ndiv, lock_us);
+}
+void nv_rs_hbm_clock_backoff_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv,
+                                 u32 lock_us, u32 reason_mask)
+{
+    char reasons[96];
+    int pos = 0;
+
+    reasons[0] = '\0';
+    if (reason_mask & (1u << 1))
+        pos += scnprintf(reasons + pos, sizeof(reasons) - pos, "%sFBPA DRAM ECC DBE",
+                         pos ? ", " : "");
+    if (reason_mask & (1u << 0))
+        pos += scnprintf(reasons + pos, sizeof(reasons) - pos, "%sFBPA DRAM ECC SBE",
+                         pos ? ", " : "");
+    if (reason_mask & (1u << 2))
+        pos += scnprintf(reasons + pos, sizeof(reasons) - pos, "%sCE scrub timeout",
+                         pos ? ", " : "");
+    if (reason_mask & (1u << 3))
+        pos += scnprintf(reasons + pos, sizeof(reasons) - pos, "%sECC poison Xid",
+                         pos ? ", " : "");
+    if (pos == 0)
+        scnprintf(reasons, sizeof(reasons), "unknown (0x%x)", reason_mask);
+
+    pr_warn("nvidia_rs: GV100 HBM2 adaptive backoff: %u.%u MHz -> %u.%u MHz (NDIV %u -> %u, locked in %u us, reason: %s)\n",
+            from_khz / 1000, (from_khz % 1000) / 100,
+            to_khz / 1000, (to_khz % 1000) / 100,
+            from_ndiv, to_ndiv, lock_us, reasons);
 }
 static unsigned int v100_p0_gpc_ndiv = 190;
 module_param(v100_p0_gpc_ndiv, uint, 0644);
@@ -385,16 +457,34 @@ int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci)
 
 int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
 {
+    struct nv_rs_pci *pci;
     struct task_struct *task;
     int err, slot = -1, i;
     if (!owner || !runtime_engines)
         return 0;
-    mutex_lock(&owner->runtime_lock);
-    if (owner->runtime_started) {
-        err = owner->runtime_error;
-        mutex_unlock(&owner->runtime_lock);
+    /* Acquire a runtime-PM power reference BEFORE taking runtime_lock so any
+     * concurrent runtime suspend finishes first and no new runtime suspend can
+     * start while startup waits on runtime_ready (breaks the AB-BA deadlock
+     * between Linux PM runtime and runtime_lock). Inside a PM resume callback
+     * (pm_resuming > 0), nv_rs_pci_power_get takes a non-blocking reference. */
+    pci = nv_rs_gpu_owner_pci_get(owner);
+    if (!pci)
+        return -ENODEV;
+    err = nv_rs_pci_power_get(pci);
+    if (err) {
+        nv_rs_pci_put(pci);
         return err;
     }
+    mutex_lock(&owner->runtime_lock);
+    if (READ_ONCE(owner->runtime_started)) {
+        err = owner->runtime_error;
+        mutex_unlock(&owner->runtime_lock);
+        nv_rs_pci_power_put(pci);
+        nv_rs_pci_put(pci);
+        return err;
+    }
+    atomic_inc(&owner->runtime_starting);
+    smp_mb__after_atomic();
     init_completion(&owner->runtime_ready);
     init_completion(&owner->runtime_stop);
     init_completion(&owner->runtime_stopped);
@@ -418,7 +508,10 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     }
     if (slot < 0) {
         mutex_unlock(&runtime_owner_lock);
+        atomic_dec(&owner->runtime_starting);
         mutex_unlock(&owner->runtime_lock);
+        nv_rs_pci_power_put(pci);
+        nv_rs_pci_put(pci);
         return -ENOSPC;
     }
     nv_rs_runtime_owners[slot] = owner;
@@ -430,7 +523,10 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
             nv_rs_runtime_owners[slot] = NULL;
         mutex_unlock(&runtime_owner_lock);
         err = PTR_ERR(task);
+        atomic_dec(&owner->runtime_starting);
         mutex_unlock(&owner->runtime_lock);
+        nv_rs_pci_power_put(pci);
+        nv_rs_pci_put(pci);
         return err;
     }
     WRITE_ONCE(owner->runtime_task, task);
@@ -442,8 +538,23 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     } else {
         smp_store_release(&owner->runtime_started, true);
     }
+    atomic_dec(&owner->runtime_starting);
     mutex_unlock(&owner->runtime_lock);
+    nv_rs_pci_power_put(pci);
+    nv_rs_pci_put(pci);
     return err;
+}
+
+bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner)
+{
+    if (!owner)
+        return false;
+    /* Lockless read so PM runtime suspend callbacks never block on runtime_lock
+     * while startup holds it waiting for the worker's power reference, and keep
+     * the device active while teardown is still retiring the worker. */
+    return smp_load_acquire(&owner->runtime_started) ||
+           smp_load_acquire(&owner->runtime_stopping) ||
+           atomic_read(&owner->runtime_starting) > 0;
 }
 
 void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
@@ -451,14 +562,14 @@ void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
     if (!owner)
         return;
     mutex_lock(&owner->runtime_lock);
-    if (owner->runtime_started) {
+    if (READ_ONCE(owner->runtime_started)) {
         bool stopped;
 
         /* Mark teardown in progress and drop runtime_started before waking the
          * worker so concurrent diagnostic open_gpu calls see -EBUSY rather than
          * reusing a dying session or racing into first-open before retirement. */
         smp_store_release(&owner->runtime_stopping, true);
-        WRITE_ONCE(owner->runtime_started, false);
+        smp_store_release(&owner->runtime_started, false);
         WRITE_ONCE(owner->runtime_stop_req, true);
         wake_up(&owner->runtime_wq);
         complete(&owner->runtime_stop);

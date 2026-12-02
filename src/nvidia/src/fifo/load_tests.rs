@@ -277,9 +277,8 @@ impl Services for Model {
         self.events.push("f".into());
         Ok(())
     }
-    fn service_recovery(&mut self) -> Result<(), NvStatus> {
+    fn service_recovery(&mut self) {
         self.events.push("sv".into());
-        Ok(())
     }
 }
 
@@ -445,7 +444,6 @@ fn run(records: &[EngineRecord], case: &mut Case) -> (Result<NvStatus, NvStatus>
         overrides: &case.overrides,
         config: case.config,
         flags: case.inputs_flags,
-        max_preempt_polls: NonZeroU32::new(64).unwrap(),
     };
     let mut state = State {
         mc: MC_STATE,
@@ -489,6 +487,38 @@ fn constructor_defaults() {
         }
     );
     assert!(!log.key_present && !log.debug_requested);
+}
+
+/// _nv028344rm has no poll count: a bit that stays set for longer than any
+/// fixed bound still ends the wait when it clears, and the void service
+/// _nv037737rm between two polls cannot end it (#179).
+#[test]
+fn preempt_wait_is_not_bounded_by_a_poll_count() {
+    let mut model = Model::new();
+    // The bit reads back set for 80 polls, then clear.
+    model
+        .reads
+        .insert(preempt::PREEMPT, [vec![0xffff_ffff; 80], vec![0]].concat());
+    let inputs = Inputs {
+        records: &[],
+        pbdma_count: 0,
+        objmc: false,
+        gpu: GpuFlags::default(),
+        mc: NO_MC,
+        clock: clock_gating::Inputs {
+            gpu_22c8: None,
+            gpu_6d41: false,
+        },
+        overrides: &[],
+        config: config(None, None, 0, 0).0,
+        flags: 0,
+    };
+    assert_eq!(preempt(&mut model, &inputs, 0), Ok(NvStatus::OK));
+    // One service per poll that still read the bit set.
+    assert_eq!(
+        model.events.iter().filter(|event| *event == "sv").count(),
+        80
+    );
 }
 
 #[test]

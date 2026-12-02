@@ -8,6 +8,8 @@ open-kernel source at tag 580.178.04 (src/nvidia/generated/, stored there deflat
  - booter_load_ga102.bin and booter_unload_ga102.bin: the SEC2 Booter Load / Unload ucode with their production
    signatures, g_bindata_kgspGetBinArchiveBooterLoadUcode_GA102.c and g_bindata_kgspGetBinArchiveBooterUnloadUcode_GA102.c,
    in the nvfw_bin_hdr + nvfw_hs_header_v2 + nvfw_hs_load_header_v2 layout nouveau and linux-firmware use.
+The GA102 Booter Load / Unload of tag 580.196.07 are in src/nvidia/src/gpu/ucode/580.196.07/, from the same files at that
+tag (tools/extract_gsp_bindata.py --release 580.196.07).
 They are not NVIDIA proprietary firmware and are not taken from gsp_ga10x.bin.
 
 Permission is hereby granted, free of charge, to any person obtaining a

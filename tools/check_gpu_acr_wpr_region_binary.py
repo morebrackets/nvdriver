@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
-"""Run the original GV100 OBJACR function at +150 (_nv016745rm) and write an oracle.
+"""Run the original GP106/GV100 OBJACR +150 (_nv016745rm) and write an oracle.
 
 Executed original code: _nv016745rm and the region-count function _nv016916rm
 it calls at OBJACR+148, both reached through the pointers the original OBJACR
-binder _nv005947rm stores with chip HAL 0x23 and RM HAL 2.
+binder _nv005947rm stores with chip HAL 0x20 or 0x23 and RM HAL 2.
+The default is GV100 (0x23). Use --chip-hal 0x20 for GP106 and its own output paths.
 
 Fixture-supplied services: register read _nv053907rm and write _nv053912rm,
 the check _nv031156rm and the diagnostic _nv047869rm. No hardware is involved.
 """
+import argparse
 import bisect
 import hashlib
 import itertools
 import json
+import os
 from pathlib import Path
 import struct
 
@@ -22,7 +25,23 @@ from unicorn.x86_const import (UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_RAX, UC_
                                UC_X86_REG_RSI, UC_X86_REG_RSP)
 
 ROOT = Path(__file__).resolve().parents[1]
-ORIGINAL = Path("/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/nv-kernel.o_binary")
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--chip-hal", type=lambda value: int(value, 0),
+                    choices=(0x20, 0x23), default=0x23)
+parser.add_argument("--output-dir", type=Path)
+parser.add_argument("--report", type=Path)
+args = parser.parse_args()
+if args.chip_hal == 0x20:
+    default_output_dir = ROOT / "target/gp106-memory"
+    default_report = ROOT / "target/gp106-reports/gp106-acr-wpr-region-original.json"
+else:
+    default_output_dir = ROOT / "target/gpu-stage"
+    default_report = ROOT / "reports/gpu-acr-wpr-region-original.json"
+args.output_dir = args.output_dir or default_output_dir
+args.report = args.report or default_report
+LOCAL_ORIGINAL = ROOT / "target/reference-580.178.04/kernel/nvidia/nv-kernel.o_binary"
+ORIGINAL = Path(os.environ.get("NV_RS_ORIGINAL", LOCAL_ORIGINAL if LOCAL_ORIGINAL.is_file()
+                               else "/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/nv-kernel.o_binary"))
 DIGEST = "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"
 TEXT, DATA, STACK, STOP = 0x10000000, 0x30000000, 0x40000000, 0x50000000
 GPU, ACR, CHIP, RM, OUT = DATA, DATA + 0x10000, DATA + 0x20000, DATA + 0x21000, DATA + 0x22000
@@ -129,7 +148,7 @@ def call(address, *arguments, stack=()):
     return cpu.reg_read(UC_X86_REG_RAX) & 0xffffffff
 
 
-cpu.mem_write(CHIP + 0x10, struct.pack("<H", 0x23))
+cpu.mem_write(CHIP + 0x10, struct.pack("<H", args.chip_hal))
 cpu.mem_write(RM + 0x10, struct.pack("<H", 2))
 call(TEXT + by_name["_nv005947rm"]["st_value"], ACR, CHIP, RM)
 BODY, COUNT = struct.unpack("<QQ", cpu.mem_read(ACR + 0x148, 16))[::-1]
@@ -175,19 +194,20 @@ for region, check in itertools.product((0, 1, 2, 3, 4, 9, 0x80000001, 0xffffffff
         run(region, check=check)
 
 assert all(paths.values()), paths
-out = ROOT / "target/gpu-stage"
+out = args.output_dir
 out.mkdir(parents=True, exist_ok=True)
 oracle = "\n".join(rows) + "\n"
 (out / "original-acr-wpr-region.txt").write_text(oracle)
 report = {
-    "original_sha256": DIGEST, "chip_hal": "0x23", "rm_hal": 2, "executed": sorted(executed),
+    "original_sha256": DIGEST, "chip_hal": hex(args.chip_hal), "rm_hal": 2, "executed": sorted(executed),
     "fixture_supplied": list(HOOKED),
     "bindings": {"OBJACR+0x148": "_nv016916rm", "OBJACR+0x150": "_nv016745rm"},
     "cases": len(rows), "cases_by_path": paths,
-    "oracle": "target/gpu-stage/original-acr-wpr-region.txt",
+    "oracle": os.path.relpath(out / "original-acr-wpr-region.txt", ROOT),
     "oracle_sha256": hashlib.sha256(oracle.encode()).hexdigest(),
-    "scope": "Original GV100 OBJACR function at +150 with the binder-selected pointers. "
+    "scope": "Original OBJACR function at +150 with the selected chip's binder pointers. "
              "Register values, the check _nv031156rm and the diagnostic are "
              "fixture-supplied; no hardware executed."}
-(ROOT / "reports/gpu-acr-wpr-region-original.json").write_text(json.dumps(report, indent=1) + "\n")
+args.report.parent.mkdir(parents=True, exist_ok=True)
+args.report.write_text(json.dumps(report, indent=1) + "\n")
 print(f"{len(rows)} original OBJACR +150 cases {paths}; executed {len(executed)} functions")

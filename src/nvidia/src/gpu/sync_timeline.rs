@@ -64,7 +64,7 @@ impl SyncTimeline {
                 return Ok(false);
             }
         }
-        Err(NvStatus(0x28)) // NV_ERR_INSUFFICIENT_RESOURCES
+        Err(NvStatus(0x1a)) // NV_ERR_INSUFFICIENT_RESOURCES
     }
 
     /// Advances the timeline to `new_value` (from GPU semaphore payload) and collects

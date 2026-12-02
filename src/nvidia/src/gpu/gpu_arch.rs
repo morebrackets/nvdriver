@@ -20,8 +20,12 @@ pub struct Architecture {
 pub struct ImageInitializer {
     base: NonZeroU64,
     key: Key,
+    hal_index: u32,
 }
 impl ImageInitializer {
+    pub const fn hal_index(&self) -> u32 {
+        self.hal_index
+    }
     pub fn write(self, mut store: impl FnMut(usize, [u8; 8])) {
         let base = self.base.get();
         for (index, word) in [
@@ -34,7 +38,7 @@ impl ImageInitializer {
             0,
             0x05ec6f10,
             base + 0x38,
-            0x23,
+            u64::from(self.hal_index()),
             base + 8,
             base + 0x38,
             base,
@@ -54,18 +58,22 @@ impl ImageInitializer {
 }
 impl Architecture {
     pub fn prepare_image(base: NonZeroU64, key: Key) -> Result<ImageInitializer, NvStatus> {
-        if key
-            != (Key {
-                architecture: 0x14,
-                implementation: 0,
-                hidrev: 0,
-                tegra_type: 0,
-            })
-        {
-            return Err(NvStatus::NOT_SUPPORTED);
-        }
+        let hal_index = match (
+            key.architecture,
+            key.implementation,
+            key.hidrev,
+            key.tegra_type,
+        ) {
+            (0x14, 0, 0, 0) => 0x23, // GV100
+            (0x13, 6, 0, 0) => 0x20, // GP106
+            _ => return Err(NvStatus::NOT_SUPPORTED),
+        };
         base.get().checked_add(0x98).ok_or(NvStatus(0x40))?;
-        Ok(ImageInitializer { base, key })
+        Ok(ImageInitializer {
+            base,
+            key,
+            hal_index,
+        })
     }
     pub fn construct(base: NonZeroU64, key: Key) -> Result<Self, NvStatus> {
         let initializer = Self::prepare_image(base, key)?;
@@ -152,6 +160,17 @@ mod tests {
                 NonZeroU64::new(1).unwrap(),
                 Key {
                     architecture: 0x16,
+                    ..key
+                }
+            ),
+            Err(NvStatus::NOT_SUPPORTED)
+        ));
+        assert!(matches!(
+            Architecture::prepare_image(
+                NonZeroU64::new(1).unwrap(),
+                Key {
+                    architecture: 0x13,
+                    implementation: 4,
                     ..key
                 }
             ),

@@ -318,8 +318,42 @@ pub const fn next_lower_hbm_ndiv(current_ndiv: u8) -> Option<u8> {
     None
 }
 
-/// Adaptive HBM2 stability backoff controller: starts at flagship `82` (1107 MHz) and
-/// automatically steps down on CE timeout, ECC poison/error, or RC fault until stable.
+/// Memory-subsystem trigger reason for adaptive HBM2 stability backoff (#260).
+///
+/// Bitmask values are shared with `nv_rs_hbm_clock_backoff_log` in `gpu_owner.c` so each
+/// de-rate logs the exact hardware signal(s) that caused it at `pr_warn`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum HbmBackoffReason {
+    /// New FBPA DRAM single-bit ECC error (SEC counter incremented).
+    EccSbe = 1 << 0,
+    /// New FBPA DRAM double-bit ECC error (DED counter incremented).
+    EccDbe = 1 << 1,
+    /// Hardware CE VRAM scrub timed out waiting for completion semaphore.
+    CeTimeout = 1 << 2,
+    /// Live RC recovery for a DRAM/ECC Xid (48, 63, 64, 94, 95).
+    EccPoisonXid = 1 << 3,
+}
+
+impl HbmBackoffReason {
+    #[inline]
+    pub const fn bit(self) -> u32 {
+        self as u32
+    }
+}
+
+/// Returns `true` only for NVIDIA Xid codes indicating genuine DRAM/ECC memory errors
+/// (Xid 48 DBE, Xid 63/64 ECC page retirement, Xid 94/95 contained/uncontained ECC poison).
+/// Non-ECC software/MMU/channel faults (e.g., Xid 31 MMU fault, Xid 13 GR exception) must
+/// not trigger HBM2 clock de-rating (#260).
+#[inline]
+pub const fn is_hbm_ecc_xid(xid_code: u32) -> bool {
+    matches!(xid_code, 48 | 63 | 64 | 94 | 95)
+}
+
+/// Adaptive HBM2 stability backoff controller: starts at the requested NDIV and
+/// automatically steps down on genuine memory-subsystem instability (FBPA ECC SBE/DBE,
+/// ECC poison Xids, or CE scrub timeout) until stable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HbmAutoBackoff {
     pub user_ndiv: u8,
@@ -338,7 +372,8 @@ impl HbmAutoBackoff {
         }
     }
 
-    /// Called when an instability signal (CE scrub timeout, ECC error, or RC fault) occurs.
+    /// Called when a memory-subsystem instability signal (CE scrub timeout, FBPA ECC
+    /// SBE/DBE, or ECC poison Xid) occurs.
     /// Returns `Some(new_ndiv)` when HBM2 should be stepped down to the next lower rung.
     pub fn on_instability(&mut self) -> Option<u8> {
         if self.active_ndiv <= STOCK_V100_NDIV {
@@ -351,12 +386,21 @@ impl HbmAutoBackoff {
         Some(next)
     }
 
-    /// Called when the user explicitly writes a new `v100_hbm_ndiv` via sysfs.
-    /// Returns `Some(target)` if the PLL should be reprogrammed.
+    /// Polls `v100_hbm_ndiv` when no explicit sysfs write event was observed.
+    /// Returns `Some(target)` only when the value differs from the last applied `user_ndiv`
+    /// so automatic backoffs are preserved across polling ticks.
     pub fn on_user_request(&mut self, requested_ndiv: u8) -> Option<u8> {
         if requested_ndiv == self.user_ndiv {
             return None;
         }
+        self.on_user_write(requested_ndiv)
+    }
+
+    /// Called on an explicit sysfs write to `v100_hbm_ndiv` / `v100_hbm_ndiv_map` (#260).
+    /// Unlike value-polling [`Self::on_user_request`], re-writing the *same* `requested_ndiv`
+    /// after an adaptive backoff re-applies `target` and restores `ceiling_ndiv` whenever
+    /// `target != active_ndiv`.
+    pub fn on_user_write(&mut self, requested_ndiv: u8) -> Option<u8> {
         self.user_ndiv = requested_ndiv;
         let target = if requested_ndiv == 0 {
             STOCK_V100_NDIV
@@ -615,7 +659,7 @@ impl HbmSession {
         Some(self.step_to(io, next, delay_us))
     }
 
-    /// Applies an explicit sysfs `v100_hbm_ndiv` update if not write-inhibited.
+    /// Polls `v100_hbm_ndiv` when no explicit sysfs write generation change occurred.
     /// Writing `0` actively restores the surveyed hardware baseline NDIV.
     pub fn on_user_request(
         &mut self,
@@ -634,6 +678,33 @@ impl HbmSession {
                 self.backoff.active_ndiv = target;
             }
         }
+        Some(self.step_to(io, target, delay_us))
+    }
+
+    /// Applies an explicit sysfs write to `v100_hbm_ndiv` / `v100_hbm_ndiv_map` (#260),
+    /// allowing the user to re-apply the *same* NDIV value after an adaptive backoff.
+    pub fn on_user_write(
+        &mut self,
+        io: &mut impl RegisterIo,
+        requested_ndiv: u8,
+        delay_us: impl FnMut(u32),
+    ) -> Option<HbmUnlockStatus> {
+        if self.write_inhibited() {
+            return None;
+        }
+        if requested_ndiv == 0 {
+            if let Some(base) = self.baseline {
+                self.backoff.user_ndiv = 0;
+                let target = base.ndiv();
+                self.backoff.ceiling_ndiv = target;
+                if target == self.backoff.active_ndiv {
+                    return None;
+                }
+                self.backoff.active_ndiv = target;
+                return Some(self.step_to(io, target, delay_us));
+            }
+        }
+        let target = self.backoff.on_user_write(requested_ndiv)?;
         Some(self.step_to(io, target, delay_us))
     }
 
@@ -733,6 +804,35 @@ fn rfind_byte(s: &[u8], needle: u8) -> Option<usize> {
     None
 }
 
+fn parse_bdf_entry_bytes(entry_raw: &[u8]) -> Option<(Option<u16>, u8, u8, u8, u32)> {
+    let entry = trim_ascii_bytes(entry_raw);
+    if entry.is_empty() {
+        return None;
+    }
+    let eq_pos = find_byte(entry, b'=')?;
+    let bdf = trim_ascii_bytes(&entry[..eq_pos]);
+    let val = parse_dec_u32(trim_ascii_bytes(&entry[eq_pos + 1..]))?;
+    let dot_pos = rfind_byte(bdf, b'.')?;
+    let func = parse_hex_u16(&bdf[dot_pos + 1..]).and_then(|v| u8::try_from(v).ok())?;
+    let dev_part = &bdf[..dot_pos];
+    let c1 = find_byte(dev_part, b':')?;
+    let after_c1 = &dev_part[c1 + 1..];
+    let (dom_opt, b_bytes, d_bytes) = match find_byte(after_c1, b':') {
+        Some(c2) => {
+            let d_tail = &after_c1[c2 + 1..];
+            if find_byte(d_tail, b':').is_some() {
+                return None;
+            }
+            let dom = parse_hex_u16(&dev_part[..c1])?;
+            (Some(dom), &after_c1[..c2], d_tail)
+        }
+        None => (None, &dev_part[..c1], after_c1),
+    };
+    let bus = parse_hex_u16(b_bytes).and_then(|v| u8::try_from(v).ok())?;
+    let dev = parse_hex_u16(d_bytes).and_then(|v| u8::try_from(v).ok())?;
+    Some((dom_opt, bus, dev, func, val))
+}
+
 /// Pure byte-slice parser for comma-separated per-PCI-BDF clock overrides such as
 /// `b"0000:81:00.0=67,82:00.0=82"` (avoids pulling prebuilt `libcore` `from_utf8`/`memchr`
 /// into `#![no_std]` kernel objects under `-Z function-return=thunk-extern`).
@@ -751,54 +851,10 @@ pub fn parse_bdf_clock_override_bytes(
             None => (rest, &[][..]),
         };
         rest = next;
-        let entry = trim_ascii_bytes(entry_raw);
-        if entry.is_empty() {
-            continue;
-        }
-        let Some(eq_pos) = find_byte(entry, b'=') else {
+        let Some((dom_opt, b, d, f, val)) = parse_bdf_entry_bytes(entry_raw) else {
             continue;
         };
-        let bdf = trim_ascii_bytes(&entry[..eq_pos]);
-        let Some(val) = parse_dec_u32(trim_ascii_bytes(&entry[eq_pos + 1..])) else {
-            continue;
-        };
-        let Some(dot_pos) = rfind_byte(bdf, b'.') else {
-            continue;
-        };
-        let Some(f) = parse_hex_u16(&bdf[dot_pos + 1..]).and_then(|v| u8::try_from(v).ok()) else {
-            continue;
-        };
-        if f != func {
-            continue;
-        }
-        let dev_part = &bdf[..dot_pos];
-        let Some(c1) = find_byte(dev_part, b':') else {
-            continue;
-        };
-        let after_c1 = &dev_part[c1 + 1..];
-        let (dom_ok, b_bytes, d_bytes) = match find_byte(after_c1, b':') {
-            Some(c2) => {
-                let d_tail = &after_c1[c2 + 1..];
-                if find_byte(d_tail, b':').is_some() {
-                    continue;
-                }
-                let Some(dom) = parse_hex_u16(&dev_part[..c1]) else {
-                    continue;
-                };
-                (dom == domain, &after_c1[..c2], d_tail)
-            }
-            None => (true, &dev_part[..c1], after_c1),
-        };
-        if !dom_ok {
-            continue;
-        }
-        let (Some(b), Some(d)) = (
-            parse_hex_u16(b_bytes).and_then(|v| u8::try_from(v).ok()),
-            parse_hex_u16(d_bytes).and_then(|v| u8::try_from(v).ok()),
-        ) else {
-            continue;
-        };
-        if b == bus && d == dev {
+        if dom_opt.is_none_or(|dom| dom == domain) && b == bus && d == dev && f == func {
             matched = Some(val);
         }
     }
@@ -817,6 +873,132 @@ pub fn parse_bdf_clock_override(
     func: u8,
 ) -> Option<u32> {
     parse_bdf_clock_override_bytes(spec.as_bytes(), domain, bus, dev, func)
+}
+
+/// Canonical order- and format-independent 64-bit hash of a `v100_hbm_ndiv_map`
+/// byte buffer, treating short `bb:dd.f=val` entries as having `default_domain`
+/// so equivalent parsed rewrites (e.g. `81:00.0=81` vs `0000:81:00.0=81` or
+/// whitespace/order changes) hash identically while edits to another GPU's value
+/// produce a distinct hash.
+pub fn hash_bdf_clock_map_bytes_for_domain(spec: &[u8], default_domain: u16) -> u64 {
+    let mut acc = 0u64;
+    let mut count = 0u64;
+    let mut rest = spec;
+    while !rest.is_empty() {
+        let (entry_raw, next) = match find_byte(rest, b',') {
+            Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+            None => (rest, &[][..]),
+        };
+        rest = next;
+        let entry = trim_ascii_bytes(entry_raw);
+        if entry.is_empty() {
+            continue;
+        }
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        if let Some((dom_opt, b, d, f, val)) = parse_bdf_entry_bytes(entry) {
+            let dom = dom_opt.unwrap_or(default_domain);
+            // Hash the NDIV value that the consumer applies (clamped to u8::MAX).
+            let val = val.min(255);
+            let canonical = [
+                1u8,
+                (dom & 0xff) as u8,
+                (dom >> 8) as u8,
+                b,
+                d,
+                f,
+                (val & 0xff) as u8,
+                ((val >> 8) & 0xff) as u8,
+                ((val >> 16) & 0xff) as u8,
+                ((val >> 24) & 0xff) as u8,
+            ];
+            let mut i = 0;
+            while i < canonical.len() {
+                h ^= u64::from(canonical[i]);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+                i += 1;
+            }
+        } else {
+            // Preserve unparseable tokens in the hash so edits to malformed entries stay distinct.
+            h ^= 0xff;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+            let mut i = 0;
+            while i < entry.len() {
+                h ^= u64::from(entry[i]);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+                i += 1;
+            }
+        }
+        // Finalize per-entry avalanche before commutative accumulation.
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 33;
+        acc = acc.wrapping_add(h);
+        count += 1;
+    }
+    acc ^ count.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+/// Canonical 64-bit hash of a `v100_hbm_ndiv_map` byte buffer assuming PCI domain 0
+/// for short `bb:dd.f=val` entries.
+pub fn hash_bdf_clock_map_bytes(spec: &[u8]) -> u64 {
+    hash_bdf_clock_map_bytes_for_domain(spec, 0)
+}
+
+/// Snapshot of the HBM NDIV sysfs parameters as seen by one GPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HbmNdivSnapshot {
+    pub ndiv: u8,
+    pub map_entry: Option<u8>,
+    pub map_hash: u64,
+    pub global_gen: u32,
+    pub map_gen: u32,
+}
+
+/// Per-GPU tracker determining whether a new sysfs write to `v100_hbm_ndiv` or
+/// `v100_hbm_ndiv_map` explicitly targeted this GPU (and should therefore clear
+/// an active backoff and re-apply even when the requested NDIV equals the
+/// previous request).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HbmWriteTracker {
+    prev_map_entry: Option<u8>,
+    prev_map_hash: u64,
+    seen_global_gen: u32,
+    seen_map_gen: u32,
+}
+
+impl HbmWriteTracker {
+    pub const fn new(initial: HbmNdivSnapshot) -> Self {
+        Self {
+            prev_map_entry: initial.map_entry,
+            prev_map_hash: initial.map_hash,
+            seen_global_gen: initial.global_gen,
+            seen_map_gen: initial.map_gen,
+        }
+    }
+
+    /// Observe the latest sysfs snapshot and return `true` iff an explicit write
+    /// targeted this GPU:
+    /// - When governed by a per-BDF map entry (`cur.map_entry.is_some()`), returns
+    ///   `true` on a new `map_gen` only if this GPU's entry changed OR the user
+    ///   re-wrote the identical map string. Editing another GPU's entry in the
+    ///   shared map leaves this GPU's backed-off clock intact.
+    /// - When governed by global `v100_hbm_ndiv` (`cur.map_entry.is_none()`),
+    ///   returns `true` on a new `global_gen`.
+    pub fn observe(&mut self, cur: HbmNdivSnapshot) -> bool {
+        let global_wrote = cur.global_gen != self.seen_global_gen;
+        let map_wrote = cur.map_gen != self.seen_map_gen;
+        let targets_this_gpu = if cur.map_entry.is_some() {
+            map_wrote
+                && (cur.map_entry != self.prev_map_entry || cur.map_hash == self.prev_map_hash)
+        } else {
+            global_wrote
+        };
+        self.prev_map_entry = cur.map_entry;
+        self.prev_map_hash = cur.map_hash;
+        self.seen_global_gen = cur.global_gen;
+        self.seen_map_gen = cur.map_gen;
+        targets_this_gpu
+    }
 }
 
 #[cfg(test)]
@@ -928,6 +1110,29 @@ mod tests {
         assert_eq!(backoff.on_user_request(78), Some(78));
         assert_eq!(backoff.on_user_request(0), Some(65));
 
+        // Issue #260: after backing off from 81 -> 78, polling 81 must preserve backoff,
+        // while an explicit sysfs re-write of the *same* 81 must climb back to 81.
+        let mut b2 = HbmAutoBackoff::new(81);
+        assert_eq!(b2.on_instability(), Some(78));
+        assert_eq!(b2.on_user_request(81), None);
+        assert_eq!(b2.active_ndiv, 78);
+        assert_eq!(b2.on_user_write(81), Some(81));
+        assert_eq!(b2.active_ndiv, 81);
+        assert_eq!(b2.ceiling_ndiv, 81);
+        // Re-writing 81 when already running at 81 is a no-op.
+        assert_eq!(b2.on_user_write(81), None);
+
+        // Issue #260: only DRAM/ECC Xids qualify for HBM backoff, not generic MMU/GR Xids.
+        for ecc_xid in [48, 63, 64, 94, 95] {
+            assert!(is_hbm_ecc_xid(ecc_xid), "expected ECC Xid {ecc_xid}");
+        }
+        for non_ecc_xid in [0, 8, 13, 31, 32, 43, 45, 79] {
+            assert!(
+                !is_hbm_ecc_xid(non_ecc_xid),
+                "unexpected ECC Xid {non_ecc_xid}"
+            );
+        }
+
         // Bidirectional hardware PLL programming: 65 -> 82 -> 67 -> 65.
         let mut gpu = MockGv100::new(65);
         assert!(matches!(
@@ -955,6 +1160,16 @@ mod tests {
         let st2 = sess.on_instability(&mut gpu, |_| {});
         assert!(matches!(st2, Some(HbmUnlockStatus::Unlocked { to, .. }) if to.ndiv() == 78));
         assert_eq!(sess.current_khz, 1_053_000);
+        // Polling the same requested NDIV preserves backoff; explicit sysfs re-write climbs back.
+        assert!(sess.on_user_request(&mut gpu, 82, |_| {}).is_none());
+        let st_reapply = sess.on_user_write(&mut gpu, 82, |_| {});
+        assert!(matches!(
+            st_reapply,
+            Some(HbmUnlockStatus::Unlocked { from, to, .. }) if from.ndiv() == 78 && to.ndiv() == 82
+        ));
+        assert_eq!(sess.current_khz, 1_107_000);
+        // Re-writing 82 while already at 82 is a no-op.
+        assert!(sess.on_user_write(&mut gpu, 82, |_| {}).is_none());
         assert!(sess.restore(&mut gpu, |_| {}));
         assert_eq!(sess.current_khz, 877_500);
 
@@ -1048,5 +1263,55 @@ mod tests {
         assert_eq!(parse_bdf_clock_override(spec, 0, 0x81, 0, 1), Some(74));
         assert_eq!(parse_bdf_clock_override(spec, 0, 0xc1, 0, 0), None);
         assert_eq!(parse_bdf_clock_override("", 0, 0x81, 0, 0), None);
+    }
+
+    #[test]
+    fn hbm_write_tracker_preserves_backoff_when_other_gpu_map_entry_changes() {
+        let snap = |map: &str, global: u8, global_gen: u32, map_gen: u32, bus: u8| {
+            let entry = parse_bdf_clock_override(map, 0, bus, 0, 0).map(|v| v.min(255) as u8);
+            HbmNdivSnapshot {
+                ndiv: entry.unwrap_or(global),
+                map_entry: entry,
+                map_hash: hash_bdf_clock_map_bytes(map.as_bytes()),
+                global_gen,
+                map_gen,
+            }
+        };
+
+        // Initial map: GPU A (0x81) = 81, GPU B (0x82) = 82.
+        let mut tracker_a = HbmWriteTracker::new(snap("81:00.0=81,82:00.0=82", 0, 0, 1, 0x81));
+        let mut tracker_b = HbmWriteTracker::new(snap("81:00.0=81,82:00.0=82", 0, 0, 1, 0x82));
+
+        // Unchanged poll -> neither GPU sees a write.
+        assert!(!tracker_a.observe(snap("81:00.0=81,82:00.0=82", 0, 0, 1, 0x81)));
+        assert!(!tracker_b.observe(snap("81:00.0=81,82:00.0=82", 0, 0, 1, 0x82)));
+
+        // User edits ONLY GPU B (82 -> 80). GPU A's backed-off clock must NOT reset!
+        assert!(!tracker_a.observe(snap("81:00.0=81,82:00.0=80", 0, 0, 2, 0x81)));
+        assert!(tracker_b.observe(snap("81:00.0=81,82:00.0=80", 0, 0, 2, 0x82)));
+
+        // User explicitly re-writes the exact same map string (with trailing newline)
+        // to re-apply GPU A after backoff -> targets GPU A!
+        assert!(tracker_a.observe(snap("81:00.0=81,82:00.0=80\n", 0, 0, 3, 0x81)));
+        assert!(tracker_b.observe(snap("81:00.0=81,82:00.0=80\n", 0, 0, 3, 0x82)));
+
+        // Unrelated global v100_hbm_ndiv write does NOT disturb map-governed GPU A.
+        assert!(!tracker_a.observe(snap("81:00.0=81,82:00.0=80", 78, 1, 3, 0x81)));
+
+        // Equivalent parsed map rewrites (short vs full domain BDF, whitespace, entry order)
+        // MUST be recognized as an explicit re-apply for GPU A.
+        assert!(tracker_a.observe(snap("0000:82:00.0=80, 0000:81:00.0=81", 78, 1, 4, 0x81)));
+        // Editing another GPU's value still does NOT trigger GPU A.
+        assert!(!tracker_a.observe(snap("0000:82:00.0=78, 0000:81:00.0=81", 78, 1, 5, 0x81)));
+        // Values above 255 clamp to 255 in the consumer, so 256 and 255 must hash identically
+        // and be treated as an explicit re-apply rather than another GPU's edit.
+        let mut tracker_hi = HbmWriteTracker::new(snap("81:00.0=256,82:00.0=80", 0, 0, 1, 0x81));
+        assert!(tracker_hi.observe(snap("81:00.0=255,82:00.0=80", 0, 0, 2, 0x81)));
+
+        // GPU C (0x83, not in map) IS governed by global v100_hbm_ndiv, and is NOT
+        // disturbed by map edits for A/B.
+        let mut tracker_c = HbmWriteTracker::new(snap("81:00.0=81,82:00.0=80", 78, 1, 3, 0x83));
+        assert!(!tracker_c.observe(snap("81:00.0=82,82:00.0=80", 78, 1, 4, 0x83)));
+        assert!(tracker_c.observe(snap("81:00.0=82,82:00.0=80", 78, 2, 4, 0x83)));
     }
 }

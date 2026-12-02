@@ -442,9 +442,9 @@ Differences kept on purpose: a buffer address of 2^40 or more is refused (`fifo/
 * Section 3.2 row 10a: the busy check `_nv027871rm` and the scheduling switch are separate; the switch is `+0x2d8` and comes after both status reads.
 * Section 3.4 "Buffers": the size and count are no longer inferred, and the allocation is in InitLocked.
 * The trace artifact of immediate stores with a SIB byte does not touch these lines: no value in 140621-141012 is 0x24 or equal to its own displacement.
+* Section 3.2 row 10a: the preempt wait `_nv028344rm` (0x66b33d0) is a `while (true)` loop with no poll count. It leaves only when the runlist's bit of 0x2638 reads clear (returns 0) or when `_nv059505rm` returns 0x65 at line 0x3e1 (logs 0x3e3, returns 3). Between two polls it calls `_nv049819rm` and then `_nv037737rm(gpu, GPU+2110, 0, 0)`, whose return type is void, so no service outcome can end the wait. `_nv037737rm` (0x690b640) saves and restores the interrupt state with `_nv031390rm`/`_nv031482rm` and reaches the ISR `_nv037739rm` only when `_nv030927rm` is non-zero, GPU+0x915 is set and GPU+0x918 is clear (its outer guard also needs GPU+0x52f1 or GPU+0x52f3 and GPU+0xcac != 0x20); the ISR walks the vector at Intr+0x430. In the early load no interrupt object exists, so the service has no effect and the wait is bounded only by the thread timeout. Settled (REA Ghidra, issues #179).
 
 ### Still open
 
 * The size of the PMU surface from the PMU object rather than from the transcript, and the owner of the one page in the hole above the WPR.
 * What sets +0xe0 of the Lpwr child, i.e. from when the scheduling switch takes the PMU mutex.
-* `_nv037737rm` for a preempt that is still pending at its first poll.

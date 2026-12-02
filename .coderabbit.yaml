@@ -1,0 +1,21 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+reviews:
+  profile: chill
+  abort_on_close: true
+  collapse_walkthrough: true
+  auto_review:
+    enabled: true
+    # Avoid exhausting the free OSS rolling review quota on every follow-up push/rebase.
+    # Trigger follow-up reviews explicitly with `@coderabbitai review` once changes settle.
+    auto_incremental_review: false
+    drafts: false
+    ignore_title_keywords:
+      - WIP
+      - DO NOT MERGE
+      - skip-review
+  path_filters:
+    - "!reports/**"
+    - "!captures/**"
+    - "!analysis/**"
+    - "!licenses/**"
+    - "!HANDOFF.md"

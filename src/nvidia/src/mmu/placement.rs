@@ -208,6 +208,15 @@ pub struct ReservedLayout {
 /// MemorySystem extra region: `workaround` is registry RMBug1848110War == 1.
 pub fn pre_init_reserved(workaround: bool, levels: &bar2_setup::LevelSizes) -> ReservedLayout {
     let start = if workaround { 0x1_0000 } else { 0 };
+    pre_init_reserved_from_offset(start, levels)
+}
+
+/// BAR instance blocks and BAR2 levels after the display/MemorySystem prefix
+/// of `_nv044065rm` has been accounted for, with framebuffer apertures.
+pub(super) fn pre_init_reserved_from_offset(
+    start: u64,
+    levels: &bar2_setup::LevelSizes,
+) -> ReservedLayout {
     let bar1_instance = up(start, PAGE);
     let page_directory = up(bar1_instance + 2 * PAGE, PAGE);
     let page_tables = up(page_directory + levels.directory_bytes, PAGE);
@@ -489,6 +498,19 @@ pub fn comptag_store(
     ltc_count: u32,
     usable: u64,
 ) -> Result<Option<Store>, Error> {
+    comptag_store_aligned(geometry, ltc_count, usable, 0x1000, 0x2_0000)
+}
+
+/// Alignment fields MemorySystem+13a4/+13a8, selected by its geometry HAL.
+/// GP106's `_nv045238rm` supplies 0x800/0x10000; the GV100 wrapper
+/// `_nv045239rm` replaces them with 0x1000/0x20000.
+pub(super) fn comptag_store_aligned(
+    geometry: Geometry,
+    ltc_count: u32,
+    usable: u64,
+    per_ltc_alignment: u64,
+    minimum_alignment: u64,
+) -> Result<Option<Store>, Error> {
     let ltcs = ltc_count & 0x1f;
     if ltcs == 0 {
         return Err(Error::Asserted(0x3f1));
@@ -511,7 +533,7 @@ pub fn comptag_store(
     if bytes == 0 {
         return Ok(None);
     }
-    let alignment = common_multiple(0x1000 * u64::from(ltcs), 0x2_0000)?;
+    let alignment = common_multiple(per_ltc_alignment * u64::from(ltcs), minimum_alignment)?;
     let size = (u64::from(bytes).div_ceil(alignment) as u32).wrapping_mul(alignment as u32);
     if size == 0 {
         // Descriptor creation rejects a zero size.
@@ -548,6 +570,84 @@ pub fn internal_heap_bytes(
         second = (usable >> 1) - first;
     }
     up(first + second, BIG_PAGE)
+}
+
+/// The three requests returned by MemoryManager+300 to `_nv043817rm`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeapReservations {
+    pub fast: u64,
+    pub slow: u64,
+    pub iso: u64,
+}
+
+/// `_nv043817rm`: choose the highest/lowest-performance eligible regions and
+/// the highest-performance ISO region. Equal performance retains the earlier
+/// entry. Console/protected holes remain separate descriptors.
+pub fn assign_internal_regions<const N: usize>(
+    table: &mut RegionTable<N>,
+    usable: u64,
+    bytes: HeapReservations,
+    confidential: bool,
+) -> Result<(), Error> {
+    if usable == 0 || table.count == 0 {
+        return Ok(());
+    }
+    let total = bytes.fast.wrapping_add(bytes.slow).wrapping_add(bytes.iso);
+    let (mut fast, mut slow, mut iso): (Option<usize>, Option<usize>, Option<usize>) =
+        (None, None, None);
+    for (index, region) in table.regions().iter().enumerate() {
+        if region.reserved
+            || (!confidential && region.protected)
+            || total > region.limit.wrapping_add(1).wrapping_sub(region.base)
+        {
+            continue;
+        }
+        if fast.is_none_or(|old| table.regions[old].performance < region.performance) {
+            fast = Some(index);
+        }
+        if slow.is_none_or(|old| table.regions[old].performance > region.performance) {
+            slow = Some(index);
+        }
+        if region.iso && iso.is_none_or(|old| table.regions[old].performance < region.performance) {
+            iso = Some(index);
+        }
+    }
+    let (Some(fast), Some(slow), Some(iso)) = (fast, slow, iso) else {
+        return Err(Error::Asserted(0x976));
+    };
+    // Preserve the original ISO, slow, fast accumulation order.
+    for (index, bytes) in [(iso, bytes.iso), (slow, bytes.slow), (fast, bytes.fast)] {
+        table.regions[index].reserved_bytes =
+            table.regions[index].reserved_bytes.wrapping_add(bytes);
+    }
+    Ok(())
+}
+
+/// The physical-GPU, no-memory-onlining/no-heap-limit-override part of
+/// `_nv044072rm`: split each assigned top range into an internal descriptor.
+pub fn split_internal_regions<const N: usize>(table: &mut RegionTable<N>) -> Result<(), Error> {
+    let mut index = 0;
+    while index < table.count {
+        let region = table.regions[index];
+        let size = region.limit.wrapping_add(1).wrapping_sub(region.base);
+        if !region.reserved && region.reserved_bytes != 0 && region.reserved_bytes <= size {
+            let internal = table.insert(Region {
+                base: region
+                    .limit
+                    .wrapping_add(1)
+                    .wrapping_sub(region.reserved_bytes),
+                internal_heap: true,
+                lost_on_suspend: false,
+                ..region
+            })?;
+            if internal != index {
+                table.regions[index].reserved_bytes = 0;
+            }
+            index = internal;
+        }
+        index += 1;
+    }
+    Ok(())
 }
 
 /// `_nv043817rm` and `_nv044072rm` for a table with one region that is not
@@ -632,6 +732,24 @@ pub struct InternalHeap<const N: usize = FREE_RANGES> {
     free: [(u64, u64); N],
 }
 impl<const N: usize> InternalHeap<N> {
+    pub const fn empty() -> Self {
+        Self {
+            count: 0,
+            free: [(0, 0); N],
+        }
+    }
+    /// Initialize an unused pool in place, without moving its free-list array.
+    pub fn initialize(&mut self, base: u64, end: u64) -> Result<(), Error> {
+        if base >= end {
+            return Err(Error::Regions);
+        }
+        if N == 0 {
+            return Err(Error::Capacity);
+        }
+        self.count = 1;
+        self.free[0] = (base, end);
+        Ok(())
+    }
     pub fn new(base: u64, end: u64) -> Result<Self, Error> {
         if base >= end {
             return Err(Error::Regions);
@@ -645,6 +763,40 @@ impl<const N: usize> InternalHeap<N> {
     }
     pub fn free_ranges(&self) -> &[(u64, u64)] {
         &self.free[..self.count]
+    }
+    /// Remove caller-owned firmware/protected bytes before serving requests.
+    /// This changes only the CPU free list; no hardware protection is changed.
+    pub fn exclude(&mut self, base: u64, end: u64) -> Result<(), Error> {
+        if base >= end {
+            return Err(Error::Regions);
+        }
+        let mut index = 0;
+        while index < self.count {
+            let (low, high) = self.free[index];
+            if end <= low || high <= base {
+                index += 1;
+                continue;
+            }
+            if base <= low && high <= end {
+                self.close(index);
+                continue;
+            }
+            if base <= low {
+                self.free[index].0 = end;
+            } else if high <= end {
+                self.free[index].1 = base;
+            } else {
+                if self.count == N {
+                    return Err(Error::Capacity);
+                }
+                self.open(index);
+                self.free[index] = (low, base);
+                self.free[index + 1] = (end, high);
+                index += 1;
+            }
+            index += 1;
+        }
+        Ok(())
     }
     /// Duplicate entry `index` into the one above it. The moves go through
     /// opaque values so that no memmove call is generated.

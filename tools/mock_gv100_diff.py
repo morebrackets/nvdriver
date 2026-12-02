@@ -3172,7 +3172,7 @@ def check_gsp_queue_bar0_unicorn_oracle() -> dict:
 
 
 def check_gsp_wpr_meta_gh100_unicorn_oracle() -> dict:
-    """Execute real 580.178.04 _nv041391rm (kgspInitWprMeta_GH100) in Unicorn and verify
+    """Execute real 580.178.04 _nv041391rm (kgspPopulateWprMeta_GH100) in Unicorn and verify
     the full 256-byte GspFwWprMeta handoff structure matches gsp_boot.rs bit-for-bit."""
     emu = Emulator()
     emu.install("_nv047869rm", lambda _args: 0)
@@ -3258,7 +3258,7 @@ def check_gsp_wpr_meta_gh100_unicorn_oracle() -> dict:
 
 
 def check_gsp_wpr_meta_tu102_unicorn_oracle() -> dict:
-    """Execute real 580.178.04 _nv041392rm (kgspInitWprMeta_TU102) in Unicorn and verify
+    """Execute real 580.178.04 _nv041392rm (kgspPopulateWprMeta_TU102) in Unicorn and verify
     all 256 bytes of top-down Turing/Ampere/Ada GspFwWprMeta match gsp_boot.rs bit-for-bit."""
     emu = Emulator()
     emu.install("_nv047869rm", lambda _args: 0)
@@ -5269,9 +5269,9 @@ def check_usermode_time_and_ce_doorbell_unicorn_oracle() -> dict:
 
 
 def check_gsp_wpr_heap_and_carveout_unicorn_oracle() -> dict:
-    """Execute real 580.178.04 _nv041332rm (kgspCalculateWprHeapSize) and _nv041361rm
-    (kgspGetCarveoutSize) in Unicorn across Turing/Ampere/Ada/Hopper/Blackwell FB sizes,
-    override clamping, and carveout flag (GspFwWprMeta+0xf1 bit 1) and verify bit-for-bit
+    """Execute real 580.178.04 _nv041332rm (kgspGetFwHeapSize_IMPL, kernel_gsp.c:5617) and
+    _nv041361rm (kgspGetWprEndMargin) in Unicorn across Turing/Ampere/Ada/Hopper/Blackwell FB
+    sizes, override clamping, and carveout flag (GspFwWprMeta+0xf1 bit 1) and verify bit-for-bit
     against src/nvidia/src/gpu/gsp_boot.rs."""
     emu = Emulator()
     emu.install("_nv047868rm", lambda _a: 0)
@@ -5335,7 +5335,7 @@ def check_gsp_wpr_heap_and_carveout_unicorn_oracle() -> dict:
                 "orig": hex(got), "rust": hex(exp),
             })
 
-    # 2. _nv041361rm (kgspGetCarveoutSize): calls real _nv041332rm internally!
+    # 2. _nv041361rm (kgspGetWprEndMargin): calls real _nv041332rm internally!
     fb_size_val[0] = 80 << 30
     emu.wd(kgsp + 0xa14, 0)
     emu.wd(kgsp + 0xa90, 0x20000)       # boot_bin size

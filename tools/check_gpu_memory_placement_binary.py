@@ -84,10 +84,15 @@ constructor _nv052602rm is), the PMU byte +429 (0), the Falcon object, the
 walker context (address space flags 0, limit 0x20000fff), the image range
 (0x1000 up) and the page-table apertures KernelGmmu+4c0..4dc, written as
 the constructor _nv040666rm does. No hardware is involved.
+
+The loader and fixture functions may be imported by the GP106 oracle. Importing
+does not generate the GV100 cases; build_template defaults to the same GV100
+boot words and additionally accepts an explicitly selected chip/boot identity.
 """
 import bisect
 import hashlib
 import json
+import os
 from pathlib import Path
 import struct
 import sys
@@ -103,7 +108,9 @@ from unicorn.x86_const import (UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_R10,  # 
                                UC_X86_REG_RSI, UC_X86_REG_RSP)
 
 ROOT = Path(__file__).resolve().parents[1]
-ORIGINAL = Path("/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/nv-kernel.o_binary")
+LOCAL_ORIGINAL = ROOT / "target/reference-580.178.04/kernel/nvidia/nv-kernel.o_binary"
+ORIGINAL = Path(os.environ.get("NV_RS_ORIGINAL", LOCAL_ORIGINAL if LOCAL_ORIGINAL.is_file()
+                               else "/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/nv-kernel.o_binary"))
 DIGEST = "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"
 TRANSCRIPT = ROOT / "target/trace/b3-bar0.txt"
 BASES = {".text": 0x10000000, ".data": 0x20000000, ".rodata": 0x30000000, ".bss": 0x38000000}
@@ -395,6 +402,7 @@ HANDLERS = {
     "os_mem_set": fill, "os_mem_copy": copy,
 }
 SERVICES = {}
+INSTALLED = {}
 
 
 def service(name):
@@ -405,12 +413,16 @@ def service(name):
     return register
 
 
-def install(address, handler):
+def install(address, handler, *, replace=False):
+    if replace:
+        for previous in INSTALLED.pop(address, []):
+            cpu.hook_del(previous)
     def run(emu, pc, size, unused):
         value = handler([emu.reg_read(register) for register in ARGS])
         if value is not None:
             leave(value)
-    cpu.hook_add(UC_HOOK_CODE, run, begin=address, end=address)
+    handle = cpu.hook_add(UC_HOOK_CODE, run, begin=address, end=address)
+    INSTALLED.setdefault(address, []).append(handle)
 
 
 @service("register aperture: read32 at vtable +28")
@@ -498,27 +510,28 @@ def status(value):
     return value & 0xffffffff
 
 
-def build_template():
+def build_template(chip=0x23, boot0=BOOT0, boot42=BOOT42):
     """Objects as the creators, binders and constructors leave them, once."""
     cpu.mem_write(OBJ, bytes(OBJ_SIZE))
-    cpu.mem_write(CHIP + 0x10, struct.pack("<H", 0x23))
+    cpu.mem_write(CHIP + 0x10, struct.pack("<H", chip))
     cpu.mem_write(RM + 0x10, struct.pack("<H", 2))
     state.update(heap=HEAP, events=[], case=None, aborted=False, capture=False)
     for binder, target in BINDERS:
         call(binder, target, CHIP, RM)
-    for group in (EXPECTED, UNREPORTED):
-        for label, slots in group.items():
-            for slot, function in slots.items():
-                assert q(BASE_OF[label] + int(slot, 16)) == by_name[function], (label, slot)
+    if chip == 0x23:
+        for group in (EXPECTED, UNREPORTED):
+            for label, slots in group.items():
+                for slot, function in slots.items():
+                    assert q(BASE_OF[label] + int(slot, 16)) == by_name[function], (label, slot)
     # Chip identification and the GPU object's own table, as the GPU constructor does it.
     wq(GPU + 0x80, CHIP)
     wq(GPU + 0x88, RM)
     wq(by_name["_nv029075rm"], SYSTEM)
     wq(SYSTEM + 0x258, MANAGER)
-    wq(MANAGER + 0x48 + 35 * 8, FACTORY)
-    assert call("_nv030179rm", GPU, BOOT0, BOOT42, 0) == 0
+    wq(MANAGER + 0x48 + chip * 8, FACTORY)
+    assert call("_nv030179rm", GPU, boot0, boot42, 0) == 0
     call("_nv030823rm", GPU)
-    assert (d(GPU + 0x9e8), d(GPU + 0xd00)) == (0x23, 0x140)
+    assert (d(GPU + 0x9e8), d(GPU + 0xd00)) == (chip, boot42 >> 20 & 0x3f0)
     call("_nv005980rm", GPU)
     call("_nv005982rm", GPU)
     assert q(GPU + 0x488) == by_name["_nv030432rm"]
@@ -883,488 +896,489 @@ class Generator:
         return values[self.below(len(values))]
 
 
-rows = []
-TEMPLATE = build_template()
-V100_REGISTERS = tuple(V100[key][0] for key in CHAIN_KEYS)
-hook = cpu.hook_add(UC_HOOK_CODE, record_function, begin=BASES[".text"],
-                    end=BASES[".text"] + len(sections[".text"]))
-result, v100, events = run_chain("chain", V100_REGISTERS)
-cpu.hook_del(hook)
-assert result == "ok", result
-EXPECTED_V100 = dict(zip(
-    ("usable", "megabytes", "ltc_count", "hidden_base", "hidden_limit", "directories", "tables",
-     "directory_offset", "table_offset", "reserved_before_rounding", "comptag_lines",
-     "comptag_bytes", "comptag_alignment", "comptag_small_pages", "reserved_base",
-     "reserved_size", "usable_after", "internal_base", "internal_end", "comptag_store",
-     "mmu_read_page", "mmu_write_page", "flush_page", "test_page", "later_e0000_request"),
-    (0x800000000, 0x8000, 0x10, 0x2000000, 0xa090fff, 4, 81, 0x2000, 0x6000, 0x57000, 0x3ffff,
-     0x2000000, 0x20000, 1, 0x7fffa0000, 0x60000, 0x7fffa0000, 0x7f99a0000, 0x7fffa0000,
-     0x7fdfa0000, 0x7fdf90000, 0x7fdf80000, 0x7fdf7f000, 0x7fdf7e000, 0x7fde80000)))
-assert v100 == list(EXPECTED_V100.values()), [hex(value) for value in v100]
-reads = [token for token in events if token[0] in "rw"]
-transcript = None
-if TRANSCRIPT.exists():
-    lines = TRANSCRIPT.read_text().split("\n")
-
-    def traced(first, last):
-        return [f"{fields[0].lower()}:{int(fields[1], 16):x}:{int(fields[2], 16):x}"
-                for fields in (line.split() for line in lines[first - 1:last])]
-    # Region table, hidden range (PreInit) and the fault-method size of the heap creation.
-    assert reads[:2] == traced(37529, 37530), reads[:2]
-    assert reads[2] == traced(37583, 37583)[0]
-    assert reads[3:12] == traced(37590, 37598), reads[3:12]
-    assert reads[-2:] == traced(74914, 74915), reads[-2:]
-    for key, (value, line) in V100.items():
-        fields = lines[line - 1].split()
-        assert (fields[0], int(fields[1], 16), int(fields[2], 16)) == ("R", key, value), line
-    transcript = {"lines_equal": "37529-37530 (region table), 37583 (comptag geometry), "
-                                 "37590-37598 (hidden range), 74914-74915 (heap creation)",
-                  "register_inputs": {f"0x{key:x}": {"value": f"0x{value:x}", "line": line}
-                                      for key, (value, line) in V100.items()}}
-print("V100 chain:", {key: hex(value) for key, value in EXPECTED_V100.items()}, file=sys.stderr)
-
-# ---------------------------------------------------------------- cases
-generator = Generator(0x580178042019)
-FB = {  # NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE values: magnitude in bits 9:4, scale in 3:0
-    "4G": 0x4a, "6G": 0x6a, "8G": 0x8a, "8G scale 9": 0x109, "11G": 0xba, "12G": 0xca,
-    "16G": 0x10a, "24G": 0x18a, "32G": 0x20a, "32G scale 11": 0x10b, "40G": 0x28a, "48G": 0x30a,
-    "2G": 0x2a, "1G": 0x1a, "3G scale 8": 0xc8}
-ECC = 1 << 30
-
-
-chains = []
-# Framebuffer sizes with and without the ECC bit.
-for raw in FB.values():
-    for ecc in (0, ECC):
-        chains.append(dict(registers=(raw | ecc,) + V100_REGISTERS[1:]))
-
-
-def varied(position, value, base=V100_REGISTERS):
-    registers = list(base)
-    registers[CHAIN_KEYS.index(position)] = value
-    return tuple(registers)
-
-
-# Fault buffer sizes, access counter entries, channel counts and copy-engine words.
-for value in (0x60000001, 0x60000080, 0x60000800, 0x60002000, 0x60002061, 0x60007fff, 0x2800,
-              0x6000ffff, 0x60020000, 0xe00fffff):
-    chains.append(dict(registers=varied(0x100e34, value)))
-for value in (0x40000000, 0x40000001, 0x40000800, 0x40001800, 0x40004000, 0x4000ffff, 0x1800,
-              0x40040000):
-    chains.append(dict(registers=varied(0x100e48, value)))
-for value in (0, 1, 0x80, 0x800, 0x1000, 0x2000, 0x8000, 0x20000, 0x80000):
-    chains.append(dict(registers=varied(0x100a0c, value)))
-for value in (0, 1, 0x200, 0x800, 0xfff, 0x1000, 0x1001, 0x2000, 0x4000):
-    chains.append(dict(registers=varied(0x2008, value)))
-for value in (0, 1, 3, 0xff, 0x1ff, 0x3ff, 0xffff, 0xffff01ff, 0x10000):
-    chains.append(dict(registers=varied(0x104028, value)))
-# LTC counts and comptag geometry words.
-for value in (0, 1, 2, 4, 6, 8, 12, 16, 17, 24, 31, 0x30, 0xffffffe8):
-    chains.append(dict(registers=varied(0x12006c, value)))
-for value in (0x401c0002, 0x401c0001, 0x401c0004, 0x101c0002, 0x201c0008, 0x411c0002, 0x421c0003,
-              0x801c0010, 0x401c0000, 0x1c0002, 0x4f1c0002, 0xf01cffff):
-    chains.append(dict(registers=varied(0x17e3f4, value)))
-# Size combinations with the workaround key and with cross-object heap sizes.
-for raw in (0x4a, 0x8a, 0xca, 0x10a, 0x18a, 0x20a, 0x30a):
-    for ecc in (0, ECC):
-        for round_ in range(6):
-            registers = list(V100_REGISTERS)
-            registers[0] = raw | ecc
-            registers[1] = generator.pick((0x400, 0x1000, 0x1800, 0x4000, 0x10000))
-            registers[2] = 0x60000000 | generator.pick((0x400, 0x2061, 0x2800, 0x4000, 0x8000))
-            registers[3] = 0x40000000 | generator.pick((0x800, 0x1800, 0x2000, 0x6000))
-            registers[4] = generator.pick((0x200, 0x400, 0x800, 0x1000, 0x1800))
-            registers[5] = generator.pick((0x1, 0xf, 0xff, 0x1ff, 0x3ff, 0x7fff))
-            registers[6] = generator.pick((0x401c0002, 0x401c0001, 0x201c0002, 0x411c0002,
-                                           0x401c0003))
-            registers[7] = generator.pick((4, 6, 8, 12, 16, 24))
-            sizes = tuple(generator.pick((0, 0x1000, 0x40000, 0x200000, 0x1000000, 0x8000000))
-                          for unused in SIZE_KEYS)
-            chains.append(dict(registers=tuple(registers), war=generator.pick((0, 0, 1, 2)),
-                               sizes=sizes))
-for entry in chains:
-    run_chain("chain", **entry)
-
-# Generic requests against the heap the chain builds: sizes, alignments, descriptor flags
-# (priority, bit 2), the 4 KiB page size, releases, and requests that do not fit.
-SIZES = (0x10, 0x800, 0x1000, 0x1001, 0x1234, 0x3000, 0x5000, 0x7fff, 0x8000, 0xf000, 0x10000,
-         0x10001, 0x1f000,
-         0x20000, 0x30000, 0x48000, 0xe0000, 0x100000, 0x1ff000, 0x200000, 0x200001, 0x300000,
-         0x800000, 0x2000000)
-ALIGNMENTS = (0, 0x10, 0x800, 0x1000, 0x2000, 0x3000, 0x8000, 0x10000, 0x20000, 0x30000, 0x40000,
-              0x100000, 0x200000, 0x400000, 0x600000)
-for round_ in range(600):
-    registers = list(V100_REGISTERS)
-    registers[0] = generator.pick((0x4a, 0x8a, 0xca, 0x10a, 0x20a, 0x30a, 0x4000020a, 0x400000ba))
-    registers[2] = 0x60000000 | generator.pick((0x2061, 0x2061, 0x4000, 0x800, 0x7000))
-    registers[7] = generator.pick((16, 16, 8, 6, 24))
-    operations, live = [], 0
-    for unused in range(4 + generator.below(9)):
-        if live and generator.below(4) == 0:
-            operations.append(("f", generator.below(live)))
-        else:
-            flags = generator.pick((0, 0, 0, 0x80000, 0x80004, 4, 0x100000))
-            operations.append(("a", generator.pick(SIZES), generator.pick(ALIGNMENTS), flags,
-                               generator.pick((0, 0, 1))))
-            live += 1
-    store = round_ % 3 == 0
-    run_chain("heap-store" if store else "heap", tuple(registers),
-              sizes=tuple(generator.pick((0, 0, 0x100000, 0x4000000)) for unused in SIZE_KEYS),
-              operations=operations, store=store)
-
-# Hidden range: _nv039316rm and _nv039317rm on their own.
-hidden_cases = 0
-for visible, base, limit in ((0x1ffffff, 0, 0), (0xffffff, 0, 0), (0x7fffff, 0, 0), (0, 0, 0),
-                             (0x1ffffff, 0x4000000, 0), (0x1ffffff, 0x2000000, 0x20fffff),
-                             (0x1ffffff, 0, 0x5000fff), (0x3fffff, 0x400000, 0)):
-    for uvm in (None, 0, 1, 2, 3):
-        for gmmu, override, ce in ((1, None, 1), (0, None, 1), (1, 0x800, 1), (1, 0x2000, 1),
-                                   (1, 0, 1), (1, None, 0)):
-            for round_ in range(6):
-                registers = (generator.pick((0, 0x1000, 0x80, 0x7ffffff, 0xffffffff, 0x333)),
-                             generator.pick((0x60002061, 0x60000001, 0xe00fffff, 0x40000000,
-                                             0x7ff, 0x60002000)),
-                             generator.pick((0x40001800, 0x40000000, 0x400fffff, 0x1, 0x3001)),
-                             generator.pick((0x1000, 0x800, 1, 0, 0x10000, 0xffffffff, 0x1001)),
-                             generator.pick((0x1ff, 0, 1, 0xffff, 0x1ffff, 0xaaaa5555, 0x7)))
-                run_hidden(visible, base, limit, uvm, gmmu, override, ce, registers)
-                hidden_cases += 1
-
-# Reserved base: _nv043997rm on region tables.
-MEGABYTE = 1 << 20
-
-
-def region(base, limit, reserved=0, flag=0, performance=0x10, compressed=1, iso=1, protected=0,
-           internal=0):
-    return (base, limit, reserved, flag, performance, compressed, iso, protected, internal)
-
-
-def tables_for(megabytes):
-    whole = megabytes * MEGABYTE
-    half, quarter = whole // 2, whole // 4
-    yield [region(0, whole - 1)]
-    yield [region(0, whole - 0x100001)]
-    yield [region(0, whole - 0x1235)]
-    yield [region(0, whole + 0xfffff)]
-    yield [region(0, half - 1), region(half, whole - 1)]
-    yield [region(0, half - 1), region(half, whole - 1, flag=1)]
-    yield [region(0, half - 1, flag=1), region(half, whole - 1)]
-    yield [region(0, half - 1, protected=1), region(half, whole - 1)]
-    yield [region(0, half - 1), region(half, whole - 1, protected=1)]
-    yield [region(0, quarter - 1), region(quarter, half - 1, flag=1),
-           region(half, whole - 0x40001), region(whole - 0x40000, whole - 1, flag=1)]
-    yield [region(0x100000, quarter - 1, protected=1), region(quarter, half - 1),
-           region(half, 3 * quarter - 1, protected=1), region(3 * quarter, whole - 1, flag=1)]
-    yield [region(0, whole - 1, flag=1)]
-    yield [region(0, whole - 1, protected=1)]
-    yield [region(0x200000, 0x2fffff)]
-    yield []
-
-
-base_cases = 0
-for megabytes in (0x1000, 0x2000, 0x2c00, 0x4000, 0x7800, 0x8000, 0xc000, 3):
-    for table in tables_for(megabytes):
-        for reserved in (0x57000, 0x60000, 0x1000, 0, 0xfffff, 0x100000, 0x3b000, 0xf0001):
-            for extra, bottom, confidential in ((0, 0, 0), (0x8000, 0, 0), (0x10000, 0, 0),
-                                                (0, 1, 0), (0, 0, 1), (0x2000, 1, 1)):
-                usable = max((row[1] + 1 - row[0] for row in table if not row[3]), default=0)
-                run_base(table, megabytes, usable, reserved, extra, bottom, confidential)
-                base_cases += 1
-
-# Comptag store: decode, line count and size.
-comptag_cases = 0
-for geometry in (0x401c0002, 0x401c0001, 0x401c0003, 0x401c0004, 0x101c0002, 0x201c0008,
-                 0x411c0002, 0x421c0003, 0x4f1c0002, 0x801c0010, 0xf01cffff, 0x401c0000, 0x1c0002,
-                 0x401cffff, 0x7fff0200, 0x10000001):
-    for count in (16, 1, 2, 6, 8, 12, 24, 31, 0, 0x30):
-        for usable in (0x800000000, 0x7fffa0000, 0x100000000, 0xf0000000, 0x400000000,
-                       0x3ffff0000, 0x3ffff0001, 0xc00000000, 0x10000, 0xffff, 1, 0,
-                       0x294000000):
-            run_comptag(geometry, count, usable, comptag_cases % 5 == 0)
-            comptag_cases += 1
-
-out = ROOT / "target/gpu-stage"
-out.mkdir(parents=True, exist_ok=True)
-# OBJFIFO InitLocked: the requests that follow the BAR2 test page on the same heap, appended
-# after every earlier row. The two dummy pages, the flush page and the test page with its
-# release are the requests of stage_allocations; then the WPR primary and shadow of OBJACR
-# InitLocked (_nv016953rm; the shadow descriptor has flag 4), the PMU surface of the PMU
-# InitLocked (_nv052601rm: descriptor flag 4 and the 4 KiB page size) and two buffers per
-# runlist owner (_nv040400rm: tools/check_gpu_fifo_load_binary.py records the request).
-FIRST_OPEN = [("a", 0x10000, 0x10000, 0, 0), ("a", 0x10000, 0x10000, 0, 0),
-              ("a", 0x1000, 0x1000, 0, 0), ("a", 0x10, 0x1000, 0, 0), ("f", 3)]
-
-
-def fifo_init(registers, wpr, surface, buffers, bytes_each):
-    operations = list(FIRST_OPEN)
-    if wpr:
-        operations += [("a", 0xe0000, 0x20000, 0, 0), ("a", 0xe0000, 0x20000, 4, 0)]
-    if surface:
-        operations.append(("a", surface[0], 0, 4, surface[1]))
-    operations += [("a", bytes_each, 0x1000, 0, 0)] * buffers
-    result, out_, events_ = run_chain("heap-store", tuple(registers), operations=operations,
-                                      store=True)
+if __name__ == "__main__":
+    rows = []
+    TEMPLATE = build_template()
+    V100_REGISTERS = tuple(V100[key][0] for key in CHAIN_KEYS)
+    hook = cpu.hook_add(UC_HOOK_CODE, record_function, begin=BASES[".text"],
+                        end=BASES[".text"] + len(sections[".text"]))
+    result, v100, events = run_chain("chain", V100_REGISTERS)
+    cpu.hook_del(hook)
     assert result == "ok", result
-    return rows[-1].rsplit(";", 1)[1].split()[len(FIRST_OPEN):]
+    EXPECTED_V100 = dict(zip(
+        ("usable", "megabytes", "ltc_count", "hidden_base", "hidden_limit", "directories", "tables",
+         "directory_offset", "table_offset", "reserved_before_rounding", "comptag_lines",
+         "comptag_bytes", "comptag_alignment", "comptag_small_pages", "reserved_base",
+         "reserved_size", "usable_after", "internal_base", "internal_end", "comptag_store",
+         "mmu_read_page", "mmu_write_page", "flush_page", "test_page", "later_e0000_request"),
+        (0x800000000, 0x8000, 0x10, 0x2000000, 0xa090fff, 4, 81, 0x2000, 0x6000, 0x57000, 0x3ffff,
+         0x2000000, 0x20000, 1, 0x7fffa0000, 0x60000, 0x7fffa0000, 0x7f99a0000, 0x7fffa0000,
+         0x7fdfa0000, 0x7fdf90000, 0x7fdf80000, 0x7fdf7f000, 0x7fdf7e000, 0x7fde80000)))
+    assert v100 == list(EXPECTED_V100.values()), [hex(value) for value in v100]
+    reads = [token for token in events if token[0] in "rw"]
+    transcript = None
+    if TRANSCRIPT.exists():
+        lines = TRANSCRIPT.read_text().split("\n")
+
+        def traced(first, last):
+            return [f"{fields[0].lower()}:{int(fields[1], 16):x}:{int(fields[2], 16):x}"
+                    for fields in (line.split() for line in lines[first - 1:last])]
+        # Region table, hidden range (PreInit) and the fault-method size of the heap creation.
+        assert reads[:2] == traced(37529, 37530), reads[:2]
+        assert reads[2] == traced(37583, 37583)[0]
+        assert reads[3:12] == traced(37590, 37598), reads[3:12]
+        assert reads[-2:] == traced(74914, 74915), reads[-2:]
+        for key, (value, line) in V100.items():
+            fields = lines[line - 1].split()
+            assert (fields[0], int(fields[1], 16), int(fields[2], 16)) == ("R", key, value), line
+        transcript = {"lines_equal": "37529-37530 (region table), 37583 (comptag geometry), "
+                                     "37590-37598 (hidden range), 74914-74915 (heap creation)",
+                      "register_inputs": {f"0x{key:x}": {"value": f"0x{value:x}", "line": line}
+                                          for key, (value, line) in V100.items()}}
+    print("V100 chain:", {key: hex(value) for key, value in EXPECTED_V100.items()}, file=sys.stderr)
+
+    # ---------------------------------------------------------------- cases
+    generator = Generator(0x580178042019)
+    FB = {  # NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE values: magnitude in bits 9:4, scale in 3:0
+        "4G": 0x4a, "6G": 0x6a, "8G": 0x8a, "8G scale 9": 0x109, "11G": 0xba, "12G": 0xca,
+        "16G": 0x10a, "24G": 0x18a, "32G": 0x20a, "32G scale 11": 0x10b, "40G": 0x28a, "48G": 0x30a,
+        "2G": 0x2a, "1G": 0x1a, "3G scale 8": 0xc8}
+    ECC = 1 << 30
 
 
-# The traced V100: 0x2008 reads 0x1000 channels (buffers of 0x20000 bytes), 13 runlists, and
-# the PMU argument word of transcript line 147444 gives a surface of 0x207a00 bytes.
-traced_fifo = fifo_init(V100_REGISTERS, True, (0x207a00, 1), 26, 0x20000)
-assert traced_fifo[:3] == ["7fde80000", "7fdda0000", "7fdb98000"], traced_fifo[:3]
-assert [int(word, 16) for word in traced_fifo[3:]] == [0x7fdb70000 - 0x20000 * number
-                                                       for number in range(26)]
-fifo_init_rows = 1
-for registers in (V100_REGISTERS, (0x10a,) + V100_REGISTERS[1:],
-                  V100_REGISTERS[:7] + (24,), (0x4a,) + V100_REGISTERS[1:7] + (6,)):
-    for wpr in (True, False):
-        for surface in (None, (0x207a00, 1), (0x207a00, 0), (0x1f0000, 1), (0x200000, 1),
-                        (0x1000, 1), (0x9000, 0)):
-            for bytes_each in (0x20000, 0x10000, 0x4000, 0x20020, 0x40000):
-                fifo_init(registers, wpr, surface, 26, bytes_each)
-                fifo_init_rows += 1
-
-# Direct ACR path: the requests after the BAR2 test page in the original order, each made by
-# its original requester, appended after every earlier row.
-EARLIER_ROWS = len(rows)
-QUIET = dict(registers=dict(zip(CHAIN_KEYS, V100_REGISTERS)), registry={},
-             sizes=dict(zip(SIZE_KEYS, (0,) * 5)), console_feature=1, console=(MASK, 0))
-reset(dict(QUIET))
-call("_nv005825rm", GPU)
-assert cpu.mem_read(GPU + 0x5310, 1)[0] == 1
-assert status(call("_nv030827rm", GPU)) == 0
-LOCATION_WORDS = bytes(cpu.mem_read(GPU + 0x5300, 16))
-assert struct.unpack("<4I", LOCATION_WORDS) == (0x30033030, 0, 0xc00000, 0), LOCATION_WORDS.hex()
-assert cpu.mem_read(GPU + 0x914, 1)[0] == 0
-direct_executed = set()
+    chains = []
+    # Framebuffer sizes with and without the ECC bit.
+    for raw in FB.values():
+        for ecc in (0, ECC):
+            chains.append(dict(registers=(raw | ecc,) + V100_REGISTERS[1:]))
 
 
-def record_direct(emu, address, size, unused):
-    name = function_at(address)
-    if name and address == by_name.get(name):
-        direct_executed.add(name)
+    def varied(position, value, base=V100_REGISTERS):
+        registers = list(base)
+        registers[CHAIN_KEYS.index(position)] = value
+        return tuple(registers)
 
 
-def granted(value, descriptor, mark):
-    assert status(value) == 0, hex(status(value))
-    assert not any(token.startswith("A:") for token in state["events"][mark:])
-    return physical(descriptor)
+    # Fault buffer sizes, access counter entries, channel counts and copy-engine words.
+    for value in (0x60000001, 0x60000080, 0x60000800, 0x60002000, 0x60002061, 0x60007fff, 0x2800,
+                  0x6000ffff, 0x60020000, 0xe00fffff):
+        chains.append(dict(registers=varied(0x100e34, value)))
+    for value in (0x40000000, 0x40000001, 0x40000800, 0x40001800, 0x40004000, 0x4000ffff, 0x1800,
+                  0x40040000):
+        chains.append(dict(registers=varied(0x100e48, value)))
+    for value in (0, 1, 0x80, 0x800, 0x1000, 0x2000, 0x8000, 0x20000, 0x80000):
+        chains.append(dict(registers=varied(0x100a0c, value)))
+    for value in (0, 1, 0x200, 0x800, 0xfff, 0x1000, 0x1001, 0x2000, 0x4000):
+        chains.append(dict(registers=varied(0x2008, value)))
+    for value in (0, 1, 3, 0xff, 0x1ff, 0x3ff, 0xffff, 0xffff01ff, 0x10000):
+        chains.append(dict(registers=varied(0x104028, value)))
+    # LTC counts and comptag geometry words.
+    for value in (0, 1, 2, 4, 6, 8, 12, 16, 17, 24, 31, 0x30, 0xffffffe8):
+        chains.append(dict(registers=varied(0x12006c, value)))
+    for value in (0x401c0002, 0x401c0001, 0x401c0004, 0x101c0002, 0x201c0008, 0x411c0002, 0x421c0003,
+                  0x801c0010, 0x401c0000, 0x1c0002, 0x4f1c0002, 0xf01cffff):
+        chains.append(dict(registers=varied(0x17e3f4, value)))
+    # Size combinations with the workaround key and with cross-object heap sizes.
+    for raw in (0x4a, 0x8a, 0xca, 0x10a, 0x18a, 0x20a, 0x30a):
+        for ecc in (0, ECC):
+            for round_ in range(6):
+                registers = list(V100_REGISTERS)
+                registers[0] = raw | ecc
+                registers[1] = generator.pick((0x400, 0x1000, 0x1800, 0x4000, 0x10000))
+                registers[2] = 0x60000000 | generator.pick((0x400, 0x2061, 0x2800, 0x4000, 0x8000))
+                registers[3] = 0x40000000 | generator.pick((0x800, 0x1800, 0x2000, 0x6000))
+                registers[4] = generator.pick((0x200, 0x400, 0x800, 0x1000, 0x1800))
+                registers[5] = generator.pick((0x1, 0xf, 0xff, 0x1ff, 0x3ff, 0x7fff))
+                registers[6] = generator.pick((0x401c0002, 0x401c0001, 0x201c0002, 0x411c0002,
+                                               0x401c0003))
+                registers[7] = generator.pick((4, 6, 8, 12, 16, 24))
+                sizes = tuple(generator.pick((0, 0x1000, 0x40000, 0x200000, 0x1000000, 0x8000000))
+                              for unused in SIZE_KEYS)
+                chains.append(dict(registers=tuple(registers), war=generator.pick((0, 0, 1, 2)),
+                                   sizes=sizes))
+    for entry in chains:
+        run_chain("chain", **entry)
+
+    # Generic requests against the heap the chain builds: sizes, alignments, descriptor flags
+    # (priority, bit 2), the 4 KiB page size, releases, and requests that do not fit.
+    SIZES = (0x10, 0x800, 0x1000, 0x1001, 0x1234, 0x3000, 0x5000, 0x7fff, 0x8000, 0xf000, 0x10000,
+             0x10001, 0x1f000,
+             0x20000, 0x30000, 0x48000, 0xe0000, 0x100000, 0x1ff000, 0x200000, 0x200001, 0x300000,
+             0x800000, 0x2000000)
+    ALIGNMENTS = (0, 0x10, 0x800, 0x1000, 0x2000, 0x3000, 0x8000, 0x10000, 0x20000, 0x30000, 0x40000,
+                  0x100000, 0x200000, 0x400000, 0x600000)
+    for round_ in range(600):
+        registers = list(V100_REGISTERS)
+        registers[0] = generator.pick((0x4a, 0x8a, 0xca, 0x10a, 0x20a, 0x30a, 0x4000020a, 0x400000ba))
+        registers[2] = 0x60000000 | generator.pick((0x2061, 0x2061, 0x4000, 0x800, 0x7000))
+        registers[7] = generator.pick((16, 16, 8, 6, 24))
+        operations, live = [], 0
+        for unused in range(4 + generator.below(9)):
+            if live and generator.below(4) == 0:
+                operations.append(("f", generator.below(live)))
+            else:
+                flags = generator.pick((0, 0, 0, 0x80000, 0x80004, 4, 0x100000))
+                operations.append(("a", generator.pick(SIZES), generator.pick(ALIGNMENTS), flags,
+                                   generator.pick((0, 0, 1))))
+                live += 1
+        store = round_ % 3 == 0
+        run_chain("heap-store" if store else "heap", tuple(registers),
+                  sizes=tuple(generator.pick((0, 0, 0x100000, 0x4000000)) for unused in SIZE_KEYS),
+                  operations=operations, store=store)
+
+    # Hidden range: _nv039316rm and _nv039317rm on their own.
+    hidden_cases = 0
+    for visible, base, limit in ((0x1ffffff, 0, 0), (0xffffff, 0, 0), (0x7fffff, 0, 0), (0, 0, 0),
+                                 (0x1ffffff, 0x4000000, 0), (0x1ffffff, 0x2000000, 0x20fffff),
+                                 (0x1ffffff, 0, 0x5000fff), (0x3fffff, 0x400000, 0)):
+        for uvm in (None, 0, 1, 2, 3):
+            for gmmu, override, ce in ((1, None, 1), (0, None, 1), (1, 0x800, 1), (1, 0x2000, 1),
+                                       (1, 0, 1), (1, None, 0)):
+                for round_ in range(6):
+                    registers = (generator.pick((0, 0x1000, 0x80, 0x7ffffff, 0xffffffff, 0x333)),
+                                 generator.pick((0x60002061, 0x60000001, 0xe00fffff, 0x40000000,
+                                                 0x7ff, 0x60002000)),
+                                 generator.pick((0x40001800, 0x40000000, 0x400fffff, 0x1, 0x3001)),
+                                 generator.pick((0x1000, 0x800, 1, 0, 0x10000, 0xffffffff, 0x1001)),
+                                 generator.pick((0x1ff, 0, 1, 0xffff, 0x1ffff, 0xaaaa5555, 0x7)))
+                    run_hidden(visible, base, limit, uvm, gmmu, override, ce, registers)
+                    hidden_cases += 1
+
+    # Reserved base: _nv043997rm on region tables.
+    MEGABYTE = 1 << 20
 
 
-def surface_request(prepare):
-    """A surface object as its constructor _nv052602rm leaves it, then _nv052601rm."""
-    surface = allocate(0x88)
-    assert status(call("_nv052602rm", surface, GPU, PMUOBJ)) == 0
-    assert (q(surface + 0x48), cpu.mem_read(surface + 0x79, 1)[0]) == (PMUOBJ, 0)
-    prepare(surface)
-    mark = len(state["events"])
-    value = call("_nv052601rm", GPU, surface)
-    descriptor = q(surface + 0x58)
-    assert (d(descriptor + 0xa0), q(descriptor + 0x10)) == (0xe, 0x1000)
-    return granted(value, descriptor, mark), descriptor
+    def region(base, limit, reserved=0, flag=0, performance=0x10, compressed=1, iso=1, protected=0,
+               internal=0):
+        return (base, limit, reserved, flag, performance, compressed, iso, protected, internal)
 
 
-def pmu_instance(surface):
-    # _nv052270rm: contiguous, the three sizes of _nv052299rm, framebuffer for +84 == 0.
-    wb(surface + 0x79, 1)
-    assert status(call("_nv052299rm", PMUOBJ + 0xc20, surface + 0x50, surface + 0x68,
-                       surface + 0x6c)) == 0
-    assert d(PMUOBJ + 0xc20 + 0x84) == 0
-    wq(surface + 0x60, 0x100000002)
+    def tables_for(megabytes):
+        whole = megabytes * MEGABYTE
+        half, quarter = whole // 2, whole // 4
+        yield [region(0, whole - 1)]
+        yield [region(0, whole - 0x100001)]
+        yield [region(0, whole - 0x1235)]
+        yield [region(0, whole + 0xfffff)]
+        yield [region(0, half - 1), region(half, whole - 1)]
+        yield [region(0, half - 1), region(half, whole - 1, flag=1)]
+        yield [region(0, half - 1, flag=1), region(half, whole - 1)]
+        yield [region(0, half - 1, protected=1), region(half, whole - 1)]
+        yield [region(0, half - 1), region(half, whole - 1, protected=1)]
+        yield [region(0, quarter - 1), region(quarter, half - 1, flag=1),
+               region(half, whole - 0x40001), region(whole - 0x40000, whole - 1, flag=1)]
+        yield [region(0x100000, quarter - 1, protected=1), region(quarter, half - 1),
+               region(half, 3 * quarter - 1, protected=1), region(3 * quarter, whole - 1, flag=1)]
+        yield [region(0, whole - 1, flag=1)]
+        yield [region(0, whole - 1, protected=1)]
+        yield [region(0x200000, 0x2fffff)]
+        yield []
 
 
-def super_surface(chip):
-    def prepare(surface):
-        # _nv052522rm: framebuffer while GPU+914 and GPU+52fc are clear; the size of
-        # _nv052179rm for the chip word.
-        assert cpu.mem_read(GPU + 0x914, 1)[0] == 0 and cpu.mem_read(GPU + 0x52fc, 1)[0] == 0
+    base_cases = 0
+    for megabytes in (0x1000, 0x2000, 0x2c00, 0x4000, 0x7800, 0x8000, 0xc000, 3):
+        for table in tables_for(megabytes):
+            for reserved in (0x57000, 0x60000, 0x1000, 0, 0xfffff, 0x100000, 0x3b000, 0xf0001):
+                for extra, bottom, confidential in ((0, 0, 0), (0x8000, 0, 0), (0x10000, 0, 0),
+                                                    (0, 1, 0), (0, 0, 1), (0x2000, 1, 1)):
+                    usable = max((row[1] + 1 - row[0] for row in table if not row[3]), default=0)
+                    run_base(table, megabytes, usable, reserved, extra, bottom, confidential)
+                    base_cases += 1
+
+    # Comptag store: decode, line count and size.
+    comptag_cases = 0
+    for geometry in (0x401c0002, 0x401c0001, 0x401c0003, 0x401c0004, 0x101c0002, 0x201c0008,
+                     0x411c0002, 0x421c0003, 0x4f1c0002, 0x801c0010, 0xf01cffff, 0x401c0000, 0x1c0002,
+                     0x401cffff, 0x7fff0200, 0x10000001):
+        for count in (16, 1, 2, 6, 8, 12, 24, 31, 0, 0x30):
+            for usable in (0x800000000, 0x7fffa0000, 0x100000000, 0xf0000000, 0x400000000,
+                           0x3ffff0000, 0x3ffff0001, 0xc00000000, 0x10000, 0xffff, 1, 0,
+                           0x294000000):
+                run_comptag(geometry, count, usable, comptag_cases % 5 == 0)
+                comptag_cases += 1
+
+    out = ROOT / "target/gpu-stage"
+    out.mkdir(parents=True, exist_ok=True)
+    # OBJFIFO InitLocked: the requests that follow the BAR2 test page on the same heap, appended
+    # after every earlier row. The two dummy pages, the flush page and the test page with its
+    # release are the requests of stage_allocations; then the WPR primary and shadow of OBJACR
+    # InitLocked (_nv016953rm; the shadow descriptor has flag 4), the PMU surface of the PMU
+    # InitLocked (_nv052601rm: descriptor flag 4 and the 4 KiB page size) and two buffers per
+    # runlist owner (_nv040400rm: tools/check_gpu_fifo_load_binary.py records the request).
+    FIRST_OPEN = [("a", 0x10000, 0x10000, 0, 0), ("a", 0x10000, 0x10000, 0, 0),
+                  ("a", 0x1000, 0x1000, 0, 0), ("a", 0x10, 0x1000, 0, 0), ("f", 3)]
+
+
+    def fifo_init(registers, wpr, surface, buffers, bytes_each):
+        operations = list(FIRST_OPEN)
+        if wpr:
+            operations += [("a", 0xe0000, 0x20000, 0, 0), ("a", 0xe0000, 0x20000, 4, 0)]
+        if surface:
+            operations.append(("a", surface[0], 0, 4, surface[1]))
+        operations += [("a", bytes_each, 0x1000, 0, 0)] * buffers
+        result, out_, events_ = run_chain("heap-store", tuple(registers), operations=operations,
+                                          store=True)
+        assert result == "ok", result
+        return rows[-1].rsplit(";", 1)[1].split()[len(FIRST_OPEN):]
+
+
+    # The traced V100: 0x2008 reads 0x1000 channels (buffers of 0x20000 bytes), 13 runlists, and
+    # the PMU argument word of transcript line 147444 gives a surface of 0x207a00 bytes.
+    traced_fifo = fifo_init(V100_REGISTERS, True, (0x207a00, 1), 26, 0x20000)
+    assert traced_fifo[:3] == ["7fde80000", "7fdda0000", "7fdb98000"], traced_fifo[:3]
+    assert [int(word, 16) for word in traced_fifo[3:]] == [0x7fdb70000 - 0x20000 * number
+                                                           for number in range(26)]
+    fifo_init_rows = 1
+    for registers in (V100_REGISTERS, (0x10a,) + V100_REGISTERS[1:],
+                      V100_REGISTERS[:7] + (24,), (0x4a,) + V100_REGISTERS[1:7] + (6,)):
+        for wpr in (True, False):
+            for surface in (None, (0x207a00, 1), (0x207a00, 0), (0x1f0000, 1), (0x200000, 1),
+                            (0x1000, 1), (0x9000, 0)):
+                for bytes_each in (0x20000, 0x10000, 0x4000, 0x20020, 0x40000):
+                    fifo_init(registers, wpr, surface, 26, bytes_each)
+                    fifo_init_rows += 1
+
+    # Direct ACR path: the requests after the BAR2 test page in the original order, each made by
+    # its original requester, appended after every earlier row.
+    EARLIER_ROWS = len(rows)
+    QUIET = dict(registers=dict(zip(CHAIN_KEYS, V100_REGISTERS)), registry={},
+                 sizes=dict(zip(SIZE_KEYS, (0,) * 5)), console_feature=1, console=(MASK, 0))
+    reset(dict(QUIET))
+    call("_nv005825rm", GPU)
+    assert cpu.mem_read(GPU + 0x5310, 1)[0] == 1
+    assert status(call("_nv030827rm", GPU)) == 0
+    LOCATION_WORDS = bytes(cpu.mem_read(GPU + 0x5300, 16))
+    assert struct.unpack("<4I", LOCATION_WORDS) == (0x30033030, 0, 0xc00000, 0), LOCATION_WORDS.hex()
+    assert cpu.mem_read(GPU + 0x914, 1)[0] == 0
+    direct_executed = set()
+
+
+    def record_direct(emu, address, size, unused):
+        name = function_at(address)
+        if name and address == by_name.get(name):
+            direct_executed.add(name)
+
+
+    def granted(value, descriptor, mark):
+        assert status(value) == 0, hex(status(value))
+        assert not any(token.startswith("A:") for token in state["events"][mark:])
+        return physical(descriptor)
+
+
+    def surface_request(prepare):
+        """A surface object as its constructor _nv052602rm leaves it, then _nv052601rm."""
+        surface = allocate(0x88)
+        assert status(call("_nv052602rm", surface, GPU, PMUOBJ)) == 0
+        assert (q(surface + 0x48), cpu.mem_read(surface + 0x79, 1)[0]) == (PMUOBJ, 0)
+        prepare(surface)
+        mark = len(state["events"])
+        value = call("_nv052601rm", GPU, surface)
+        descriptor = q(surface + 0x58)
+        assert (d(descriptor + 0xa0), q(descriptor + 0x10)) == (0xe, 0x1000)
+        return granted(value, descriptor, mark), descriptor
+
+
+    def pmu_instance(surface):
+        # _nv052270rm: contiguous, the three sizes of _nv052299rm, framebuffer for +84 == 0.
+        wb(surface + 0x79, 1)
+        assert status(call("_nv052299rm", PMUOBJ + 0xc20, surface + 0x50, surface + 0x68,
+                           surface + 0x6c)) == 0
+        assert d(PMUOBJ + 0xc20 + 0x84) == 0
         wq(surface + 0x60, 0x100000002)
-        sizes = allocate(16)
-        cpu.mem_write(CHIP + 0x10, struct.pack("<H", chip))
-        assert status(call("_nv052179rm", GPU, sizes, sizes + 8)) == 0
-        cpu.mem_write(CHIP + 0x10, struct.pack("<H", 0x23))
-        wq(surface + 0x50, q(sizes))
-    return prepare
 
 
-def falcon_levels():
-    """The levels from the root to the 4 KiB page table of the version 2 format."""
-    fmt = q(q(MMU + 0x4b0) + 0x520)
-    assert d(fmt) == 2
-    level, levels = q(fmt + 8), []
-    while True:
-        low, high, entry, table, sublevels = cpu.mem_read(level, 5)
-        levels.append((level, low, high, entry))
-        if not sublevels:
-            return fmt, levels
-        level = q(level + 0x10) + 0x18 * (sublevels - 1)
+    def super_surface(chip):
+        def prepare(surface):
+            # _nv052522rm: framebuffer while GPU+914 and GPU+52fc are clear; the size of
+            # _nv052179rm for the chip word.
+            assert cpu.mem_read(GPU + 0x914, 1)[0] == 0 and cpu.mem_read(GPU + 0x52fc, 1)[0] == 0
+            wq(surface + 0x60, 0x100000002)
+            sizes = allocate(16)
+            cpu.mem_write(CHIP + 0x10, struct.pack("<H", chip))
+            assert status(call("_nv052179rm", GPU, sizes, sizes + 8)) == 0
+            cpu.mem_write(CHIP + 0x10, struct.pack("<H", 0x23))
+            wq(surface + 0x50, q(sizes))
+        return prepare
 
 
-def run_direct(registers, wpr, pmu, chip, buffers, bytes_each, image_bytes, traced=False):
-    reset(dict(QUIET, registers=dict(zip(CHAIN_KEYS, registers))))
-    cpu.mem_write(GPU + 0x5300, LOCATION_WORDS)
-    # KernelGmmu constructor _nv040666rm: framebuffer unless a location word overrides it.
-    word = d(GPU + 0x5300)
-    for selector, offset in ((word >> 24 & 3, 0x4c0), (word >> 26 & 3, 0x4c8), (word & 3, 0x4d0),
-                             (word >> 2 & 3, 0x4d8)):
-        wq(MMU + offset, 0x200000002)
-        call("_nv043742rm", selector, 0, MMU + offset, MMU + offset + 4)
-    out = []
-    for stage in STAGES:
-        stage(out)
-    mark = len(state["events"])
-    checked("store", call(q(MEMSYS + 0xeb8), GPU, MEMSYS), mark)
-    out.append(q(MEMSYS + 0x13d0))
-    held = []
-    for operation in FIRST_OPEN:
-        if operation[0] == "a":
-            descriptor, text_ = allocation(*operation[1:])
-            assert descriptor, text_
-            held.append(descriptor)
-        else:
-            release(held[operation[1]])
-    hook = cpu.hook_add(UC_HOOK_CODE, record_direct, begin=BASES[".text"],
-                        end=BASES[".text"] + len(sections[".text"])) if traced else None
-    words = []
-    if wpr:
-        for flags in (0, 4):
-            descriptor, text_ = allocation(0xe0000, 0x20000, flags)
+    def falcon_levels():
+        """The levels from the root to the 4 KiB page table of the version 2 format."""
+        fmt = q(q(MMU + 0x4b0) + 0x520)
+        assert d(fmt) == 2
+        level, levels = q(fmt + 8), []
+        while True:
+            low, high, entry, table, sublevels = cpu.mem_read(level, 5)
+            levels.append((level, low, high, entry))
+            if not sublevels:
+                return fmt, levels
+            level = q(level + 0x10) + 0x18 * (sublevels - 1)
+
+
+    def run_direct(registers, wpr, pmu, chip, buffers, bytes_each, image_bytes, traced=False):
+        reset(dict(QUIET, registers=dict(zip(CHAIN_KEYS, registers))))
+        cpu.mem_write(GPU + 0x5300, LOCATION_WORDS)
+        # KernelGmmu constructor _nv040666rm: framebuffer unless a location word overrides it.
+        word = d(GPU + 0x5300)
+        for selector, offset in ((word >> 24 & 3, 0x4c0), (word >> 26 & 3, 0x4c8), (word & 3, 0x4d0),
+                                 (word >> 2 & 3, 0x4d8)):
+            wq(MMU + offset, 0x200000002)
+            call("_nv043742rm", selector, 0, MMU + offset, MMU + offset + 4)
+        out = []
+        for stage in STAGES:
+            stage(out)
+        mark = len(state["events"])
+        checked("store", call(q(MEMSYS + 0xeb8), GPU, MEMSYS), mark)
+        out.append(q(MEMSYS + 0x13d0))
+        held = []
+        for operation in FIRST_OPEN:
+            if operation[0] == "a":
+                descriptor, text_ = allocation(*operation[1:])
+                assert descriptor, text_
+                held.append(descriptor)
+            else:
+                release(held[operation[1]])
+        hook = cpu.hook_add(UC_HOOK_CODE, record_direct, begin=BASES[".text"],
+                            end=BASES[".text"] + len(sections[".text"])) if traced else None
+        words = []
+        if wpr:
+            for flags in (0, 4):
+                descriptor, text_ = allocation(0xe0000, 0x20000, flags)
+                assert descriptor, text_
+                words.append(int(text_, 16))
+        if pmu:
+            words.append(surface_request(pmu_instance)[0])
+        if chip:
+            words.append(surface_request(super_surface(chip))[0])
+        for number in range(buffers):
+            descriptor, text_ = allocation(bytes_each, 0x1000, 0, 0)
             assert descriptor, text_
             words.append(int(text_, 16))
-    if pmu:
-        words.append(surface_request(pmu_instance)[0])
-    if chip:
-        words.append(surface_request(super_surface(chip))[0])
-    for number in range(buffers):
-        descriptor, text_ = allocation(bytes_each, 0x1000, 0, 0)
-        assert descriptor, text_
-        words.append(int(text_, 16))
-    # _nv016741rm: the HS image descriptor.
-    slot = allocate(8)
-    rounded = (image_bytes + 0xff) & 0xffffff00
+        # _nv016741rm: the HS image descriptor.
+        slot = allocate(8)
+        rounded = (image_bytes + 0xff) & 0xffffff00
 
-    def image_request():
-        assert status(call("_nv043694rm", slot, GPU, rounded, 0x100, 1, 2, stack=(1, 0))) == 0
-        wd(q(slot) + 0xa0, 0x82)
+        def image_request():
+            assert status(call("_nv043694rm", slot, GPU, rounded, 0x100, 1, 2, stack=(1, 0))) == 0
+            wd(q(slot) + 0xa0, 0x82)
+            mark = len(state["events"])
+            return granted(call("_nv043691rm", q(slot)), q(slot), mark), q(slot)
+        address, image = image_request()
+        words.append(address)
+        # Falcon+98 _nv028536rm: the instance block.
         mark = len(state["events"])
-        return granted(call("_nv043691rm", q(slot)), q(slot), mark), q(slot)
-    address, image = image_request()
-    words.append(address)
-    # Falcon+98 _nv028536rm: the instance block.
-    mark = len(state["events"])
-    value = call("_nv028536rm", GPU, FALCON)
-    holder = q(FALCON + 0x618)
-    instance = q(holder + 8)
-    assert (q(holder), d(holder + 0x10), d(holder + 0x14), d(instance + 0xa0)) == (0x1000, 2, 2,
-                                                                                    0x7b)
-    words.append(granted(value, instance, mark))
-    assert "z:1000" in state["events"][mark:]
-    # The walker's level callback for the root and then each level below it.
-    fmt, levels = falcon_levels()
-    assert [(low, high, entry) for level, low, high, entry in levels] == [
-        (47, 48, 8), (38, 46, 8), (29, 37, 8), (21, 28, 16), (12, 20, 8)]
-    wq(SPACE + 0x140, 0x20000fff)
-    wd(SPACE + 0xb8, 0)
-    wq(SPACE + 0x1000, fmt)
-    for number, value in enumerate((SPACE, GPU, SPACE + 0x1000, 0)):
-        wq(SPACE + 0x2000 + 8 * number, value)
-    tables = []
-    for number, (level, low, high, entry) in enumerate(levels):
-        result = SPACE + 0x3000 + 0x20 * number
-        cpu.mem_write(result, bytes(0x20))
-        mark = len(state["events"])
-        value = call("_nv013506rm", SPACE + 0x2000, level, 0x1000, 0x1000 + rounded - 1, 1, result,
-                     stack=(result + 8, result + 0x10))
-        descriptor = q(result)
-        assert (d(descriptor + 0xa0), d(descriptor + 0x70), q(descriptor + 0x28),
-                q(descriptor + 0x10), q(descriptor + 0x30)) == (0xb0, 2, 0x1000, 0x1000, 0x1000)
-        assert d(result + 8) == entry << high - low + 1 and cpu.mem_read(result + 0x10, 1)[0] == 1
-        words.append(granted(value, descriptor, mark))
-        tables.append(descriptor)
-    if hook is not None:
-        cpu.hook_del(hook)
-    # Released, the same image request is granted the same address again.
-    for descriptor in reversed(tables):
-        release(descriptor)
-    release(instance)
-    release(image)
-    again, image = image_request()
-    assert again == address, (hex(again), hex(address))
-    fields = [" ".join(f"{value:x}" for value in registers), "0", "0 0 0 0 0",
-              f"{wpr:x} {pmu:x} {chip:x} {buffers:x} {bytes_each:x} {image_bytes:x}", "ok",
-              " ".join(f"{value:x}" for value in out), " ".join(f"{value:x}" for value in words)]
-    rows.append("direct;" + ";".join(fields))
-    return out, words
+        value = call("_nv028536rm", GPU, FALCON)
+        holder = q(FALCON + 0x618)
+        instance = q(holder + 8)
+        assert (q(holder), d(holder + 0x10), d(holder + 0x14), d(instance + 0xa0)) == (0x1000, 2, 2,
+                                                                                        0x7b)
+        words.append(granted(value, instance, mark))
+        assert "z:1000" in state["events"][mark:]
+        # The walker's level callback for the root and then each level below it.
+        fmt, levels = falcon_levels()
+        assert [(low, high, entry) for level, low, high, entry in levels] == [
+            (47, 48, 8), (38, 46, 8), (29, 37, 8), (21, 28, 16), (12, 20, 8)]
+        wq(SPACE + 0x140, 0x20000fff)
+        wd(SPACE + 0xb8, 0)
+        wq(SPACE + 0x1000, fmt)
+        for number, value in enumerate((SPACE, GPU, SPACE + 0x1000, 0)):
+            wq(SPACE + 0x2000 + 8 * number, value)
+        tables = []
+        for number, (level, low, high, entry) in enumerate(levels):
+            result = SPACE + 0x3000 + 0x20 * number
+            cpu.mem_write(result, bytes(0x20))
+            mark = len(state["events"])
+            value = call("_nv013506rm", SPACE + 0x2000, level, 0x1000, 0x1000 + rounded - 1, 1, result,
+                         stack=(result + 8, result + 0x10))
+            descriptor = q(result)
+            assert (d(descriptor + 0xa0), d(descriptor + 0x70), q(descriptor + 0x28),
+                    q(descriptor + 0x10), q(descriptor + 0x30)) == (0xb0, 2, 0x1000, 0x1000, 0x1000)
+            assert d(result + 8) == entry << high - low + 1 and cpu.mem_read(result + 0x10, 1)[0] == 1
+            words.append(granted(value, descriptor, mark))
+            tables.append(descriptor)
+        if hook is not None:
+            cpu.hook_del(hook)
+        # Released, the same image request is granted the same address again.
+        for descriptor in reversed(tables):
+            release(descriptor)
+        release(instance)
+        release(image)
+        again, image = image_request()
+        assert again == address, (hex(again), hex(address))
+        fields = [" ".join(f"{value:x}" for value in registers), "0", "0 0 0 0 0",
+                  f"{wpr:x} {pmu:x} {chip:x} {buffers:x} {bytes_each:x} {image_bytes:x}", "ok",
+                  " ".join(f"{value:x}" for value in out), " ".join(f"{value:x}" for value in words)]
+        rows.append("direct;" + ";".join(fields))
+        return out, words
 
 
-# The traced V100 on the path without a copy-engine channel: image, instance block and root
-# at the addresses of transcript lines 141133-141146; the PMU instance block at the address
-# line 147346 binds (0x10a480 = 0x407fdf7e).
-direct_out, direct = run_direct(V100_REGISTERS, 1, 1, 0x23, 26, 0x20000, 0x4700, traced=True)
-assert direct_out[:19] == v100[:19]
-assert direct[:4] == [0x7fde80000, 0x7fdda0000, 0x7fdf7e000, 0x7fdb98000], direct[:4]
-assert direct[4:30] == [0x7fdb70000 - 0x20000 * number for number in range(26)]
-assert direct[30:] == [0x7fdf79000, 0x7fdf78000, 0x7fdf77000, 0x7fdf76000, 0x7fdf75000,
-                       0x7fdf74000, 0x7fdf73000], [hex(value) for value in direct[30:]]
-direct_rows = 1
-for registers in (V100_REGISTERS, (0x10a,) + V100_REGISTERS[1:],
-                  V100_REGISTERS[:7] + (24,), (0x4a,) + V100_REGISTERS[1:7] + (6,)):
-    for wpr, pmu, chip in ((1, 1, 0x23), (1, 1, 0), (1, 0, 0x23), (0, 1, 0x23), (0, 0, 0),
-                           (1, 0, 0), (0, 1, 0), (1, 1, 0x18), (1, 1, 0x25), (0, 1, 0x2a)):
-        for buffers, bytes_each in ((26, 0x20000), (0, 0x20000), (4, 0x4000)):
-            for image_bytes in (0x4700, 0x4701, 0x100, 1, 0x1000, 0x7f01, 0x8000, 0x12345,
-                                0x1ff001):
-                run_direct(registers, wpr, pmu, chip, buffers, bytes_each, image_bytes)
-                direct_rows += 1
+    # The traced V100 on the path without a copy-engine channel: image, instance block and root
+    # at the addresses of transcript lines 141133-141146; the PMU instance block at the address
+    # line 147346 binds (0x10a480 = 0x407fdf7e).
+    direct_out, direct = run_direct(V100_REGISTERS, 1, 1, 0x23, 26, 0x20000, 0x4700, traced=True)
+    assert direct_out[:19] == v100[:19]
+    assert direct[:4] == [0x7fde80000, 0x7fdda0000, 0x7fdf7e000, 0x7fdb98000], direct[:4]
+    assert direct[4:30] == [0x7fdb70000 - 0x20000 * number for number in range(26)]
+    assert direct[30:] == [0x7fdf79000, 0x7fdf78000, 0x7fdf77000, 0x7fdf76000, 0x7fdf75000,
+                           0x7fdf74000, 0x7fdf73000], [hex(value) for value in direct[30:]]
+    direct_rows = 1
+    for registers in (V100_REGISTERS, (0x10a,) + V100_REGISTERS[1:],
+                      V100_REGISTERS[:7] + (24,), (0x4a,) + V100_REGISTERS[1:7] + (6,)):
+        for wpr, pmu, chip in ((1, 1, 0x23), (1, 1, 0), (1, 0, 0x23), (0, 1, 0x23), (0, 0, 0),
+                               (1, 0, 0), (0, 1, 0), (1, 1, 0x18), (1, 1, 0x25), (0, 1, 0x2a)):
+            for buffers, bytes_each in ((26, 0x20000), (0, 0x20000), (4, 0x4000)):
+                for image_bytes in (0x4700, 0x4701, 0x100, 1, 0x1000, 0x7f01, 0x8000, 0x12345,
+                                    0x1ff001):
+                    run_direct(registers, wpr, pmu, chip, buffers, bytes_each, image_bytes)
+                    direct_rows += 1
 
-oracle = "\n".join(rows) + "\n"
-(out / "original-memory-placement.txt").write_text(oracle)
-kinds, failed = {}, {}
-for row in rows:
-    kind = row.split(";", 1)[0]
-    result = next(field for field in row.split(";") if field.startswith(("ok", "fail")))
-    kinds[kind] = kinds.get(kind, 0) + 1
-    if not result.startswith("ok"):
-        failed[kind] = failed.get(kind, 0) + 1
-HOOKED = sorted(HANDLERS) + sorted(name for name, handler in SERVICES.values())
-report = {
-    "original_sha256": DIGEST, "chip_hal": "0x23", "rm_hal": 2,
-    "executed_on_the_v100_chain": sorted(executed - set(HANDLERS)),
-    "executed_count": len(executed - set(HANDLERS)),
-    "fixture_supplied": HOOKED,
-    "slots_checked_against_bindings_report": EXPECTED,
-    "slots_checked_missing_from_bindings_report": UNREPORTED,
-    "cases": len(rows), "cases_by_kind": kinds,
-    "cases_where_the_original_fails_or_asserts": failed,
-    "v100_chain": {key: f"0x{value:x}" for key, value in EXPECTED_V100.items()},
-    "v100_register_reads": reads,
-    "transcript_comparison": transcript,
-    "fifo_init_rows": {
-        "count": fifo_init_rows, "kind": "heap-store, the last rows of the oracle",
-        "traced_v100": {"wpr_primary": "0x" + traced_fifo[0], "wpr_shadow": "0x" + traced_fifo[1],
-                        "pmu_surface": "0x" + traced_fifo[2],
-                        "runlist_buffers": ["0x" + word for word in traced_fifo[3:]]},
-        "runlist_buffers_equal_the_transcript": "0x2270 values of transcript lines "
-        "140727-140870 (first buffer of each pair) are the even entries above >> 12"},
-    "direct_acr_rows": {
-        "count": direct_rows, "kind": "direct, the last rows of the oracle",
-        "earlier_rows": EARLIER_ROWS,
-        "earlier_rows_sha256": hashlib.sha256(
-            ("\n".join(rows[:EARLIER_ROWS]) + "\n").encode()).hexdigest(),
-        "instance_location_words": LOCATION_WORDS.hex(),
-        "executed_after_the_test_page": sorted(direct_executed - set(HANDLERS)),
-        "traced_v100": {
-            "wpr_primary": f"0x{direct[0]:x}", "wpr_shadow": f"0x{direct[1]:x}",
-            "pmu_instance_block": f"0x{direct[2]:x}", "pmu_super_surface": f"0x{direct[3]:x}",
-            "hs_image": f"0x{direct[30]:x}", "falcon_instance_block": f"0x{direct[31]:x}",
-            "falcon_levels_root_first": [f"0x{value:x}" for value in direct[32:]]}},
-    "oracle": "target/gpu-stage/original-memory-placement.txt",
-    "oracle_sha256": hashlib.sha256(oracle.encode()).hexdigest(),
-    "scope": "Original GV100 placement producers with binder-selected tables: region table, "
-             "BAR2 hidden range, reserved size and base, comptag store size, internal heap "
-             "region and the first framebuffer allocations through the original heap. Register "
-             "values and cross-object sizes are case inputs; no hardware executed."}
-(ROOT / "reports/gpu-memory-placement-original.json").write_text(json.dumps(report, indent=2) + "\n")
-print(f"{len(rows)} original memory placement cases {kinds}; original failures {failed}; "
-      f"executed {len(executed - set(HANDLERS))} original functions; oracle "
-      f"{report['oracle_sha256']}")
+    oracle = "\n".join(rows) + "\n"
+    (out / "original-memory-placement.txt").write_text(oracle)
+    kinds, failed = {}, {}
+    for row in rows:
+        kind = row.split(";", 1)[0]
+        result = next(field for field in row.split(";") if field.startswith(("ok", "fail")))
+        kinds[kind] = kinds.get(kind, 0) + 1
+        if not result.startswith("ok"):
+            failed[kind] = failed.get(kind, 0) + 1
+    HOOKED = sorted(HANDLERS) + sorted(name for name, handler in SERVICES.values())
+    report = {
+        "original_sha256": DIGEST, "chip_hal": "0x23", "rm_hal": 2,
+        "executed_on_the_v100_chain": sorted(executed - set(HANDLERS)),
+        "executed_count": len(executed - set(HANDLERS)),
+        "fixture_supplied": HOOKED,
+        "slots_checked_against_bindings_report": EXPECTED,
+        "slots_checked_missing_from_bindings_report": UNREPORTED,
+        "cases": len(rows), "cases_by_kind": kinds,
+        "cases_where_the_original_fails_or_asserts": failed,
+        "v100_chain": {key: f"0x{value:x}" for key, value in EXPECTED_V100.items()},
+        "v100_register_reads": reads,
+        "transcript_comparison": transcript,
+        "fifo_init_rows": {
+            "count": fifo_init_rows, "kind": "heap-store, the last rows of the oracle",
+            "traced_v100": {"wpr_primary": "0x" + traced_fifo[0], "wpr_shadow": "0x" + traced_fifo[1],
+                            "pmu_surface": "0x" + traced_fifo[2],
+                            "runlist_buffers": ["0x" + word for word in traced_fifo[3:]]},
+            "runlist_buffers_equal_the_transcript": "0x2270 values of transcript lines "
+            "140727-140870 (first buffer of each pair) are the even entries above >> 12"},
+        "direct_acr_rows": {
+            "count": direct_rows, "kind": "direct, the last rows of the oracle",
+            "earlier_rows": EARLIER_ROWS,
+            "earlier_rows_sha256": hashlib.sha256(
+                ("\n".join(rows[:EARLIER_ROWS]) + "\n").encode()).hexdigest(),
+            "instance_location_words": LOCATION_WORDS.hex(),
+            "executed_after_the_test_page": sorted(direct_executed - set(HANDLERS)),
+            "traced_v100": {
+                "wpr_primary": f"0x{direct[0]:x}", "wpr_shadow": f"0x{direct[1]:x}",
+                "pmu_instance_block": f"0x{direct[2]:x}", "pmu_super_surface": f"0x{direct[3]:x}",
+                "hs_image": f"0x{direct[30]:x}", "falcon_instance_block": f"0x{direct[31]:x}",
+                "falcon_levels_root_first": [f"0x{value:x}" for value in direct[32:]]}},
+        "oracle": "target/gpu-stage/original-memory-placement.txt",
+        "oracle_sha256": hashlib.sha256(oracle.encode()).hexdigest(),
+        "scope": "Original GV100 placement producers with binder-selected tables: region table, "
+                 "BAR2 hidden range, reserved size and base, comptag store size, internal heap "
+                 "region and the first framebuffer allocations through the original heap. Register "
+                 "values and cross-object sizes are case inputs; no hardware executed."}
+    (ROOT / "reports/gpu-memory-placement-original.json").write_text(json.dumps(report, indent=2) + "\n")
+    print(f"{len(rows)} original memory placement cases {kinds}; original failures {failed}; "
+          f"executed {len(executed - set(HANDLERS))} original functions; oracle "
+          f"{report['oracle_sha256']}")

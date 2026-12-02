@@ -28,4 +28,7 @@ struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id);
 void nv_rs_rmapi_file_post(u64 owner);
 void nv_rs_rmapi_gpu_negotiate_dma(u32 gpu_id, unsigned int bits);
 u32 nv_rs_rmapi_handle_rc_fault(u32 gpu_id, u64 inst_ptr, u64 fault_va, u32 xid_code);
+u64 nv_rs_rmapi_os_ctl_fd_owner(s32 descriptor);
+int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id);
+void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id);
 #endif

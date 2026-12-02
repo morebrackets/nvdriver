@@ -155,6 +155,10 @@ if sb_enabled; then
 fi
 
 echo "== unload =="
+PERSISTENCED_WAS_ACTIVE=0
+if systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
+  PERSISTENCED_WAS_ACTIVE=1
+fi
 sudo systemctl stop nvidia-persistenced 2>/dev/null || true
 for f in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset; do
   if mountpoint -q "$f" 2>/dev/null; then sudo umount "$f" 2>/dev/null || true; fi
@@ -246,8 +250,9 @@ install nvidia_drm /bin/false
 install nvidia_modeset /bin/false
 install nvidia_uvm /bin/false
 alias char-major-195-* nvidia_rs
-options nvidia_rs runtime_engines=1 pci_target=*
 EOF
+  # The same options as the reload below, so the module comes up the same way after a reboot.
+  printf 'options nvidia_rs %s\n' "$MODPROBE_ARGS" | sudo tee -a /etc/modprobe.d/nvdriver.conf >/dev/null
   if [ "$BUILD_BRIDGES" = "1" ]; then
     sudo tee /etc/modules-load.d/nvdriver.conf >/dev/null <<'EOF'
 nvidia_rs
@@ -342,7 +347,14 @@ if [ "$BUILD_BRIDGES" = "1" ]; then
   sudo modprobe nvidia_rs_modeset_bridge || true
 fi
 if [ "$BIND_DEV_NODES" = "1" ]; then
-  sudo bash tools/bind_dev_nodes.sh --bind
+  if [ -d /sys/module/nvidia ]; then
+    # bind_dev_nodes.sh refuses to cover the stock driver's nodes; failing here under set -e would skip
+    # the verify step after the host configuration above has already been written.
+    echo "WARN: stock nvidia is still loaded; /dev/nvidia* not bound now; nvdriver-devnodes.service binds them on the next boot, once the blacklist keeps stock nvidia out." >&2
+    echo "      On a host that keeps stock nvidia for another GPU, rerun with BIND_DEV_NODES=0 CONFIGURE_MODPROBE=0." >&2
+  else
+    sudo bash tools/bind_dev_nodes.sh --bind
+  fi
 fi
 
 echo "== verify =="
@@ -356,5 +368,8 @@ echo "built srcversion: $built_src, loaded: $loaded_src"
   exit 1
 }
 echo "nvdriver installed and verified."
+if [ "$PERSISTENCED_WAS_ACTIVE" = "1" ]; then
+  sudo systemctl start nvidia-persistenced 2>/dev/null || echo "WARN: nvidia-persistenced did not restart; check 'systemctl status nvidia-persistenced'." >&2
+fi
 
 install_volta_forever

@@ -1,7 +1,7 @@
-//! GV100 OBJACR function at +150, _nv016745rm(gpu, acr, region, start, end,
+//! GP106/GV100 OBJACR function at +150, _nv016745rm(gpu, acr, region, start, end,
 //! third, fourth): reads the bounds and two access nibbles of region 1 or 2
 //! through the indexed register 0x100cd4. The region count comes from the
-//! function at OBJACR+148, on GV100 the constant body _nv016916rm.
+//! function at OBJACR+148, on both chips the constant body _nv016916rm.
 //!
 //! The first-open trace of the original driver shows it for region 1.
 use crate::gpu::registers::RegisterIo;
@@ -176,6 +176,9 @@ mod tests {
     fn compare_original_acr_wpr_region() {
         let path =
             std::env::var_os("NV_RS_ACR_WPR_REGION_ORACLE").expect("generate the oracle first");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(path);
         let fixture = std::fs::read_to_string(path).unwrap();
         let hex = |word: &str| u64::from_str_radix(word, 16).unwrap();
         let (mut count, mut read) = (0, 0);
@@ -216,6 +219,30 @@ mod tests {
             assert_eq!(actual.as_slice(), stored, "{line}");
             assert!(model.reads.is_empty(), "{line}");
             assert_eq!(model.trace.join(" "), *expected, "{line}");
+            if *region == 1 && *check == 0 {
+                use crate::gpu::legacy_hal::{pre_gsp_boot, MmioOp};
+                let encoded: Vec<String> = pre_gsp_boot::encode_wpr_query_mmio()
+                    .iter()
+                    .map(|op| match op {
+                        MmioOp::Write32 { reg, val } => format!("w:{reg:x}:{val:x}"),
+                        MmioOp::Read32 { reg } => format!("r:{reg:x}"),
+                        other => panic!("unexpected WPR operation: {other:?}"),
+                    })
+                    .collect();
+                let native: Vec<String> = expected
+                    .split_whitespace()
+                    .skip(1)
+                    .take(4)
+                    .map(|word| {
+                        if word.starts_with("r:") {
+                            word.rsplit_once(':').unwrap().0.into()
+                        } else {
+                            word.into()
+                        }
+                    })
+                    .collect();
+                assert_eq!(encoded, native, "{line}");
+            }
             count += 1;
         }
         assert_eq!((count, read), (4081, 4051));

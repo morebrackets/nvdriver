@@ -329,3 +329,102 @@ fn control_table_lookup() {
     assert!(control_info(0x101).is_none());
     assert!(is_null_command(0x20800000) && !is_null_command(0x101));
 }
+
+#[test]
+fn may_share_follows_the_dup_share_policy() {
+    let mut server = std::boxed::Box::new(Server::<4, 64>::new());
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let creator = Caller {
+        pid: 4242,
+        ..CALLER
+    };
+    let mut request = Alloc {
+        root: 0,
+        parent: 0,
+        new: 0,
+        class: 0x41,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&creator, &mut request, false, &mut [], &mut objects),
+        status::OK
+    );
+    let root = request.new;
+    assert_eq!(
+        child(&mut server, &mut objects, root, root, 0x200, 0xcb33),
+        status::OK
+    );
+    let stranger = Caller {
+        owner: 8,
+        pid: 99,
+        ..CALLER
+    };
+    // owner, same process, admin
+    assert_eq!(server.may_share(&CALLER, root, 0x200), Ok(()));
+    let same_pid = Caller {
+        pid: 4242,
+        ..stranger
+    };
+    assert_eq!(server.may_share(&same_pid, root, 0x200), Ok(()));
+    let admin = Caller {
+        admin: true,
+        ..stranger
+    };
+    assert_eq!(server.may_share(&admin, root, 0x200), Ok(()));
+    // anyone else is refused; a missing object is reported first
+    assert_eq!(
+        server.may_share(&stranger, root, 0x200),
+        Err(status::INSUFFICIENT_PERMISSIONS)
+    );
+    assert_eq!(
+        server.may_share(&stranger, root, 0x201),
+        Err(status::OBJECT_NOT_FOUND)
+    );
+    let pid_zero = Caller { pid: 0, ..stranger };
+    assert_eq!(
+        server.may_share(&pid_zero, root, 0x200),
+        Err(status::INSUFFICIENT_PERMISSIONS)
+    );
+    // NV_ESC_RM_SHARE to one PID, then to everyone, then revoked
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x200, 99, 5, 1),
+        status::OK
+    );
+    assert_eq!(server.may_share(&stranger, root, 0x200), Ok(()));
+    assert_eq!(
+        server.may_share(
+            &Caller {
+                pid: 100,
+                ..stranger
+            },
+            root,
+            0x200
+        ),
+        Err(status::INSUFFICIENT_PERMISSIONS)
+    );
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x200, 0, 1, 1),
+        status::OK
+    );
+    assert_eq!(
+        server.may_share(
+            &Caller {
+                pid: 100,
+                ..stranger
+            },
+            root,
+            0x200
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x200, 0, 1, 2),
+        status::OK
+    );
+    assert_eq!(
+        server.may_share(&stranger, root, 0x200),
+        Err(status::INSUFFICIENT_PERMISSIONS)
+    );
+}

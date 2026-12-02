@@ -69,7 +69,7 @@ impl DrmKmsManager {
                 return Ok(h);
             }
         }
-        Err(NvStatus(0x28))
+        Err(NvStatus(0x1a))
     }
 
     /// Attaches a PRIME dma-buf fd to GEM `handle`.
@@ -160,7 +160,7 @@ impl PeermemRegistry {
                 return Ok(ticket);
             }
         }
-        Err(NvStatus(0x28))
+        Err(NvStatus(0x1a))
     }
 
     /// Releases a registered RDMA peer-memory region.

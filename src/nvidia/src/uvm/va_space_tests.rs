@@ -2062,6 +2062,74 @@ fn ioctl_layout_matches_the_public_headers() {
         ("UVM_UNREGISTER_GPU", "gpu_uuid", 0, 16),
         ("UVM_CREATE_RANGE_GROUP", "rangeGroupId", 0, 8),
         ("UVM_DESTROY_RANGE_GROUP", "rangeGroupId", 0, 8),
+        ("UVM_SET_RANGE_GROUP", "rangeGroupId", 0, 8),
+        ("UVM_SET_RANGE_GROUP", "requestedBase", 8, 8),
+        ("UVM_SET_RANGE_GROUP", "length", 0x10, 8),
+        (
+            "UVM_PREVENT_MIGRATION_RANGE_GROUPS",
+            "rangeGroupIds",
+            0,
+            0x100,
+        ),
+        (
+            "UVM_PREVENT_MIGRATION_RANGE_GROUPS",
+            "numGroupIds",
+            0x100,
+            8,
+        ),
+        (
+            "UVM_ALLOW_MIGRATION_RANGE_GROUPS",
+            "rangeGroupIds",
+            0,
+            0x100,
+        ),
+        ("UVM_ALLOW_MIGRATION_RANGE_GROUPS", "numGroupIds", 0x100, 8),
+        ("UVM_MIGRATE_RANGE_GROUP", "rangeGroupId", 0, 8),
+        ("UVM_MIGRATE_RANGE_GROUP", "destinationUuid", 8, 16),
+        ("UVM_SET_PREFERRED_LOCATION", "requestedBase", 0, 8),
+        ("UVM_SET_PREFERRED_LOCATION", "length", 8, 8),
+        ("UVM_SET_PREFERRED_LOCATION", "preferredLocation", 0x10, 16),
+        (
+            "UVM_SET_PREFERRED_LOCATION",
+            "preferredCpuNumaNode",
+            0x20,
+            4,
+        ),
+        ("UVM_UNSET_PREFERRED_LOCATION", "requestedBase", 0, 8),
+        ("UVM_UNSET_PREFERRED_LOCATION", "length", 8, 8),
+        ("UVM_SET_ACCESSED_BY", "requestedBase", 0, 8),
+        ("UVM_SET_ACCESSED_BY", "length", 8, 8),
+        ("UVM_SET_ACCESSED_BY", "accessedByUuid", 0x10, 16),
+        ("UVM_UNSET_ACCESSED_BY", "requestedBase", 0, 8),
+        ("UVM_UNSET_ACCESSED_BY", "length", 8, 8),
+        ("UVM_UNSET_ACCESSED_BY", "accessedByUuid", 0x10, 16),
+        ("UVM_ENABLE_READ_DUPLICATION", "requestedBase", 0, 8),
+        ("UVM_ENABLE_READ_DUPLICATION", "length", 8, 8),
+        ("UVM_DISABLE_READ_DUPLICATION", "requestedBase", 0, 8),
+        ("UVM_DISABLE_READ_DUPLICATION", "length", 8, 8),
+        ("UVM_MIGRATE", "base", 0, 8),
+        ("UVM_MIGRATE", "length", 8, 8),
+        ("UVM_MIGRATE", "destinationUuid", 0x10, 16),
+        ("UVM_MIGRATE", "flags", 0x20, 4),
+        ("UVM_MIGRATE", "semaphoreAddress", 0x28, 8),
+        ("UVM_MIGRATE", "semaphorePayload", 0x30, 4),
+        ("UVM_MIGRATE", "cpuNumaNode", 0x34, 4),
+        ("UVM_MIGRATE", "userSpaceStart", 0x38, 8),
+        ("UVM_MIGRATE", "userSpaceLength", 0x40, 8),
+        ("UVM_DISCARD", "base", 0, 8),
+        ("UVM_DISCARD", "length", 8, 8),
+        ("UVM_DISCARD", "flags", 0x10, 8),
+        ("UVM_PAGEABLE_MEM_ACCESS_ON_GPU", "gpu_uuid", 0, 16),
+        (
+            "UVM_PAGEABLE_MEM_ACCESS_ON_GPU",
+            "pageableMemAccess",
+            0x10,
+            1,
+        ),
+        ("UVM_ENABLE_PEER_ACCESS", "gpuUuidA", 0, 16),
+        ("UVM_ENABLE_PEER_ACCESS", "gpuUuidB", 0x10, 16),
+        ("UVM_DISABLE_PEER_ACCESS", "gpuUuidA", 0, 16),
+        ("UVM_DISABLE_PEER_ACCESS", "gpuUuidB", 0x10, 16),
         ("UVM_REGISTER_GPU_VASPACE", "gpuUuid", 0, 16),
         ("UVM_REGISTER_GPU_VASPACE", "rmCtrlFd", 0x10, 4),
         ("UVM_REGISTER_GPU_VASPACE", "hClient", 0x14, 4),
@@ -2477,9 +2545,9 @@ fn pageable_on_gpu_atomics_and_maintenance_ioctls_match_580() {
         0
     );
     let mut set_rg = vec![0u8; 0x20];
-    put64(&mut set_rg, 0, 0x10000);
-    put64(&mut set_rg, 8, 0x1000);
-    put64(&mut set_rg, 16, 999);
+    put64(&mut set_rg, 0, 999);
+    put64(&mut set_rg, 8, 0x10000);
+    put64(&mut set_rg, 16, 0x1000);
     assert_eq!(
         run(
             &mut file,
@@ -2489,7 +2557,7 @@ fn pageable_on_gpu_atomics_and_maintenance_ioctls_match_580() {
         ),
         status::OBJECT_NOT_FOUND.0
     );
-    put64(&mut set_rg, 16, rg_id);
+    put64(&mut set_rg, 0, rg_id);
     assert_eq!(
         run(
             &mut file,
@@ -3000,9 +3068,9 @@ fn managed_policy_tracking_prefetch_and_range_group_migration() {
     );
     let rg_id = u64::from_le_bytes(rg[0..8].try_into().unwrap());
     let mut set_rg = vec![0u8; 0x20];
-    put64(&mut set_rg, 0, 0x4000_0000);
-    put64(&mut set_rg, 8, 0x2_0000);
-    put64(&mut set_rg, 16, rg_id);
+    put64(&mut set_rg, 0, rg_id);
+    put64(&mut set_rg, 8, 0x4000_0000);
+    put64(&mut set_rg, 16, 0x2_0000);
     assert_eq!(
         run(
             &mut file,
@@ -3036,4 +3104,208 @@ fn managed_policy_tracking_prefetch_and_range_group_migration() {
         .unwrap()
         .ranges()
         .all(|r| !matches!(r.kind, RangeKind::Managed { .. })));
+}
+
+#[test]
+fn set_range_group_matches_580_layout_and_non_migratable_migration() {
+    fn run(file: &mut File<32, 4>, mock: &mut Mock, cmd: u32, block: &mut [u8]) -> u32 {
+        assert_eq!(
+            file.ioctl(&ENV, mock, cmd, block, MmTarget::NotUvm)
+                .unwrap(),
+            0
+        );
+        let off = ioctl::route_of(cmd).unwrap().status;
+        u32::from_le_bytes(block[off..off + 4].try_into().unwrap())
+    }
+
+    let mut mock = Mock::default();
+    let mut file = File::<32, 4>::open();
+    let mut init = vec![0u8; 0x10];
+    assert_eq!(
+        run(&mut file, &mut mock, ioctl::UVM_INITIALIZE, &mut init),
+        0
+    );
+
+    // Register GPU A + VA space and mmap a 256 KiB managed VMA at 0x5000_0000.
+    let mut reg = vec![0u8; 0x28];
+    reg[0..16].copy_from_slice(&UUID_A);
+    assert_eq!(
+        run(&mut file, &mut mock, ioctl::UVM_REGISTER_GPU, &mut reg),
+        0
+    );
+    let mut vas = vec![0u8; 0x20];
+    vas[0..16].copy_from_slice(&UUID_A);
+    assert_eq!(
+        run(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_REGISTER_GPU_VASPACE,
+            &mut vas
+        ),
+        0
+    );
+    let vma = Vma {
+        start: 0x5000_0000,
+        end: 0x5004_0000,
+        offset: 0x5000_0000,
+        shared_rw: true,
+        same_mm: true,
+    };
+    assert_eq!(file.mmap(&ENV, &mut mock, &vma).unwrap(), 0);
+    let _ = mock.taken();
+
+    // 1. rangeGroupId == 0 (UVM_RANGE_GROUP_ID_NONE) @ +0x00, requestedBase @ +0x08, length @ +0x10.
+    let mut set_none = vec![0u8; 0x20];
+    put64(&mut set_none, 0, 0);
+    put64(&mut set_none, 8, 0x5000_0000);
+    put64(&mut set_none, 16, 0x4_0000);
+    assert_eq!(
+        run(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_SET_RANGE_GROUP,
+            &mut set_none
+        ),
+        0
+    );
+
+    // 2. Create a range group and mark it non-migratable via UVM_PREVENT_MIGRATION_RANGE_GROUPS.
+    let mut rg = vec![0u8; 0x10];
+    assert_eq!(
+        run(&mut file, &mut mock, ioctl::UVM_CREATE_RANGE_GROUP, &mut rg),
+        0
+    );
+    let rg_id = u64::from_le_bytes(rg[0..8].try_into().unwrap());
+    let mut prevent = vec![0u8; 0x110];
+    put64(&mut prevent, 0, rg_id);
+    put64(&mut prevent, 0x100, 1);
+    assert_eq!(
+        run(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_PREVENT_MIGRATION_RANGE_GROUPS,
+            &mut prevent
+        ),
+        0
+    );
+
+    // 3. Adding a managed range WITHOUT preferred_location to a non-migratable group fails with
+    //    NV_ERR_INVALID_ADDRESS (uvm_range_group.c:336).
+    let mut set_rg = vec![0u8; 0x20];
+    put64(&mut set_rg, 0, rg_id);
+    put64(&mut set_rg, 8, 0x5000_0000);
+    put64(&mut set_rg, 16, 0x2_0000);
+    assert_eq!(
+        run(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_SET_RANGE_GROUP,
+            &mut set_rg
+        ),
+        status::INVALID_ADDRESS.0
+    );
+
+    // 4. Set preferred_location = GPU A on [0x5000_0000, +128 KiB) and CPU on [+128 KiB, +128 KiB).
+    let mut pref_gpu = vec![0u8; 0x28];
+    put64(&mut pref_gpu, 0, 0x5000_0000);
+    put64(&mut pref_gpu, 8, 0x2_0000);
+    pref_gpu[16..32].copy_from_slice(&UUID_A);
+    assert_eq!(
+        run(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            &mut pref_gpu
+        ),
+        0
+    );
+    let mut pref_cpu = vec![0u8; 0x28];
+    put64(&mut pref_cpu, 0, 0x5002_0000);
+    put64(&mut pref_cpu, 8, 0x2_0000);
+    pref_cpu[16..32].copy_from_slice(&CPU_UUID);
+    put32(&mut pref_cpu, 32, u32::MAX);
+    assert_eq!(
+        run(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            &mut pref_cpu
+        ),
+        0
+    );
+    mock.taken();
+
+    // 5. Now UVM_SET_RANGE_GROUP on the full 256 KiB succeeds and migrates each sub-range to its
+    //    preferred location (GPU prefetch + CPU unmap).
+    put64(&mut set_rg, 0, rg_id);
+    put64(&mut set_rg, 8, 0x5000_0000);
+    put64(&mut set_rg, 16, 0x4_0000);
+    assert_eq!(
+        run(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_SET_RANGE_GROUP,
+            &mut set_rg
+        ),
+        0
+    );
+    assert_eq!(
+        mock.taken(),
+        vec![
+            "managed_prefetch_gpu 101 50000000 20000",
+            "managed_unmap_gpu 101 50020000 20000",
+        ]
+    );
+    let rg_at = |file: &File<32, 4>, addr: u64| -> u64 {
+        file.va_space()
+            .unwrap()
+            .ranges()
+            .find_map(|r| {
+                if r.start <= addr && addr <= r.end {
+                    if let RangeKind::Managed { policy, .. } = r.kind {
+                        return Some(policy.range_group_id);
+                    }
+                }
+                None
+            })
+            .unwrap()
+    };
+    assert_eq!(rg_at(&file, 0x5000_0000), rg_id);
+    assert_eq!(rg_at(&file, 0x5002_0000), rg_id);
+
+    // 5b. Re-assigning an interior span to the same non-migratable range group still splits
+    //     at the requested boundaries and migrates the interior span.
+    put64(&mut set_rg, 0, rg_id);
+    put64(&mut set_rg, 8, 0x5000_8000);
+    put64(&mut set_rg, 16, 0x1_0000);
+    assert_eq!(
+        run(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_SET_RANGE_GROUP,
+            &mut set_rg
+        ),
+        0
+    );
+    assert_eq!(
+        mock.taken(),
+        vec!["managed_prefetch_gpu 101 50008000 10000"]
+    );
+    assert_eq!(rg_at(&file, 0x5000_8000), rg_id);
+
+    // 6. Clearing back to UVM_RANGE_GROUP_ID_NONE (0) detaches the range group.
+    put64(&mut set_rg, 0, 0);
+    put64(&mut set_rg, 8, 0x5000_0000);
+    put64(&mut set_rg, 16, 0x4_0000);
+    assert_eq!(
+        run(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_SET_RANGE_GROUP,
+            &mut set_rg
+        ),
+        0
+    );
+    assert_eq!(rg_at(&file, 0x5000_0000), 0);
+    assert_eq!(rg_at(&file, 0x5002_0000), 0);
 }

@@ -158,6 +158,17 @@ static struct drm_driver nv_rs_drm_driver = {
     .patchlevel = 0,
 };
 
+static struct pci_dev *nv_rs_drm_find_gpu_pci(void)
+{
+    struct pci_dev *pdev = NULL;
+
+    while ((pdev = pci_get_device(PCI_VENDOR_ID_NVIDIA, PCI_ANY_ID, pdev)) != NULL) {
+        if ((pdev->class >> 16) == PCI_BASE_CLASS_DISPLAY)
+            return pdev;
+    }
+    return NULL;
+}
+
 static int __init nv_rs_drm_init(void)
 {
     struct device *parent_dev;
@@ -166,13 +177,13 @@ static int __init nv_rs_drm_init(void)
     if (modeset)
         nv_rs_drm_driver.driver_features |= DRIVER_MODESET | DRIVER_ATOMIC;
 
-    /* Prefer binding to a real NVIDIA PCI GPU when present on the host. */
-    nv_rs_drm_pci_dev = pci_get_device(0x10de, PCI_ANY_ID, NULL);
+    /* Prefer binding to a real NVIDIA display/3D PCI GPU (skipping HDA/USB-C functions). */
+    nv_rs_drm_pci_dev = nv_rs_drm_find_gpu_pci();
     if (nv_rs_drm_pci_dev) {
         parent_dev = &nv_rs_drm_pci_dev->dev;
-        nv_rs_drm_gpu_id = ((u32)pci_domain_nr(nv_rs_drm_pci_dev->bus) << 16) |
+        nv_rs_drm_gpu_id = (((u32)pci_domain_nr(nv_rs_drm_pci_dev->bus) & 0xffffu) << 16) |
                            ((u32)nv_rs_drm_pci_dev->bus->number << 8) |
-                           ((u32)PCI_SLOT(nv_rs_drm_pci_dev->devfn) << 3);
+                           (u32)PCI_SLOT(nv_rs_drm_pci_dev->devfn);
     } else {
         nv_rs_drm_pdev = platform_device_register_simple("nvidia-rs-drm", -1, NULL, 0);
         if (IS_ERR(nv_rs_drm_pdev)) {

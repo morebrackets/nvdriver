@@ -1356,4 +1356,58 @@ mod pm_tests {
         assert!(!pm.is_suspended());
         assert!(!pm.is_runtime_suspended());
     }
+
+    #[test]
+    fn idle_gpu_suspend_resume_does_not_spuriously_boot_runtime() {
+        let pm = PmState::new();
+        // Laptop dGPU never opened before S3/s2idle (`runtime_was_active = false`).
+        assert_eq!(
+            pm.begin_suspend(PmAction::Standby, false),
+            Ok(SuspendDecision::Perform)
+        );
+        assert_eq!(
+            pm.begin_resume(),
+            ResumeDecision::Perform {
+                from_hibernate: false,
+                restart_runtime: false,
+            }
+        );
+        pm.finish_resume();
+        assert!(!pm.is_suspended());
+
+        // Same for RTD3 when dGPU runtime was never started.
+        assert_eq!(
+            pm.runtime_suspend(1, false),
+            Ok(RuntimeSuspendDecision::Perform)
+        );
+        assert_eq!(
+            pm.runtime_resume(),
+            RuntimeResumeDecision::Perform {
+                restart_runtime: false,
+            }
+        );
+        assert!(!pm.is_runtime_suspended());
+    }
+
+    #[test]
+    fn repeated_active_s3_cycles_preserve_restart_runtime() {
+        let pm = PmState::new();
+        for cycle in 1u32..=4 {
+            assert_eq!(
+                pm.begin_suspend(PmAction::Standby, true),
+                Ok(SuspendDecision::Perform)
+            );
+            assert!(pm.is_suspended());
+            assert_eq!(
+                pm.begin_resume(),
+                ResumeDecision::Perform {
+                    from_hibernate: false,
+                    restart_runtime: true,
+                }
+            );
+            pm.finish_resume();
+            assert!(!pm.is_suspended());
+            assert_eq!(pm.transitions(), cycle);
+        }
+    }
 }

@@ -270,13 +270,30 @@ pub fn gpu_query_ecc_configuration(ecc_enabled: bool, params: &mut [u8]) -> NvSt
     status::OK
 }
 
-/// 0x2080b400 (`NV2080_CTRL_CMD_ECC_GET_AGGREGATE_ERROR_COUNTS`, 1440 bytes).
+/// 0x2080b400 (`NV2080_CTRL_CMD_ECC_GET_AGGREGATE_ERROR_COUNTS`, 1440 bytes = 36 × 40-byte
+/// `NV2080_CTRL_ECC_COUNTS` entries).
+///
+/// Unit index mapping verified directly from `libnvidia-ml.so.580.178.04` (`0xd8420` jump table
+/// at `0x1be6c0` and `0xd87a0` parser):
+/// - unit 0 (`0x000`): `LRF` (`NVML_MEMORY_LOCATION_REGISTER_FILE`)
+/// - unit 1 (`0x028`): `CBU` (`NVML_MEMORY_LOCATION_CBU`)
+/// - unit 3 (`0x078`): `L1TAG` (`NVML_MEMORY_LOCATION_L1_CACHE`)
+/// - unit 4 (`0x0a0`): `SHM` (`NVML_MEMORY_LOCATION_L1_CACHE`)
+/// - unit 8 (`0x140`): `LTC` (`NVML_MEMORY_LOCATION_L2_CACHE`)
+/// - unit 9 (`0x168`): `DRAM` (`NVML_MEMORY_LOCATION_DEVICE_MEMORY`)
+///
+/// Each 40-byte `NV2080_CTRL_ECC_COUNTS` record layout (`0xd87ef`, `0xd8843`):
+/// - `+0x00`: `flags` (`u32`, bit 0 = `VALID`, bit 1 = `UNIQUE_VALID`)
+/// - `+0x08`: `correctedTotalCounts` (`u64`)
+/// - `+0x10`: `correctedUniqueCounts` (`u64`)
+/// - `+0x18`: `uncorrectedTotalCounts` (`u64`)
+/// - `+0x20`: `uncorrectedUniqueCounts` (`u64`)
 #[inline(never)]
 pub fn ecc_aggregate_error_counts(ecc_enabled: bool, params: &mut [u8]) -> NvStatus {
     ecc_aggregate_error_counts_with_dram(ecc_enabled, 0, 0, params)
 }
 
-/// 0x2080b400 with live BAR0 FBPA DRAM SBE/DBE aggregate counts.
+/// 0x2080b400 with live BAR0 FBPA DRAM SBE/DBE counts at `NV2080_ECC_UNITS_DRAM` (unit 9, `0x168`).
 #[inline(never)]
 pub fn ecc_aggregate_error_counts_with_dram(
     ecc_enabled: bool,
@@ -290,22 +307,21 @@ pub fn ecc_aggregate_error_counts_with_dram(
     zero_slice(params);
     if ecc_enabled {
         const WORDS: [(usize, u32); 6] = [
-            (0x000, 0x3), // DRAM: SBE+DBE valid
-            (0x028, 0x3), // L2: SBE+DBE valid
-            (0x078, 0x3), // L1: SBE+DBE valid
-            (0x0a0, 0x3), // RF: SBE+DBE valid
-            (0x140, 0x1), // CBU: DBE valid
-            (0x168, 0x1),
+            (0x000, 0x3), // unit 0: LRF (Register File): VALID | UNIQUE_VALID
+            (0x028, 0x3), // unit 1: CBU: VALID | UNIQUE_VALID
+            (0x078, 0x3), // unit 3: L1TAG: VALID | UNIQUE_VALID
+            (0x0a0, 0x3), // unit 4: SHM: VALID | UNIQUE_VALID
+            (0x140, 0x1), // unit 8: LTC (L2): VALID
+            (0x168, 0x1), // unit 9: DRAM (Device Memory): VALID
         ];
         apply_words(params, &WORDS);
-        put(params, 0x008, dram_sbe as u32);
-        put(params, 0x00c, (dram_sbe >> 32) as u32);
-        put(params, 0x010, dram_dbe as u32);
-        put(params, 0x014, (dram_dbe >> 32) as u32);
-        put(params, 0x018, dram_sbe as u32);
-        put(params, 0x01c, (dram_sbe >> 32) as u32);
-        put(params, 0x020, dram_dbe as u32);
-        put(params, 0x024, (dram_dbe >> 32) as u32);
+        // Unit 9 (DRAM) starts at 9 * 0x28 = 0x168:
+        //   +0x08 (0x170) = correctedTotalCounts (SBE)
+        //   +0x18 (0x180) = uncorrectedTotalCounts (DBE)
+        put(params, 0x170, dram_sbe as u32);
+        put(params, 0x174, (dram_sbe >> 32) as u32);
+        put(params, 0x180, dram_dbe as u32);
+        put(params, 0x184, (dram_dbe >> 32) as u32);
     }
     status::OK
 }
@@ -317,6 +333,17 @@ pub fn ecc_detailed_error_counts(ecc_enabled: bool, params: &mut [u8]) -> NvStat
 }
 
 /// 0x2080b402 with live per-partition BAR0 FBPA DRAM SBE/DBE counts.
+///
+/// Verified against `libnvidia-ml.so.580.178.04` (`0xd8e1e..0xd8ea7`):
+/// - `+0x00`: `unit` (`9` = `NV2080_ECC_UNITS_DRAM`)
+/// - `+0x04`: `location` (FBPA partition index `0..16`)
+/// - `+0x08`: `sublocation` (subpartition index `0..2`; `per_fbpa_*` already sums both
+///   subpartitions, so report it on `sublocation == 0` to prevent 2x double-counting)
+/// - `+0x10`: `eccCounts.flags` (`0x1` for DRAM/LTC, `0x3` for SRAM units)
+/// - `+0x18`: `eccCounts.correctedTotalCounts` (`u64`, SBE)
+/// - `+0x20`: `eccCounts.correctedUniqueCounts` (`u64`)
+/// - `+0x28`: `eccCounts.uncorrectedTotalCounts` (`u64`, DBE)
+/// - `+0x30`: `eccCounts.uncorrectedUniqueCounts` (`u64`)
 #[inline(never)]
 pub fn ecc_detailed_error_counts_with_dram(
     ecc_enabled: bool,
@@ -335,23 +362,23 @@ pub fn ecc_detailed_error_counts_with_dram(
     put(params, 4, loc);
     put(params, 8, subloc);
     if ecc_enabled {
-        put(params, 0x10, 0x3);
-        if unit == 0 && (loc as usize) < per_fbpa_sbe.len() {
+        let flags = if unit == 8 || unit == 9 { 0x1 } else { 0x3 };
+        put(params, 0x10, flags);
+        if unit == 9 && subloc == 0 && (loc as usize) < per_fbpa_sbe.len() {
             let sbe = u32::from(per_fbpa_sbe[loc as usize]);
             let dbe = u32::from(per_fbpa_dbe[loc as usize]);
             put(params, 0x18, sbe);
-            put(params, 0x20, dbe);
-            put(params, 0x28, sbe);
-            put(params, 0x30, dbe);
+            put(params, 0x28, dbe);
         }
     }
     status::OK
 }
 
 /// 0xc3e10101 `_nv029277rm` (`NVC3E1_CTRL_CMD_FB_GET_ECC_COUNTS`, 1552 = 0x610 bytes).
-/// Exact 580.178.04 layout: zeroes all 1552 bytes, sets header `sliceCount=4`,
-/// `subPartitionCount=2`, `partitionCount=16`, and populates DRAM entries at
-/// `(5 + partition * 6 + subpartition) * 16` (`{ u64 corrected, u64 uncorrected }`).
+/// Exact 580.178.04 layout verified from `libnvidia-ml.so.580.178.04` (`0xd833f..0xd83cf`):
+/// zeroes all 1552 bytes, sets header `sliceCount=4`, `subPartitionCount=2`,
+/// `partitionCount=16`, and populates DRAM entries at
+/// `(5 + partition * 6 + subpartition) * 16` (`{ u64 uncorrected_dbe, u64 corrected_sbe }`).
 #[inline(never)]
 pub fn fb_ecc_get_errors_with_dram(
     ecc_enabled: bool,
@@ -372,8 +399,9 @@ pub fn fb_ecc_get_errors_with_dram(
         while part < 16 {
             let off = (5 + part * 6) * 16;
             if off + 16 <= params.len() {
-                put(params, off, u32::from(per_fbpa_sbe[part]));
-                put(params, off + 8, u32::from(per_fbpa_dbe[part]));
+                // +0x00 = uncorrected (DBE), +0x08 = corrected (SBE).
+                put(params, off, u32::from(per_fbpa_dbe[part]));
+                put(params, off + 8, u32::from(per_fbpa_sbe[part]));
             }
             part += 1;
         }
@@ -1344,6 +1372,124 @@ pub fn perf_pstates20_boost(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// Extracts live GPU temperature in degrees C from a successful
+/// `0x2080_0513` (`NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2`) reply.
+pub fn parse_thermal_system_execute_v2_temp_c(params: &[u8]) -> Option<u32> {
+    if params.len() < 1432 || get(params, 0) != 1 || get(params, 8) != 0x2c {
+        return None;
+    }
+    let count = (get(params, 20) as usize).min(32);
+    for i in 0..count {
+        let base = 24 + 44 * i;
+        if get(params, base) != 0 || get(params, base + 4) == 0 {
+            continue;
+        }
+        let opcode = get(params, base + 8);
+        let arg = get(params, base + 12);
+        // 0x1500 = NV2080_CTRL_THERMAL_SYSTEM_GET_CURRENT_TEMP_OPCODE (arg 0 = GPU sensor).
+        // Do not match 0x101 (GET_INFO_TARGET_TYPE) or 0x301 (GET_INFO_PROVIDER_TYPE).
+        if opcode == 0x1500 && arg == 0 {
+            let temp = get(params, base + 16);
+            if (1..=150).contains(&temp) {
+                return Some(temp);
+            }
+        }
+    }
+    None
+}
+
+/// Extracts `(event_id, temp_c)` from a successful
+/// `0x2080_8546` (`NV2080_CTRL_CMD_THERMAL_GENERIC_CTRL` event threshold) reply.
+pub fn parse_thermal_event_temp_c(params: &[u8]) -> Option<(u8, u32)> {
+    if params.len() < 24 {
+        return None;
+    }
+    let event_id = params[0];
+    let temp_c = (get(params, 4) as i32) >> 8;
+    if (1..=150).contains(&temp_c) {
+        Some((event_id, temp_c as u32))
+    } else {
+        None
+    }
+}
+
+/// Extracts `totalGpuPowermW` from a successful
+/// `0x2080_a613` (`NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_STATUS`) reply.
+pub fn parse_pmgr_pwr_monitor_mw(params: &[u8]) -> Option<u32> {
+    if params.len() < 16 {
+        return None;
+    }
+    let mw = get(params, 0x008);
+    if (100..=1_500_000).contains(&mw) {
+        Some(mw)
+    } else {
+        None
+    }
+}
+
+/// Extracts the active power policy limit in mW from a successful
+/// `0x2080_a61f` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_OUTPUT_GET`) reply.
+pub fn parse_pmgr_pwr_limit_mw(params: &[u8]) -> Option<u32> {
+    if params.len() < 8 {
+        return None;
+    }
+    let mw = get(params, 0x004);
+    if (1_000..=1_500_000).contains(&mw) {
+        Some(mw)
+    } else {
+        None
+    }
+}
+
+/// Extracts `(gpc_khz, mclk_khz)` from a successful
+/// `0x2080_9004` (`NV2080_CTRL_CMD_CLK_GET_INFO_V2`) reply.
+pub fn parse_clk_info_v2_khz(params: &[u8]) -> (Option<u32>, Option<u32>) {
+    if params.len() < 8 {
+        return (None, None);
+    }
+    let count = (get(params, 4) as usize).min(31);
+    if 8 + count * 48 > params.len() {
+        return (None, None);
+    }
+    let mut gpc = None;
+    let mut mclk = None;
+    for i in 0..count {
+        let base = 8 + i * 48;
+        let dom = get(params, base + 4);
+        let freq = get(params, base + 8);
+        if freq == 0 {
+            continue;
+        }
+        match dom {
+            0x0000_0001 => gpc = Some(freq),
+            0x0000_0010 => mclk = Some(freq),
+            _ => {}
+        }
+    }
+    (gpc, mclk)
+}
+
+/// Extracts `(gpu_util_pct, mem_util_pct)` from a successful
+/// `0x2080_a097` (`NV2080_CTRL_CMD_PERF_GET_UTILIZATION_V2`) reply.
+pub fn parse_perf_util_v2_pct(params: &[u8]) -> (Option<u32>, Option<u32>) {
+    if params.len() < 1168 || get(params, 0x48c) == 0 {
+        return (None, None);
+    }
+    let num_domains = (get(params, 0) as usize).min(32);
+    let mut gpu = None;
+    let mut mem = None;
+    for i in 0..num_domains {
+        let dom = get(params, 4 + 16 * i);
+        let pct = get(params, 8 + 16 * i).min(100);
+        match dom {
+            0x1 => gpu = Some(pct),
+            0x10 => mem = Some(pct),
+            _ => {}
+        }
+    }
+    (gpu, mem)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1390,5 +1536,81 @@ mod tests {
             u32::from_le_bytes([nested[12], nested[13], nested[14], nested[15]]),
             0x01
         );
+    }
+
+    #[test]
+    fn telemetry_parsers_extract_live_gsp_rm_fields() {
+        // 0x2080_0513 thermal execute v2
+        let mut therm = [0u8; 1432];
+        put(&mut therm, 0, 1);
+        put(&mut therm, 8, 0x2c);
+        put(&mut therm, 20, 1);
+        put(&mut therm, 24 + 8, 0x1500);
+        put(&mut therm, 24 + 12, 0);
+        assert_eq!(thermal_system_execute_v2(50, &mut therm), status::OK);
+        assert_eq!(parse_thermal_system_execute_v2_temp_c(&therm), Some(50));
+
+        // 0x101 (GET_INFO_TARGET_TYPE) and 0x301 (GET_INFO_PROVIDER_TYPE) must not be treated as temps.
+        for (op, arg, val) in [(0x101u32, 1u32, 2u32), (0x301u32, 1u32, 4u32)] {
+            let mut q = [0u8; 1432];
+            put(&mut q, 0, 1);
+            put(&mut q, 8, 0x2c);
+            put(&mut q, 20, 1);
+            put(&mut q, 24, 0);
+            put(&mut q, 24 + 4, 1);
+            put(&mut q, 24 + 8, op);
+            put(&mut q, 24 + 12, arg);
+            put(&mut q, 24 + 16, val);
+            assert_eq!(parse_thermal_system_execute_v2_temp_c(&q), None);
+        }
+
+        // 0x2080_8546 thermal slowdown (0x0d = 97 C) and shutdown (0x16 = 100 C)
+        let mut ev = [0u8; 24];
+        ev[0] = 0x0d;
+        put(&mut ev, 4, 97u32 << 8);
+        assert_eq!(parse_thermal_event_temp_c(&ev), Some((0x0d, 97)));
+        ev[0] = 0x16;
+        put(&mut ev, 4, 100u32 << 8);
+        assert_eq!(parse_thermal_event_temp_c(&ev), Some((0x16, 100)));
+
+        // 0x2080_a613 power monitor (10.05 W = 10050 mW)
+        let mut pwr = [0u8; 64];
+        put(&mut pwr, 0x008, 10_050);
+        assert_eq!(parse_pmgr_pwr_monitor_mw(&pwr), Some(10_050));
+
+        // 0x2080_a61f power policy limit (35.00 W = 35000 mW)
+        let mut lim = [0u8; 8];
+        put(&mut lim, 4, 35_000);
+        assert_eq!(parse_pmgr_pwr_limit_mw(&lim), Some(35_000));
+
+        // 0x2080_9004 clock info v2 (GPC 1057 MHz, MCLK 5500 MHz)
+        let mut clk = [0u8; 8 + 2 * 48];
+        put(&mut clk, 4, 2);
+        put(&mut clk, 8 + 4, 0x0000_0001);
+        put(&mut clk, 8 + 8, 1_057_000);
+        put(&mut clk, 8 + 48 + 4, 0x0000_0010);
+        put(&mut clk, 8 + 48 + 8, 5_500_000);
+        assert_eq!(
+            parse_clk_info_v2_khz(&clk),
+            (Some(1_057_000), Some(5_500_000))
+        );
+
+        // 0x2080_a097 utilization v2 (GPU 42%, MEM 17%)
+        let mut util = [0u8; 1168];
+        put(&mut util, 0, 2);
+        put(&mut util, 4, 0x1);
+        put(&mut util, 8, 42);
+        put(&mut util, 20, 0x10);
+        put(&mut util, 24, 17);
+        put(&mut util, 0x48c, 1);
+        assert_eq!(parse_perf_util_v2_pct(&util), (Some(42), Some(17)));
+
+        // Invalid / short buffers return None.
+        assert_eq!(parse_thermal_system_execute_v2_temp_c(&[0u8; 16]), None);
+        assert_eq!(parse_thermal_event_temp_c(&[0u8; 8]), None);
+        assert_eq!(parse_pmgr_pwr_monitor_mw(&[0u8; 8]), None);
+        assert_eq!(parse_pmgr_pwr_limit_mw(&[0u8; 4]), None);
+        assert_eq!(parse_clk_info_v2_khz(&[0u8; 4]), (None, None));
+        assert_eq!(parse_perf_util_v2_pct(&[0u8; 32]), (None, None));
     }
 }

@@ -21,8 +21,6 @@
 #endif
 #include "pci_adapter.h"
 
-void *nv_rs_pci_pdev(struct nv_rs_pci *pci);
-
 static bool ga10x_gsp = true;
 module_param(ga10x_gsp, bool, 0444);
 MODULE_PARM_DESC(ga10x_gsp, "GA10x: boot GSP-RM and run the kernel-side RM in ga10x*.rs; 0 = gsp_bringup's own path (default: 1)");

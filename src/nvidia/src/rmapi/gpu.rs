@@ -2505,11 +2505,15 @@ pub struct GpuFacts {
     pub live_gpu_util_pct: u32,
     pub live_mem_util_pct: u32,
     pub live_volt_uv: u32,
-    /// Live BAR0 GV100 FBPA DRAM ECC counters refreshed at 1 Hz.
+    /// Live BAR0 GV100 FBPA DRAM ECC counters refreshed at 1 Hz (volatile deltas since
+    /// module load, baselined on first snapshot so sticky hardware latches clear on reload).
     pub live_ecc_dram_sbe: u64,
     pub live_ecc_dram_dbe: u64,
     pub live_ecc_per_fbpa_sbe: [u16; 16],
     pub live_ecc_per_fbpa_dbe: [u16; 16],
+    pub live_ecc_baseline_set: bool,
+    pub live_ecc_base_sbe: [u16; 16],
+    pub live_ecc_base_dbe: [u16; 16],
     pub props: GpuProps,
 }
 
@@ -2687,10 +2691,57 @@ impl GpuFacts {
             live_volt_uv: 830_000, // 0.83 V VBIOS boot voltage
             live_ecc_dram_sbe: 0,
             live_ecc_dram_dbe: 0,
-            live_ecc_per_fbpa_sbe: [0; 16],
-            live_ecc_per_fbpa_dbe: [0; 16],
+            live_ecc_per_fbpa_sbe: [core::hint::black_box(0); 16],
+            live_ecc_per_fbpa_dbe: [core::hint::black_box(0); 16],
+            live_ecc_baseline_set: false,
+            live_ecc_base_sbe: [core::hint::black_box(0); 16],
+            live_ecc_base_dbe: [core::hint::black_box(0); 16],
             props: GpuProps::new(),
         }
+    }
+    /// Updates session-volatile BAR0 FBPA DRAM ECC counts from a raw hardware register
+    /// snapshot. The first snapshot after driver load establishes the baseline so sticky
+    /// FBPA hardware latches from prior loads start at zero; if a hardware counter drops
+    /// below its baseline (external reset), that partition's baseline resets to zero.
+    pub fn update_live_ecc_snapshot(&mut self, raw_sbe: &[u16; 16], raw_dbe: &[u16; 16]) {
+        if !self.live_ecc_baseline_set {
+            let mut i = 0usize;
+            while i < 16 {
+                // `black_box` prevents LLVM loop-idiom from turning these 16-element
+                // copies/zeroes into `memcpy`/`memset` GOT relocations in `nvidia_rs.ko`.
+                self.live_ecc_base_sbe[i] = core::hint::black_box(raw_sbe[i]);
+                self.live_ecc_base_dbe[i] = core::hint::black_box(raw_dbe[i]);
+                self.live_ecc_per_fbpa_sbe[i] = core::hint::black_box(0);
+                self.live_ecc_per_fbpa_dbe[i] = core::hint::black_box(0);
+                i += 1;
+            }
+            self.live_ecc_dram_sbe = 0;
+            self.live_ecc_dram_dbe = 0;
+            self.live_ecc_baseline_set = true;
+            return;
+        }
+        let mut total_sbe = 0u64;
+        let mut total_dbe = 0u64;
+        let mut i = 0usize;
+        while i < 16 {
+            let s = core::hint::black_box(raw_sbe[i]);
+            let d = core::hint::black_box(raw_dbe[i]);
+            if s < self.live_ecc_base_sbe[i] {
+                self.live_ecc_base_sbe[i] = 0;
+            }
+            if d < self.live_ecc_base_dbe[i] {
+                self.live_ecc_base_dbe[i] = 0;
+            }
+            let ds = s - self.live_ecc_base_sbe[i];
+            let dd = d - self.live_ecc_base_dbe[i];
+            self.live_ecc_per_fbpa_sbe[i] = core::hint::black_box(ds);
+            self.live_ecc_per_fbpa_dbe[i] = core::hint::black_box(dd);
+            total_sbe = total_sbe.saturating_add(u64::from(ds));
+            total_dbe = total_dbe.saturating_add(u64::from(dd));
+            i += 1;
+        }
+        self.live_ecc_dram_sbe = total_sbe;
+        self.live_ecc_dram_dbe = total_dbe;
     }
     /// State of the class database, when its inputs are known. After the sweep the display
     /// fuse decides which records are left; without a read of it the list is unavailable.
@@ -3430,13 +3481,107 @@ pub fn ce_all_caps(active_nvlink_mask: u32, params: &mut [u8]) -> NvStatus {
         (4, 0x0f)
     };
     for (i, &cap) in GV100_CE_CAPS[..ce_count].iter().enumerate() {
-        params[2 * i] = (cap & 0xff) as u8;
-        params[2 * i + 1] = (cap >> 8) as u8;
+        if 2 * i + 1 < params.len() {
+            params[2 * i] = (cap & 0xff) as u8;
+            params[2 * i + 1] = (cap >> 8) as u8;
+        }
     }
     if params.len() >= 0x84 {
         params[0x80] = present_mask;
     }
     status::OK
+}
+
+/// Architecture-aware `0x20802a0a` (`NV2080_CTRL_CMD_CE_GET_ALL_CAPS`, 136 bytes):
+/// - Maxwell (`0x110`/`0x120`): matches stock 580.178.04 `NV2080_CTRL_CE_CAPS` (no
+///   `BL_SIZE_GT_64K`): async CE = `0x0360` (`SYSMEM | P2P | NONPIPELINED_BL | PIPELINED_BL`),
+///   GRCE (CE2) = `0x0361` (`GRCE | 0x0360`), `present` from `mapping` (`0x05` on GM10x/GM206,
+///   `0x07` on GM200/GM204; verified against bare-metal Tesla M10 recording in #245).
+/// - Pascal (`0x130`): `BL_SIZE_GT_64K` (`0x80`) supported; GRCE0/1 = `0x01e3` (shared) or
+///   `0x01e1`, async CE2 = `0x03e4` (`SYSMEM_READ`), async CE3 = `0x03e8` (`SYSMEM_WRITE`),
+///   GP100 NVLink CEs 4..5 = `0x03f0`, `present` from `mapping` (#177).
+/// - Volta (`0x140`, GV100) and default: delegates verbatim to [`ce_all_caps`].
+pub fn ce_all_caps_for_arch(
+    arch: [u32; 3],
+    active_nvlink_mask: u32,
+    mapping: &CeMapping,
+    params: &mut [u8],
+) -> NvStatus {
+    match arch[0] {
+        0x110 | 0x120 => {
+            clear(params);
+            let mut present = (!mapping.stubbed()) & 0x07;
+            if present == 0 {
+                present = if arch[0] == 0x110 || arch[1] == 6 {
+                    0x05
+                } else {
+                    0x07
+                };
+            }
+            // Maxwell: CE0 (and CE1 on GM200/GM204) are async CEs; CE2 is GRCE.
+            for lce in 0..3usize {
+                if (present >> lce) & 1 == 0 {
+                    continue;
+                }
+                let cap: u16 = if lce == 2 { 0x0361 } else { 0x0360 };
+                if 2 * lce + 1 < params.len() {
+                    params[2 * lce] = (cap & 0xff) as u8;
+                    params[2 * lce + 1] = (cap >> 8) as u8;
+                }
+            }
+            if params.len() >= 0x84 {
+                params[0x80] = present as u8;
+            }
+            status::OK
+        }
+        0x130 => {
+            clear(params);
+            let max_lce: usize = if arch[1] == 0 {
+                6
+            } else if arch[1] <= 6 {
+                4
+            } else {
+                3
+            };
+            let max_mask: u32 = (1u32 << max_lce) - 1;
+            let mut present = (!mapping.stubbed()) & max_mask;
+            if present == 0 {
+                present = if arch[1] >= 7 { 0x05 } else { 0x0f };
+            }
+            for lce in 0..max_lce {
+                if (present >> lce) & 1 == 0 {
+                    continue;
+                }
+                let cap: u16 = match lce {
+                    0 | 1 => {
+                        if mapping.grce_shared(lce) {
+                            0x01e3
+                        } else {
+                            0x01e1
+                        }
+                    }
+                    2 => 0x03e4,
+                    3 => 0x03e8,
+                    _ => {
+                        if active_nvlink_mask != 0 {
+                            0x03f0
+                        } else {
+                            0x03e0
+                        }
+                    }
+                };
+                if 2 * lce + 1 < params.len() {
+                    params[2 * lce] = (cap & 0xff) as u8;
+                    params[2 * lce + 1] = (cap >> 8) as u8;
+                }
+            }
+            if params.len() >= 0x84 {
+                params[0x80] = present as u8;
+            }
+            status::OK
+        }
+        _ => ce_all_caps(active_nvlink_mask, params),
+    }
 }
 
 /// 0x20808159 (332 bytes, closed-only): a count of 1..=41 followed by (index, value)
@@ -4214,13 +4359,24 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             Ok(granted) => granted,
             Err(status) => return status,
         };
-        let scrub_status = self.engine.scrub_video_memory(
-            device.gpu_id,
+        let engine = &mut *self.engine;
+        let channels = &self.classes.channels;
+        let scrub_res = self.classes.memory.visit_video_extents(
             granted.offset,
             granted.size,
-            &self.classes.channels,
+            granted.scatter_id,
+            |ext| {
+                let len = ext.last.saturating_sub(ext.base).saturating_add(1);
+                let st = engine.scrub_video_memory(device.gpu_id, ext.base, len, channels);
+                if st == status::OK {
+                    Ok(())
+                } else {
+                    Err(st)
+                }
+            },
         );
-        if scrub_status != status::OK {
+        if let Err(scrub_status) = scrub_res {
+            self.classes.memory.free_scatter_id(granted.scatter_id);
             return scrub_status;
         }
         let rc = self.memory_entry(
@@ -4235,6 +4391,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     bytes: granted.size,
                     page: granted.page,
                     pte_kind: granted.pte_kind,
+                    scatter_id: granted.scatter_id,
                 },
                 p2p: 0,
                 duped: false,
@@ -4242,6 +4399,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         );
         if rc == status::OK {
             copy_block(&mut params[..memory::PARAMS], &reply);
+        } else {
+            self.classes.memory.free_scatter_id(granted.scatter_id);
         }
         rc
     }
@@ -4351,15 +4510,28 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let reserves = memory::virtual_reserves(params);
         let mut reply = [0u8; memory::PARAMS];
         copy_block(&mut reply, &params[..memory::PARAMS]);
-        let range =
-            match self
-                .classes
-                .memory
-                .virtual_alloc(object.client, handle, &mut reply, &heap)
-            {
-                Ok(range) => range,
-                Err(status) => return status,
-            };
+        let gsp_reserved = if self
+            .gpus
+            .facts_mut(device.gpu_id)
+            .is_some_and(|f| f.is_gsp_rm())
+        {
+            Some(memory::Extent {
+                base: 0x1_0000_0000,
+                last: 0x1_1fff_ffff,
+            })
+        } else {
+            None
+        };
+        let range = match self.classes.memory.virtual_alloc_reserved(
+            object.client,
+            handle,
+            &mut reply,
+            &heap,
+            gsp_reserved,
+        ) {
+            Ok(range) => range,
+            Err(status) => return status,
+        };
         if let (true, Some(range)) = (reserves, range) {
             let size = range.last - range.base + 1;
             if self.os.reserve_page_tables(device.gpu_id, range.base, size) != status::OK {
@@ -4932,6 +5104,37 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 | 0xc8b5
                 | 0xc9b5
                 | 0xcab5
+                // Turing–Blackwell NVDEC / NVENC / NVJPG / OFA media engine classes
+                | 0xb8b0
+                | 0xc4b0
+                | 0xc6b0
+                | 0xc7b0
+                | 0xc9b0
+                | 0xcdb0
+                | 0xceb0
+                | 0xcfb0
+                | 0xd1b0
+                | 0xb4b7
+                | 0xc4b7
+                | 0xc7b7
+                | 0xc9b7
+                | 0xceb7
+                | 0xcfb7
+                | 0xd0b7
+                | 0xd1b7
+                | 0xb8d1
+                | 0xc4d1
+                | 0xc9d1
+                | 0xcdd1
+                | 0xcfd1
+                | 0xb8fa
+                | 0xc6fa
+                | 0xc7fa
+                | 0xc9fa
+                | 0xcdfa
+                | 0xcefa
+                | 0xcffa
+                | 0xd1fa
         ) || (object.class == 0x79
             && self
                 .classes
@@ -5001,9 +5204,19 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             memory::CLASS_SYSTEM => self.system_memory(object, params),
             memory::CLASS_VIRTUAL => self.virtual_memory(object, params),
             memory::CLASS_OS_DESCRIPTOR => self.os_descriptor_memory(object, params, scope),
-            memory::CLASS_USERMODE => self.register_window(object, 0x81_0000, 0x1_0000, true),
-            // Turing / Ampere usermode window (`NV_VIRTUAL_FUNCTION + 0x30000`).
-            0xc461 | 0xc561 => self.register_window(object, 0xbb_0000, 0x1_0000, true),
+            // Usermode doorbell window (`kfifoGetUsermodeMapInfo_GV100` -> `NV_REG_BASE_USERMODE`):
+            // BAR0 offset is a GPU architecture property (0x81_0000 on Volta, 0xbb_0000 =
+            // NV_VIRTUAL_FUNCTION + 0x30000 on Turing–Blackwell GSP-RM GPUs) regardless of
+            // whether the client allocates VOLTA_USERMODE_A (0xc361), TURING_USERMODE_A (0xc461),
+            // AMPERE_USERMODE_A (0xc561), or HOPPER_USERMODE_A (0xc661).
+            memory::CLASS_USERMODE | 0xc461 | 0xc561 | 0xc661 => {
+                let is_gsp = self
+                    .device_above(object)
+                    .and_then(|d| self.gpus.facts_mut(d.gpu_id))
+                    .is_some_and(|f| f.is_gsp_rm());
+                let base = if is_gsp { 0xbb_0000 } else { 0x81_0000 };
+                self.register_window(object, base, 0x1_0000, true)
+            }
             // `RM_USER_SHARED_DATA` (`0xde`): 16 KiB shared-data sysmem buffer.
             0xde => {
                 let mut synth = [0u8; memory::PARAMS];
@@ -5146,6 +5359,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 .memory
                 .has_backing_ref(memory.gpu, memory.backing)
             {
+                self.classes.memory.release_video_scatter(memory.backing);
                 memory::release(&memory, self.os);
             }
         }
@@ -5945,8 +6159,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::OK
             }
             CMD_CE_ALL_CAPS => match gpu.ce {
-                CeState::Loaded(_) => ce_all_caps(gpu.active_nvlink_mask, params),
-                _ => status::NOT_SUPPORTED,
+                CeState::Loaded(mapping) => {
+                    ce_all_caps_for_arch(gpu.arch(), gpu.active_nvlink_mask, &mapping, params)
+                }
+                CeState::Unknown => match CeMapping::default_for_arch(gpu.arch()) {
+                    Some(mapping) => {
+                        ce_all_caps_for_arch(gpu.arch(), gpu.active_nvlink_mask, &mapping, params)
+                    }
+                    None => status::NOT_SUPPORTED,
+                },
+                CeState::NotLoaded => status::NOT_SUPPORTED,
             },
             // 0x20800406 `_nv058659rm` [A]: NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO
             // (264 bytes). `source` at +0 (u8), `count` at +1 (u8 <= 16), pairs `(cpu, gpu)` at

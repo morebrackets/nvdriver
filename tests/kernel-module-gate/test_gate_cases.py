@@ -202,6 +202,36 @@ def observed_printing(fixture, object_path):
 
 
 class KernelModuleGate(unittest.TestCase):
+    @unittest.skipUnless(any(os.access(p, os.X_OK) for p in ("/usr/sbin/modinfo", "/sbin/modinfo")),
+                         "needs kmod's modinfo in a standard administration directory")
+    def test_modinfo_outside_user_path(self):
+        # Use a real ELF module-info section, without loading a module. A normal
+        # user PATH may contain binutils but omit /sbin and /usr/sbin (#57).
+        obj = case_object("defined-exports")
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            module = directory / "fixture.ko"
+            subprocess.run(["as", "-o", str(module)], input=
+                           '.section .modinfo,"a"\n.asciz "name=nvidia_rs"\n',
+                           text=True, check=True)
+            for tool in ("readelf", "objdump", "nm"):
+                (directory / tool).symlink_to(shutil.which(tool))
+            env = dict(os.environ, PATH=str(directory), NV_RS_KERNEL_IBT="0")
+            args = [sys.executable, str(CHECKER), str(obj), str(module)]
+            result = subprocess.run(args, capture_output=True, text=True, env=env)
+            self.assertNotIn("Traceback", result.stderr)
+            report = json.loads(result.stdout)
+            self.assertTrue(report["checks"]["distinct_diagnostic_module_name"])
+            self.assertTrue(report["checks"]["no_PCI_aliases"])
+            # A caller-provided modinfo must take precedence over the fallback.
+            wrapper = directory / "modinfo"
+            wrapper.write_text(f"#!{sys.executable}\nimport sys\n"
+                               "print('different_name' if sys.argv[2] == 'name' else '')\n")
+            wrapper.chmod(0o755)
+            result = subprocess.run(args, capture_output=True, text=True, env=env)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertFalse(json.loads(result.stdout)["checks"]["distinct_diagnostic_module_name"])
+
     def test_localized_binutils_preserve_gate_results(self):
         # Real binutils process real ELF fixtures. Translate only their headings
         # when the caller requests a foreign locale, so this regression does not

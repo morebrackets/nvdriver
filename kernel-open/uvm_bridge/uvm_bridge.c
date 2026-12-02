@@ -246,13 +246,16 @@ static void bridge_gpu_set_bar0(int gpu_idx, u64 bar0_vaddr)
 		schedule_delayed_work(&g_pbdma_work, 1);
 }
 
+/* Dedicated scratch list for the single non-reentrant delayed_work poller so
+ * bridge_pbdma_poll_fn stays well within the 1024-byte kernel stack budget. */
+static struct {
+	NvProcessorUuid uuid;
+	u64 bar0;
+	int idx;
+} g_pbdma_poll_active_gpus[MAX_BRIDGE_GPUS];
+
 static void bridge_pbdma_poll_fn(struct work_struct *w)
 {
-	struct {
-		NvProcessorUuid uuid;
-		u64 bar0;
-		int idx;
-	} active[MAX_BRIDGE_GPUS];
 	int count = 0;
 	int k;
 
@@ -263,16 +266,16 @@ static void bridge_pbdma_poll_fn(struct work_struct *w)
 	mutex_lock(&g_bridge_lock);
 	for (k = 0; k < MAX_BRIDGE_GPUS; k++) {
 		if (g_bridge_gpus[k].registered && g_bridge_gpus[k].bar0_vaddr != 0) {
-			active[count].uuid = g_bridge_gpus[k].uuid;
-			active[count].bar0 = g_bridge_gpus[k].bar0_vaddr;
-			active[count].idx = k;
+			g_pbdma_poll_active_gpus[count].uuid = g_bridge_gpus[k].uuid;
+			g_pbdma_poll_active_gpus[count].bar0 = g_bridge_gpus[k].bar0_vaddr;
+			g_pbdma_poll_active_gpus[count].idx = k;
 			count++;
 		}
 	}
 	mutex_unlock(&g_bridge_lock);
 
 	for (k = 0; k < count; k++) {
-		void __iomem *b = (void __iomem *)(uintptr_t)active[k].bar0;
+		void __iomem *b = (void __iomem *)(uintptr_t)g_pbdma_poll_active_gpus[k].bar0;
 		u32 pbdma_id = readl(b + 0x25a0);
 		u32 i;
 
@@ -288,10 +291,10 @@ static void bridge_pbdma_poll_fn(struct work_struct *w)
 						writel(pm0 & ~0x80000000u, b + 0x400c0 + i * 0x2000);
 						writel(0x00800000u, b + 0x40108 + i * 0x2000);
 					} else if (pi0 && debug_trace) {
-						if (pi0 != g_bridge_gpus[active[k].idx].last_pi0[i]) {
-							g_bridge_gpus[active[k].idx].last_pi0[i] = pi0;
+						if (pi0 != g_bridge_gpus[g_pbdma_poll_active_gpus[k].idx].last_pi0[i]) {
+							g_bridge_gpus[g_pbdma_poll_active_gpus[k].idx].last_pi0[i] = pi0;
 							pr_info("uvm_bridge: GPU[%d] PBDMA[%u] intr0=0x%x fifo_intr=0x%x m0=0x%x d0=0x%x\n",
-								active[k].idx, i, pi0, readl(b + 0x2100),
+								g_pbdma_poll_active_gpus[k].idx, i, pi0, readl(b + 0x2100),
 								readl(b + 0x400c0 + i * 0x2000),
 								readl(b + 0x400c4 + i * 0x2000));
 						}
@@ -307,7 +310,7 @@ static void bridge_pbdma_poll_fn(struct work_struct *w)
 			u32 fput = readl(b + 0x100e44);
 			u32 pmc_mmu = readl(b + 0x100a20);
 			if (fget != fput || (pmc_mmu & 0x08000000u)) {
-				g_uvm_ops.isrTopHalf(&active[k].uuid);
+				g_uvm_ops.isrTopHalf(&g_pbdma_poll_active_gpus[k].uuid);
 			}
 		}
 	}

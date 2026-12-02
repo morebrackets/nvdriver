@@ -7,6 +7,7 @@
 *.mod
 *.mod.c
 *.cmd
+*.o.d
 Module.symvers
 modules.order
 *.o_binary

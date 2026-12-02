@@ -16,6 +16,12 @@ MODULE_PARM_DESC(peer_mem_enable, "Enable GPUDirect RDMA BAR1 peer-memory bridge
 int nv_rs_peermem_acquire_bar1(struct pci_dev *pdev,
                                u64 bar1_offset,
                                u64 length,
+                               struct nv_rs_p2p_page_table **out_pt);
+int nv_rs_peermem_release_bar1(struct nv_rs_p2p_page_table *pt);
+
+int nv_rs_peermem_acquire_bar1(struct pci_dev *pdev,
+                               u64 bar1_offset,
+                               u64 length,
                                struct nv_rs_p2p_page_table **out_pt)
 {
     if (!peer_mem_enable)

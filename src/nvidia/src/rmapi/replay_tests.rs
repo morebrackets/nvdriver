@@ -338,6 +338,7 @@ fn replay(path: &str, tally: &mut Tally) {
                     bytes: 0x40_0000,
                     page: 0x20_0000,
                     pte_kind: 0,
+                    scatter_id: 0,
                 },
                 p2p: 0,
                 duped: false,

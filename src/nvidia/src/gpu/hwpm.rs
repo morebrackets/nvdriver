@@ -75,10 +75,10 @@ impl HwpmState {
     /// when `unpriv_profiling` or admin is permitted).
     pub fn reserve_hwpm_legacy(&mut self, client_handle: u32, allowed: bool) -> NvStatus {
         if !allowed {
-            return NvStatus(0x0000_002b); // NV_ERR_INSUFFICIENT_PERMISSIONS
+            return NvStatus(0x0000_001b); // NV_ERR_INSUFFICIENT_PERMISSIONS
         }
         if self.hwpm_legacy_owner != 0 && self.hwpm_legacy_owner != client_handle {
-            return NvStatus(0x0000_0059); // NV_ERR_STATE_IN_USE
+            return NvStatus(0x0000_0063); // NV_ERR_STATE_IN_USE
         }
         self.hwpm_legacy_owner = client_handle;
         NvStatus::OK
@@ -217,9 +217,9 @@ mod tests {
         let mut st = HwpmState::new();
         let mut regs = MockRegs::new();
 
-        assert_eq!(st.reserve_hwpm_legacy(0x1001, false), NvStatus(0x2b));
+        assert_eq!(st.reserve_hwpm_legacy(0x1001, false), NvStatus(0x1b));
         assert_eq!(st.reserve_hwpm_legacy(0x1001, true), NvStatus::OK);
-        assert_eq!(st.reserve_hwpm_legacy(0x2002, true), NvStatus(0x59));
+        assert_eq!(st.reserve_hwpm_legacy(0x2002, true), NvStatus(0x63));
 
         let (rc, mask) = st.request_cg_controls(CG_MASK_ELCG | CG_MASK_SLCG);
         assert_eq!(rc, NvStatus::OK);

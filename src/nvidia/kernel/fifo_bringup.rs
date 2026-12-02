@@ -20,8 +20,11 @@
 //! - The LPWR reference of the scheduling switch is not taken: the engine
 //!   mask of the Lpwr child at +11c0 is taken as zero, which is what the
 //!   transcript shows at this point (no PMU mutex access).
-//! - The preempt wait cannot run the interrupt service _nv037737rm; a
-//!   preempt still pending at its first poll ends the level.
+//! - The interrupt service _nv037737rm of the preempt wait has no effect
+//!   here: its ISR predicate needs the interrupt object's vector at
+//!   Intr+430, which this graph does not construct, so it makes no register
+//!   access. As in the original, the wait then polls 0x2638 again until the
+//!   runlist bit clears or the thread timeout expires.
 //!
 //! Afterwards the level logs the key registers, runs the level a caller put
 //! between the load and the unload (`Between`: the Graphics level 7, as the
@@ -128,8 +131,6 @@ const STOP_TIMER_DELAY: u32 = 1;
 const STOP_CLOCK_SERVICE: u32 = 2;
 const STOP_LPWR: u32 = 3;
 const STOP_RESTRICTION_TREE: u32 = 4;
-/// A preempt was still pending at a poll; _nv037737rm has no provider.
-const STOP_INTERRUPT_SERVICE: u32 = 5;
 const STOP_CE_RESET_BIT: u32 = 6;
 
 const PMC_ENABLE: u32 = 0x200;
@@ -141,8 +142,6 @@ const PREEMPT: u32 = 0x2638;
 /// steps of this graph do not make that store, so the image byte is logged
 /// and this value is used.
 pub(crate) const FIRST_OPEN_GPU_911: bool = true;
-/// A bound the original does not have. Every traced poll read zero at once.
-const MAX_PREEMPT_POLLS: u32 = 64;
 const MAX_RUNLISTS: usize = 16;
 type Cache = EngineCache<22>;
 type Owners = [MaybeUninit<Option<load::Owner>>; MAX_RUNLISTS];
@@ -504,9 +503,15 @@ impl load::Services for FifoIo<'_> {
     fn write_combine_flush(&mut self) -> Result<(), NvStatus> {
         Ok(())
     }
-    fn service_recovery(&mut self) -> Result<(), NvStatus> {
-        self.stop(STOP_INTERRUPT_SERVICE)
-    }
+    /// _nv037737rm(gpu, GPU+2110, 0, 0), asked between two polls of the
+    /// preempt wait. After the interrupt save/restore of _nv031390rm and
+    /// _nv031482rm it reaches the ISR _nv037739rm only when _nv030927rm is
+    /// non-zero, GPU+915 is set and GPU+918 is clear, and the ISR walks the
+    /// vector at Intr+430. That object does not exist in this graph, so the
+    /// walk has nothing to service and the call makes no register access.
+    /// The function returns void, which is why a preempt still pending at a
+    /// poll does not end the level.
+    fn service_recovery(&mut self) {}
 }
 
 fn status_code(result: Result<NvStatus, NvStatus>) -> u32 {
@@ -766,7 +771,6 @@ fn level(
         config,
         // _nv028064rm passes zero to the class's Load function.
         flags: 0,
-        max_preempt_polls: NonZeroU32::new(MAX_PREEMPT_POLLS).unwrap_or(NonZeroU32::MIN),
     };
     let mut state = load::State {
         mc: mc_reset::State {

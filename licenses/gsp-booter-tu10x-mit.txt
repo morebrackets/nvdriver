@@ -1,0 +1,34 @@
+SPDX-FileCopyrightText: Copyright (c) 2016-2022 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: MIT
+
+This notice covers five Turing falcon ucode images in src/nvidia/src/gpu/ucode/, taken from the MIT-licensed
+open-kernel source at tag 580.178.04 (src/nvidia/generated/, stored there deflate-compressed) by
+tools/extract_gsp_bindata.py:
+ - booter_load_tu102.bin and booter_unload_tu102.bin: the SEC2 Booter Load / Unload ucode for TU102, TU104 and
+   TU106 with their production signatures, g_bindata_kgspGetBinArchiveBooter{Load,Unload}Ucode_TU102.c;
+ - booter_load_tu116.bin and booter_unload_tu116.bin: the same for TU116 and TU117,
+   g_bindata_kgspGetBinArchiveBooter{Load,Unload}Ucode_TU116.c;
+   all four in the nvfw_bin_hdr + nvfw_hs_header_v2 + nvfw_hs_load_header_v2 layout nouveau and linux-firmware use;
+ - falcon_bl_tu102.bin: the 768-byte generic falcon bootloader, g_bindata_ksec2GetBinArchiveBlUcode_TU102.c
+   (kernel/inc/sec2/bin/g_sec2_bl_gp10x.h).
+The same four Booters of tag 580.196.07 are in src/nvidia/src/gpu/ucode/580.196.07/, from the same files at that tag
+(tools/extract_gsp_bindata.py --release 580.196.07).
+They are not NVIDIA proprietary firmware and are not taken from gsp_tu10x.bin.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of this software and associated documentation files (the "Software"),
+to deal in the Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, sublicense,
+and/or sell copies of the Software, and to permit persons to whom the
+Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.

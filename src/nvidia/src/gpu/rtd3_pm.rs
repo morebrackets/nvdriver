@@ -67,7 +67,7 @@ impl Rtd3PmController {
         active_clients: u32,
     ) -> Result<GpuPowerState, NvStatus> {
         if self.state != GpuPowerState::D0Active || active_clients > 0 {
-            return Err(NvStatus(0x59)); // NV_ERR_STATE_IN_USE
+            return Err(NvStatus(0x63)); // NV_ERR_STATE_IN_USE
         }
         if used_vram_bytes > self.vram_threshold_bytes {
             self.preservation_mode = VramPreservationMode::SelfRefresh;
@@ -104,7 +104,7 @@ impl Rtd3PmController {
                 return NvStatus::OK;
             }
         }
-        NvStatus(0x28)
+        NvStatus(0x1a)
     }
 
     /// Transitions GPU into S3 system suspend.
@@ -140,7 +140,7 @@ mod tests {
     #[test]
     fn rtd3_and_s3_vram_preservation_transitions_work() {
         let mut pm = Rtd3PmController::new();
-        assert_eq!(pm.evaluate_rtd3_entry(0, 1), Err(NvStatus(0x59)));
+        assert_eq!(pm.evaluate_rtd3_entry(0, 1), Err(NvStatus(0x63)));
         assert_eq!(
             pm.evaluate_rtd3_entry(16 * 1024 * 1024, 0).unwrap(),
             GpuPowerState::D3Cold

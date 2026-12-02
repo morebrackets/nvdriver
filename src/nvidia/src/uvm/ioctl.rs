@@ -299,7 +299,7 @@ pub const EXT_ROUTES: [Route; 28] = [
         "UVM_TOOLS_INIT_EVENT_TRACKER",
         0x38,
         0x30,
-        true,
+        false,
         false,
     ),
     route(
@@ -307,7 +307,7 @@ pub const EXT_ROUTES: [Route; 28] = [
         "UVM_TOOLS_SET_NOTIFICATION_THRESHOLD",
         0x08,
         0x04,
-        true,
+        false,
         false,
     ),
     route(
@@ -315,7 +315,7 @@ pub const EXT_ROUTES: [Route; 28] = [
         "UVM_TOOLS_EVENT_QUEUE_ENABLE_EVENTS",
         0x10,
         0x08,
-        true,
+        false,
         false,
     ),
     route(
@@ -323,17 +323,17 @@ pub const EXT_ROUTES: [Route; 28] = [
         "UVM_TOOLS_EVENT_QUEUE_DISABLE_EVENTS",
         0x10,
         0x08,
-        true,
+        false,
         false,
     ),
-    route(0x3c, "UVM_TOOLS_ENABLE_COUNTERS", 0x10, 0x08, true, false),
-    route(0x3d, "UVM_TOOLS_DISABLE_COUNTERS", 0x10, 0x08, true, false),
+    route(0x3c, "UVM_TOOLS_ENABLE_COUNTERS", 0x10, 0x08, false, false),
+    route(0x3d, "UVM_TOOLS_DISABLE_COUNTERS", 0x10, 0x08, false, false),
     route(
         0x4c,
         "UVM_TOOLS_INIT_EVENT_TRACKER_V2",
         0x38,
         0x30,
-        true,
+        false,
         false,
     ),
     route(0x7ff, "UVM_IS_8_SUPPORTED", 0x08, 0x04, true, false),
@@ -394,6 +394,44 @@ impl MappingAttributes {
             format_type: get32(block, offset + 0x18),
             element_bits: get32(block, offset + 0x1c),
             compression_type: get32(block, offset + 0x20),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uvm_tools_device_ioctls_do_not_require_va_space() {
+        // Matches stock uvm_tools.c:675-681 (UVM_ROUTE_CMD_STACK_NO_INIT_CHECK).
+        for cmd in [
+            UVM_TOOLS_INIT_EVENT_TRACKER,
+            UVM_TOOLS_SET_NOTIFICATION_THRESHOLD,
+            UVM_TOOLS_EVENT_QUEUE_ENABLE_EVENTS,
+            UVM_TOOLS_EVENT_QUEUE_DISABLE_EVENTS,
+            UVM_TOOLS_ENABLE_COUNTERS,
+            UVM_TOOLS_DISABLE_COUNTERS,
+            UVM_TOOLS_INIT_EVENT_TRACKER_V2,
+        ] {
+            let r = route_of(cmd).expect("tools route must exist");
+            assert!(
+                !r.needs_va_space,
+                "{} must not require UVM_INITIALIZE",
+                r.name
+            );
+        }
+
+        // Main-device tools ioctls in uvm.c remain VA-space-bound (UVM_ROUTE_CMD_STACK_INIT_CHECK).
+        for cmd in [
+            UVM_TOOLS_READ_PROCESS_MEMORY,
+            UVM_TOOLS_WRITE_PROCESS_MEMORY,
+            UVM_TOOLS_GET_PROCESSOR_UUID_TABLE,
+            UVM_TOOLS_FLUSH_EVENTS,
+            UVM_TOOLS_GET_PROCESSOR_UUID_TABLE_V2,
+        ] {
+            let r = route_of(cmd).expect("main-device tools route must exist");
+            assert!(r.needs_va_space, "{} must require UVM_INITIALIZE", r.name);
         }
     }
 }

@@ -5580,12 +5580,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     let usable_vram = gpu
                         .video
                         .map_or(0, |v| v.last.saturating_add(1).saturating_add(0x2000_0000));
-                    fb_info_v2_with_usable(
-                        bars,
-                        usable_vram,
-                        self.classes.memory.video_allocated_bytes(entry.gpu_id),
-                        params,
-                    )
+                    match self.classes.memory.video_allocated_bytes(entry.gpu_id) {
+                        Ok(used) => fb_info_v2_with_usable(bars, usable_vram, used, params),
+                        Err(st) => st,
+                    }
                 }
                 None => status::NOT_SUPPORTED,
             },

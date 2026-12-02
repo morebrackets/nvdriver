@@ -1381,22 +1381,33 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         // NVOS32_FUNCTION_INFO (5): query VRAM heap size/free/largestFree.
                         5 => {
                             if let Some(dev) = self.classes.find(h_root, h_parent) {
-                                let res = if let Some(f) = self.gpus.facts_mut(dev.gpu_id) {
-                                    let tot = f.video.map_or(0u64, |v| {
+                                let res = if let Some(v) =
+                                    self.gpus.facts_mut(dev.gpu_id).and_then(|f| f.video)
+                                {
+                                    let tot = if v.base <= v.last {
                                         v.last.saturating_sub(v.base).saturating_add(1)
-                                    });
+                                    } else {
+                                        0
+                                    };
+                                    let region = super::memory::Extent {
+                                        base: v.base,
+                                        last: v.last,
+                                    };
                                     self.classes
                                         .memory
-                                        .video_allocated_bytes(dev.gpu_id)
-                                        .map(|used| (tot, tot.saturating_sub(used)))
+                                        .video_heap_stats(dev.gpu_id, region)
+                                        .map(|(used, largest_free)| {
+                                            (tot, tot.saturating_sub(used), largest_free)
+                                        })
                                 } else {
-                                    Ok((0, 0))
+                                    Ok((0, 0, 0))
                                 };
                                 match res {
-                                    Ok((total, free)) => {
+                                    Ok((total, free, largest_free)) => {
                                         // NVOS32_PARAMETERS.data.Info: attr(+0x20), offset(+0x28), size(+0x30),
                                         // free(+0x38), total(+0x40).
-                                        top[0x30..0x38].copy_from_slice(&free.to_le_bytes());
+                                        top[0x30..0x38]
+                                            .copy_from_slice(&largest_free.to_le_bytes());
                                         top[0x38..0x40].copy_from_slice(&free.to_le_bytes());
                                         top[0x40..0x48].copy_from_slice(&total.to_le_bytes());
                                         status::OK

@@ -1644,6 +1644,62 @@ impl<A: RmAlloc> Table<A> {
         }
         Ok(total)
     }
+    /// Returns `(allocated_bytes, largest_free_bytes)` within `region` on `gpu` in
+    /// O(N log N) using `self.scratch`, merging duplicate/overlapping physical ranges
+    /// so duped or IPC-aliased handles are counted once.
+    pub fn video_heap_stats(&mut self, gpu: u32, region: Extent) -> Result<(u64, u64), NvStatus> {
+        if region.base > region.last {
+            return Ok((0, 0));
+        }
+        self.scratch.clear();
+        for object in self.objects.iter().flatten() {
+            if let Backing::Video { offset, bytes, .. } = object.backing {
+                if object.gpu == gpu && bytes != 0 {
+                    let ext = Extent {
+                        base: offset,
+                        last: offset.saturating_add(bytes - 1),
+                    };
+                    if !self.scratch.try_push(ext) {
+                        return Err(status::INSUFFICIENT_RESOURCES);
+                    }
+                }
+            }
+        }
+        sort_extents_by_base(self.scratch.as_mut_slice());
+        let mut cursor = region.base;
+        let mut used = 0u64;
+        let mut largest_free = 0u64;
+        let mut exhausted = false;
+        for &ext in self.scratch.as_slice() {
+            if ext.last < cursor {
+                continue;
+            }
+            if ext.base > region.last {
+                break;
+            }
+            if ext.base > cursor {
+                let gap = ext.base - cursor;
+                if gap > largest_free {
+                    largest_free = gap;
+                }
+                cursor = ext.base;
+            }
+            let end = ext.last.min(region.last);
+            used = used.saturating_add(end.saturating_sub(cursor).saturating_add(1));
+            if end == region.last {
+                exhausted = true;
+                break;
+            }
+            cursor = end + 1;
+        }
+        if !exhausted && cursor <= region.last {
+            let gap = region.last.saturating_sub(cursor).saturating_add(1);
+            if gap > largest_free {
+                largest_free = gap;
+            }
+        }
+        Ok((used, largest_free))
+    }
     /// The `index`-th range the allocator of `gpu` has handed out.
     pub fn video_extent(&self, gpu: u32, index: usize) -> Option<Extent> {
         self.objects
@@ -1974,6 +2030,95 @@ mod tests {
 
         table.remove(1, 11).unwrap();
         assert_eq!(table.video_allocated_bytes(7), Ok(0));
+    }
+
+    #[test]
+    fn video_heap_stats_reports_largest_contiguous_gap() {
+        // 768 MiB heap: [0x1000_0000, 0x3fff_ffff]
+        let region = Extent {
+            base: 0x1000_0000,
+            last: 0x3fff_ffff,
+        };
+        let mut table: Table = Table::new();
+        assert_eq!(table.video_heap_stats(7, region), Ok((0, 0x3000_0000)));
+
+        // Allocate the middle 256 MiB (+ an alias) -> 512 MiB free total, but largest gap is 256 MiB.
+        let mid = Backing::Video {
+            offset: 0x2000_0000,
+            bytes: 0x1000_0000,
+            page: PAGE_4K,
+            pte_kind: 0,
+        };
+        table
+            .insert(Object {
+                client: 1,
+                handle: 1,
+                gpu: 7,
+                size: 0x1000_0000,
+                backing: mid,
+                p2p: 0,
+                duped: false,
+            })
+            .unwrap();
+        table
+            .insert(Object {
+                client: 2,
+                handle: 2,
+                gpu: 7,
+                size: 0x1000_0000,
+                backing: mid,
+                p2p: 0,
+                duped: true,
+            })
+            .unwrap();
+        assert_eq!(
+            table.video_heap_stats(7, region),
+            Ok((0x1000_0000, 0x1000_0000))
+        );
+
+        // Allocate 64 MiB at the start -> gaps are 192 MiB and 256 MiB; largest stays 256 MiB.
+        table
+            .insert(Object {
+                client: 1,
+                handle: 3,
+                gpu: 7,
+                size: 0x0400_0000,
+                backing: Backing::Video {
+                    offset: 0x1000_0000,
+                    bytes: 0x0400_0000,
+                    page: PAGE_4K,
+                    pte_kind: 0,
+                },
+                p2p: 0,
+                duped: false,
+            })
+            .unwrap();
+        assert_eq!(
+            table.video_heap_stats(7, region),
+            Ok((0x1400_0000, 0x1000_0000))
+        );
+
+        // Fill the trailing 256 MiB -> only the 192 MiB gap remains.
+        table
+            .insert(Object {
+                client: 1,
+                handle: 4,
+                gpu: 7,
+                size: 0x1000_0000,
+                backing: Backing::Video {
+                    offset: 0x3000_0000,
+                    bytes: 0x1000_0000,
+                    page: PAGE_4K,
+                    pte_kind: 0,
+                },
+                p2p: 0,
+                duped: false,
+            })
+            .unwrap();
+        assert_eq!(
+            table.video_heap_stats(7, region),
+            Ok((0x2400_0000, 0x0c00_0000))
+        );
     }
 
     #[test]

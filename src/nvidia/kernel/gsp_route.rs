@@ -521,8 +521,9 @@ pub(crate) fn pre(
         objs::kernel_view(g, cmd, params);
     } else if cmd == 0x2080_1303 && params.len() >= 4 {
         // NV2080_CTRL_CMD_FB_GET_INFO_V2: client VRAM lives in the kernel-side heap
-        // (`subdeviceCtrlCmdFbGetInfoV2_IMPL` 0x273ea0 / 0x274748), so HEAP_SIZE (0x09)
-        // and HEAP_FREE (0x16) must come from `Node`'s VRAM allocator.
+        // (`subdeviceCtrlCmdFbGetInfoV2_IMPL` 0x273ea0 / 0x274748), so HEAP_SIZE (0x09),
+        // LARGEST_FREE_REGION_SIZE_KB (0x12), and HEAP_FREE (0x16) must come from
+        // `Node`'s VRAM allocator.
         if let Err(st) = patch_fb_info_v2_heap(g, node, m.gpu, params) {
             wr(top, 28, st);
             return Some(0);
@@ -532,10 +533,10 @@ pub(crate) fn pre(
     Some(0)
 }
 
-/// Overrides client-VRAM heap indices (`HEAP_SIZE` 0x09, `HEAP_FREE` 0x16) in a
-/// `0x2080_1303` (`NV2080_CTRL_CMD_FB_GET_INFO_V2`) reply using the kernel-side client heap
-/// `[heap_base, client_last]` and `Node`'s live video-memory accounting (matching
-/// `subdeviceCtrlCmdFbGetInfoV2_IMPL` and `NVOS32_FUNCTION_INFO`).
+/// Overrides client-VRAM heap indices (`HEAP_SIZE` 0x09, `LARGEST_FREE_REGION_SIZE_KB` 0x12,
+/// `HEAP_FREE` 0x16) in a `0x2080_1303` (`NV2080_CTRL_CMD_FB_GET_INFO_V2`) reply using the
+/// kernel-side client heap `[heap_base, client_last]` and `Node`'s live video-memory
+/// accounting (matching `subdeviceCtrlCmdFbGetInfoV2_IMPL` and `NVOS32_FUNCTION_INFO`).
 #[inline(never)]
 fn patch_fb_info_v2_heap(
     g: &Ga10xGpu,
@@ -549,36 +550,46 @@ fn patch_fb_info_v2_heap(
     }
     let mut needs_total = false;
     let mut needs_free = false;
+    let mut needs_largest_free = false;
     for i in 0..count {
         match rd(params, 4 + i * 8) {
             0x09 => needs_total = true,
+            0x12 => needs_largest_free = true,
             0x16 => needs_free = true,
             _ => {}
         }
     }
-    if !needs_total && !needs_free {
+    if !needs_total && !needs_free && !needs_largest_free {
         return Ok(());
     }
-    let total = g
-        .mem
-        .client_last
-        .saturating_sub(g.mem.info.heap_base)
-        .saturating_add(1);
-    let total_kib = (total >> 10).min(u64::from(u32::MAX)) as u32;
-    let free_kib = if needs_free {
-        let used = node
-            .classes
-            .memory
-            .video_allocated_bytes(gpu_id)
-            .map_err(|st| st.0)?;
-        let free = total.saturating_sub(used);
-        (free >> 10).min(u64::from(u32::MAX)) as u32
+    let region = nv_rs_core::rmapi::memory::Extent {
+        base: g.mem.info.heap_base,
+        last: g.mem.client_last,
+    };
+    let total = if region.base <= region.last {
+        region.last.saturating_sub(region.base).saturating_add(1)
     } else {
         0
+    };
+    let total_kib = (total >> 10).min(u64::from(u32::MAX)) as u32;
+    let (free_kib, largest_free_kib) = if needs_free || needs_largest_free {
+        let (used, largest_free) = node
+            .classes
+            .memory
+            .video_heap_stats(gpu_id, region)
+            .map_err(|st| st.0)?;
+        let free = total.saturating_sub(used);
+        (
+            (free >> 10).min(u64::from(u32::MAX)) as u32,
+            (largest_free >> 10).min(u64::from(u32::MAX)) as u32,
+        )
+    } else {
+        (0, 0)
     };
     for i in 0..count {
         match rd(params, 4 + i * 8) {
             0x09 => wr(params, 8 + i * 8, total_kib),
+            0x12 => wr(params, 8 + i * 8, largest_free_kib),
             0x16 => wr(params, 8 + i * 8, free_kib),
             _ => {}
         }

@@ -1486,20 +1486,17 @@ impl<A: RmAlloc> Table<A> {
             *slot = None;
         }
     }
-    /// Allocates a video-memory extent in O(N log N) using `self.scratch`.
-    pub fn video_alloc(
-        &mut self,
-        gpu: u32,
-        block: &mut [u8],
-        region: &VideoRegion,
-    ) -> Result<Video, NvStatus> {
+    /// Collects all live video-memory extents on `gpu` (from both live handles and in-flight
+    /// FD export pins) into `self.scratch`, sorts by base address in O(N log N), and merges
+    /// duplicate/overlapping/adjacent extents in-place. Returns the merged slice length.
+    fn collect_video_extents(&mut self, gpu: u32) -> Result<usize, NvStatus> {
         self.scratch.clear();
         for object in self.objects.iter().flatten() {
             if let Backing::Video { offset, bytes, .. } = object.backing {
-                if object.gpu == gpu {
+                if object.gpu == gpu && bytes != 0 {
                     let ext = Extent {
                         base: offset,
-                        last: offset + (bytes - 1),
+                        last: offset.saturating_add(bytes - 1),
                     };
                     if !self.scratch.try_push(ext) {
                         return Err(status::INSUFFICIENT_RESOURCES);
@@ -1507,8 +1504,47 @@ impl<A: RmAlloc> Table<A> {
                 }
             }
         }
-        sort_extents_by_base(self.scratch.as_mut_slice());
-        video_sorted(block, region, self.scratch.as_slice())
+        for &(pin_gpu, backing) in self.export_pins.iter().flatten() {
+            if let Backing::Video { offset, bytes, .. } = backing {
+                if pin_gpu == gpu && bytes != 0 {
+                    let ext = Extent {
+                        base: offset,
+                        last: offset.saturating_add(bytes - 1),
+                    };
+                    if !self.scratch.try_push(ext) {
+                        return Err(status::INSUFFICIENT_RESOURCES);
+                    }
+                }
+            }
+        }
+        let slice = self.scratch.as_mut_slice();
+        sort_extents_by_base(slice);
+        if slice.is_empty() {
+            return Ok(0);
+        }
+        let mut write = 0usize;
+        for read in 1..slice.len() {
+            let ext = slice[read];
+            if ext.base <= slice[write].last.saturating_add(1) {
+                if ext.last > slice[write].last {
+                    slice[write].last = ext.last;
+                }
+            } else {
+                write += 1;
+                slice[write] = ext;
+            }
+        }
+        Ok(write + 1)
+    }
+    /// Allocates a video-memory extent in O(N log N) using `self.scratch`.
+    pub fn video_alloc(
+        &mut self,
+        gpu: u32,
+        block: &mut [u8],
+        region: &VideoRegion,
+    ) -> Result<Video, NvStatus> {
+        let count = self.collect_video_extents(gpu)?;
+        video_sorted(block, region, &self.scratch.as_slice()[..count])
     }
     /// Allocates a virtual-memory extent in O(N log N) using `self.scratch`.
     pub fn virtual_alloc(
@@ -1604,73 +1640,30 @@ impl<A: RmAlloc> Table<A> {
         }
     }
     /// Total distinct bytes of video memory currently allocated on `gpu` in O(N log N)
-    /// using `self.scratch` (merging duplicate/overlapping physical ranges so duped or
-    /// IPC-aliased handles are counted once).
+    /// using `self.scratch` (merging duplicate/overlapping physical ranges across live
+    /// handles and in-flight FD export pins so duped or IPC-aliased handles are counted once).
     pub fn video_allocated_bytes(&mut self, gpu: u32) -> Result<u64, NvStatus> {
-        self.scratch.clear();
-        for object in self.objects.iter().flatten() {
-            if let Backing::Video { offset, bytes, .. } = object.backing {
-                if object.gpu == gpu && bytes != 0 {
-                    let ext = Extent {
-                        base: offset,
-                        last: offset.saturating_add(bytes - 1),
-                    };
-                    if !self.scratch.try_push(ext) {
-                        return Err(status::INSUFFICIENT_RESOURCES);
-                    }
-                }
-            }
-        }
-        sort_extents_by_base(self.scratch.as_mut_slice());
+        let count = self.collect_video_extents(gpu)?;
         let mut total = 0u64;
-        let mut current: Option<Extent> = None;
-        for &ext in self.scratch.as_slice() {
-            match &mut current {
-                Some(cur) if ext.base <= cur.last => {
-                    if ext.last > cur.last {
-                        cur.last = ext.last;
-                    }
-                }
-                Some(cur) => {
-                    total =
-                        total.saturating_add(cur.last.saturating_sub(cur.base).saturating_add(1));
-                    *cur = ext;
-                }
-                None => current = Some(ext),
-            }
-        }
-        if let Some(cur) = current {
-            total = total.saturating_add(cur.last.saturating_sub(cur.base).saturating_add(1));
+        for &ext in &self.scratch.as_slice()[..count] {
+            total = total.saturating_add(ext.last.saturating_sub(ext.base).saturating_add(1));
         }
         Ok(total)
     }
     /// Returns `(allocated_bytes, largest_free_bytes)` within `region` on `gpu` in
     /// O(N log N) using `self.scratch`, merging duplicate/overlapping physical ranges
-    /// so duped or IPC-aliased handles are counted once.
+    /// across live handles and in-flight FD export pins so duped or IPC-aliased handles
+    /// are counted once.
     pub fn video_heap_stats(&mut self, gpu: u32, region: Extent) -> Result<(u64, u64), NvStatus> {
         if region.base > region.last {
             return Ok((0, 0));
         }
-        self.scratch.clear();
-        for object in self.objects.iter().flatten() {
-            if let Backing::Video { offset, bytes, .. } = object.backing {
-                if object.gpu == gpu && bytes != 0 {
-                    let ext = Extent {
-                        base: offset,
-                        last: offset.saturating_add(bytes - 1),
-                    };
-                    if !self.scratch.try_push(ext) {
-                        return Err(status::INSUFFICIENT_RESOURCES);
-                    }
-                }
-            }
-        }
-        sort_extents_by_base(self.scratch.as_mut_slice());
+        let count = self.collect_video_extents(gpu)?;
         let mut cursor = region.base;
         let mut used = 0u64;
         let mut largest_free = 0u64;
         let mut exhausted = false;
-        for &ext in self.scratch.as_slice() {
+        for &ext in &self.scratch.as_slice()[..count] {
             if ext.last < cursor {
                 continue;
             }
@@ -2119,6 +2112,69 @@ mod tests {
             table.video_heap_stats(7, region),
             Ok((0x2400_0000, 0x0c00_0000))
         );
+    }
+
+    #[test]
+    fn export_pins_reserve_vram_in_alloc_and_stats() {
+        let mut table: Table = Table::new();
+        let region = Extent {
+            base: 0x0,
+            last: 0x00ff_ffff, // 16 MiB
+        };
+        let vid_region = VideoRegion {
+            base: region.base,
+            last: region.last,
+        };
+        let backing = Backing::Video {
+            offset: 0x0,
+            bytes: 0x0040_0000, // 4 MiB at start
+            page: PAGE_2M,
+            pte_kind: 0,
+        };
+        table
+            .insert(Object {
+                client: 1,
+                handle: 1,
+                gpu: 7,
+                size: 0x0040_0000,
+                backing,
+                p2p: 0,
+                duped: false,
+            })
+            .unwrap();
+        assert!(table.pin_export(7, backing));
+
+        // While both the source handle and export pin are live, count the 4 MiB once.
+        assert_eq!(table.video_allocated_bytes(7), Ok(0x0040_0000));
+        assert_eq!(
+            table.video_heap_stats(7, region),
+            Ok((0x0040_0000, 0x00c0_0000))
+        );
+
+        // Free the source handle before a peer imports the FD: the export pin must keep
+        // the 4 MiB reserved against stats AND new video_alloc requests.
+        assert!(table.remove(1, 1).is_some());
+        assert!(table.has_backing_ref(7, backing));
+        assert_eq!(table.video_allocated_bytes(7), Ok(0x0040_0000));
+        assert_eq!(
+            table.video_heap_stats(7, region),
+            Ok((0x0040_0000, 0x00c0_0000))
+        );
+
+        let mut block = [0u8; PARAMS];
+        put(&mut block, 0, 0xc1d0_0001);
+        put(&mut block, 8, 0x1_c101);
+        put(&mut block, 24, 0x1800_0000);
+        put_quad(&mut block, 64, 0x0020_0000);
+        put_quad(&mut block, 72, 0x0020_0000);
+        let granted = table.video_alloc(7, &mut block, &vid_region).unwrap();
+        assert_eq!(granted.offset, 0x0040_0000);
+
+        // Once the export pin is released, the 4 MiB range becomes free again.
+        table.unpin_export(7, backing);
+        assert!(!table.has_backing_ref(7, backing));
+        assert_eq!(table.video_allocated_bytes(7), Ok(0));
+        assert_eq!(table.video_heap_stats(7, region), Ok((0, 0x0100_0000)));
     }
 
     #[test]

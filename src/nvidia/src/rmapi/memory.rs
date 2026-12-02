@@ -1603,19 +1603,18 @@ impl<A: RmAlloc> Table<A> {
             }
         }
     }
-    /// Total bytes of video memory currently allocated on `gpu` (deduplicating duped/imported aliases).
+    /// Total distinct bytes of video memory currently allocated on `gpu`
+    /// (counting each physical `(offset, bytes)` range once even when duped/IPC-aliased).
     pub fn video_allocated_bytes(&self, gpu: u32) -> u64 {
         let mut total = 0u64;
         for (i, slot) in self.objects.iter().enumerate() {
-            let Some(object) = slot else {
+            let Some(object) = slot else { continue };
+            if object.gpu != gpu {
                 continue;
-            };
+            }
             let Backing::Video { offset, bytes, .. } = object.backing else {
                 continue;
             };
-            if object.gpu != gpu || bytes == 0 {
-                continue;
-            }
             let seen_earlier = self.objects.iter().take(i).flatten().any(|prev| {
                 prev.gpu == gpu
                     && matches!(
@@ -1847,6 +1846,83 @@ mod tests {
                 kernel_mapped: false,
             }
         ));
+    }
+
+    #[test]
+    fn video_allocated_bytes_counts_aliased_ranges_once() {
+        let backing_a = Backing::Video {
+            offset: 0x1000_0000,
+            bytes: 0x0400_0000,
+            page: PAGE_4K,
+            pte_kind: 0,
+        };
+        let backing_b = Backing::Video {
+            offset: 0x2000_0000,
+            bytes: 0x0100_0000,
+            page: PAGE_4K,
+            pte_kind: 0,
+        };
+        let mut table: Table = Table::new();
+        table
+            .insert(Object {
+                client: 1,
+                handle: 10,
+                gpu: 7,
+                size: 0x0400_0000,
+                backing: backing_a,
+                p2p: 0,
+                duped: false,
+            })
+            .unwrap();
+        // Duped/IPC alias pointing at the same physical range on the same GPU.
+        table
+            .insert(Object {
+                client: 2,
+                handle: 20,
+                gpu: 7,
+                size: 0x0400_0000,
+                backing: backing_a,
+                p2p: 0,
+                duped: true,
+            })
+            .unwrap();
+        // Distinct range on the same GPU, plus a range on another GPU.
+        table
+            .insert(Object {
+                client: 1,
+                handle: 11,
+                gpu: 7,
+                size: 0x0100_0000,
+                backing: backing_b,
+                p2p: 0,
+                duped: false,
+            })
+            .unwrap();
+        table
+            .insert(Object {
+                client: 3,
+                handle: 30,
+                gpu: 8,
+                size: 0x0400_0000,
+                backing: backing_a,
+                p2p: 0,
+                duped: false,
+            })
+            .unwrap();
+
+        assert_eq!(table.video_allocated_bytes(7), 0x0500_0000);
+        assert_eq!(table.video_allocated_bytes(8), 0x0400_0000);
+
+        // Freeing the original while the alias remains still counts backing_a once.
+        table.remove(1, 10).unwrap();
+        assert_eq!(table.video_allocated_bytes(7), 0x0500_0000);
+
+        // Freeing the alias drops backing_a; only backing_b remains on GPU 7.
+        table.remove(2, 20).unwrap();
+        assert_eq!(table.video_allocated_bytes(7), 0x0100_0000);
+
+        table.remove(1, 11).unwrap();
+        assert_eq!(table.video_allocated_bytes(7), 0);
     }
 
     #[test]

@@ -521,15 +521,15 @@ pub(crate) fn pre(
         objs::kernel_view(g, cmd, params);
     } else if cmd == 0x2080_1303 && params.len() >= 4 {
         // NV2080_CTRL_CMD_FB_GET_INFO_V2: client VRAM lives in the kernel-side heap
-        // (`subdeviceCtrlCmdFbGetInfoV2_IMPL` 0x273ea0 / 0x274748 / 0x273b88), so HEAP_SIZE (0x09),
-        // HEAP_FREE (0x16), and HEAP_LARGEST_FREE (0x1e) must come from `Node`'s VRAM allocator.
+        // (`subdeviceCtrlCmdFbGetInfoV2_IMPL` 0x273ea0 / 0x274748), so HEAP_SIZE (0x09)
+        // and HEAP_FREE (0x16) must come from `Node`'s VRAM allocator.
         patch_fb_info_v2_heap(g, node, m.gpu, params);
     }
     wr(top, 28, 0);
     Some(0)
 }
 
-/// Overrides client-VRAM heap indices (`HEAP_SIZE`, `HEAP_FREE`, `HEAP_LARGEST_FREE`) in a
+/// Overrides client-VRAM heap indices (`HEAP_SIZE` 0x09, `HEAP_FREE` 0x16) in a
 /// `0x2080_1303` (`NV2080_CTRL_CMD_FB_GET_INFO_V2`) reply using the kernel-side client heap
 /// `[heap_base, client_last]` and `Node`'s live video-memory accounting (matching
 /// `subdeviceCtrlCmdFbGetInfoV2_IMPL` and `NVOS32_FUNCTION_INFO`).
@@ -551,7 +551,7 @@ fn patch_fb_info_v2_heap(g: &Ga10xGpu, node: &Node, gpu_id: u32, params: &mut [u
     for i in 0..count {
         match rd(params, 4 + i * 8) {
             0x09 => wr(params, 8 + i * 8, total_kib),
-            0x16 | 0x1e => wr(params, 8 + i * 8, free_kib),
+            0x16 => wr(params, 8 + i * 8, free_kib),
             _ => {}
         }
     }

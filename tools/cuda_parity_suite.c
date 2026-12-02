@@ -1031,6 +1031,7 @@ int main(int argc, char **argv) {
     uint32_t cublas_batched_digest = 0;
     int cublas_ok = 0;
     void *cublas = dlopen("libcublas.so.11", RTLD_NOW);
+    if (!cublas) cublas = dlopen("libcublas.so.12", RTLD_NOW);
     if (cublas) {
         typedef void *cublasHandle_t;
         int (*cublasCreate)(cublasHandle_t *) = must_sym(cublas, "cublasCreate_v2");
@@ -1169,6 +1170,7 @@ int main(int argc, char **argv) {
     int cufft_ok = 0;
     int cufft2d_ok = 0;
     void *cufft = dlopen("libcufft.so.10", RTLD_NOW);
+    if (!cufft) cufft = dlopen("libcufft.so.11", RTLD_NOW);
     if (cufft) {
         typedef int cufftHandle;
         int (*cufftPlan1d)(cufftHandle *, int, int, int) = must_sym(cufft, "cufftPlan1d");
@@ -1291,6 +1293,7 @@ int main(int argc, char **argv) {
     uint32_t cublaslt_digest = 0;
     int cublaslt_ok = 0;
     void *cublaslt = dlopen("libcublasLt.so.11", RTLD_NOW);
+    if (!cublaslt) cublaslt = dlopen("libcublasLt.so.12", RTLD_NOW);
     if (cublaslt) {
         typedef void *cublasLtHandle_t;
         typedef void *cublasLtMatmulDesc_t;
@@ -1750,6 +1753,7 @@ int main(int argc, char **argv) {
     int nvrtc_ok = 0;
     uint32_t nvrtc_digest = 0;
     void *nvrtc = dlopen("libnvrtc.so.11.2", RTLD_NOW);
+    if (!nvrtc) nvrtc = dlopen("libnvrtc.so.12", RTLD_NOW);
     if (nvrtc) {
         typedef void *nvrtcProgram;
         int (*nvrtcCreateProgram)(nvrtcProgram *, const char *, const char *, int, const char *const *, const char *const *) =
@@ -1807,6 +1811,7 @@ int main(int argc, char **argv) {
     int cusparse_ok = 0;
     uint32_t cusparse_digest = 0;
     void *cusparse = dlopen("libcusparse.so.11", RTLD_NOW);
+    if (!cusparse) cusparse = dlopen("libcusparse.so.12", RTLD_NOW);
     if (cusparse) {
         typedef void *cusparseHandle_t;
         typedef void *cusparseSpMatDescr_t;

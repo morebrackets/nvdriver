@@ -318,6 +318,7 @@ fn validate(cmd: u32, params_len: usize) -> Result<(), u32> {
 /// kernel side's own. `Some(ioctl result)` when handled.
 #[inline(never)]
 pub(crate) fn pre(
+    node: &Node,
     owner: u64,
     escape: u32,
     top: &mut [u8],
@@ -518,9 +519,42 @@ pub(crate) fn pre(
     if cmd == 0x2080_0170 || cmd == 0x2080_2a0a {
         // answers NVIDIA's kernel side shapes from GSP-RM's (the engines it exposes, CE roles)
         objs::kernel_view(g, cmd, params);
+    } else if cmd == 0x2080_1303 && params.len() >= 4 {
+        // NV2080_CTRL_CMD_FB_GET_INFO_V2: client VRAM lives in the kernel-side heap
+        // (`subdeviceCtrlCmdFbGetInfoV2_IMPL` 0x273ea0 / 0x274748 / 0x273b88), so HEAP_SIZE (0x09),
+        // HEAP_FREE (0x16), and HEAP_LARGEST_FREE (0x1e) must come from `Node`'s VRAM allocator.
+        patch_fb_info_v2_heap(g, node, m.gpu, params);
     }
     wr(top, 28, 0);
     Some(0)
+}
+
+/// Overrides client-VRAM heap indices (`HEAP_SIZE`, `HEAP_FREE`, `HEAP_LARGEST_FREE`) in a
+/// `0x2080_1303` (`NV2080_CTRL_CMD_FB_GET_INFO_V2`) reply using the kernel-side client heap
+/// `[heap_base, client_last]` and `Node`'s live video-memory accounting (matching
+/// `subdeviceCtrlCmdFbGetInfoV2_IMPL` and `NVOS32_FUNCTION_INFO`).
+#[inline(never)]
+fn patch_fb_info_v2_heap(g: &Ga10xGpu, node: &Node, gpu_id: u32, params: &mut [u8]) {
+    let count = (rd(params, 0) as usize).min(128);
+    if params.len() < 4 + count * 8 {
+        return;
+    }
+    let total = g
+        .mem
+        .client_last
+        .saturating_sub(g.mem.info.heap_base)
+        .saturating_add(1);
+    let used = node.classes.memory.video_allocated_bytes(gpu_id);
+    let free = total.saturating_sub(used);
+    let total_kib = (total >> 10).min(u64::from(u32::MAX)) as u32;
+    let free_kib = (free >> 10).min(u64::from(u32::MAX)) as u32;
+    for i in 0..count {
+        match rd(params, 4 + i * 8) {
+            0x09 => wr(params, 8 + i * 8, total_kib),
+            0x16 | 0x1e => wr(params, 8 + i * 8, free_kib),
+            _ => {}
+        }
+    }
 }
 
 /// After a successful native execution: device / subdevice allocations and frees mirrored into GSP-RM, and the

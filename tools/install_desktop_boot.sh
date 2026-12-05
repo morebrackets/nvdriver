@@ -240,16 +240,24 @@ grub-set-default 0
 
 echo "=== 6. Verifying GRUB menu entries (entry 0 must remain stock Ubuntu) ==="
 grep -E "^menuentry " /boot/grub/grub.cfg | nl -v 0
+fw_file_exists() {
+    local base="$1"
+    [ -r "${base}" ] || [ -r "${base}.zst" ] || [ -r "${base}.xz" ] || [ -r "${base}.gz" ]
+}
 if [ -r "/sys/bus/pci/devices/${PCI_BDF}/device" ]; then
     PCI_DEV_HEX="$(cat "/sys/bus/pci/devices/${PCI_BDF}/device" 2>/dev/null || echo 0)"
     PCI_DEV_NUM=$((PCI_DEV_HEX))
     if [ "${PCI_DEV_NUM}" -ge $((0x2680)) ] && [ "${PCI_DEV_NUM}" -le $((0x28ff)) ]; then
         MISSING_ADA_FW=""
-        for fw in bootloader-580.bin booter_load-580.bin booter_unload-580.bin scrubber-580.bin; do
-            if [ ! -r "/lib/firmware/nvidia/ad102/gsp/${fw}" ]; then
+        for fw in bootloader-580.bin booter_load-580.bin booter_unload-580.bin; do
+            if ! fw_file_exists "/lib/firmware/nvidia/ad102/gsp/${fw}"; then
                 MISSING_ADA_FW="${MISSING_ADA_FW} ${fw}"
             fi
         done
+        if ! fw_file_exists "/lib/firmware/nvidia/ad102/gsp/scrubber-580.bin" && \
+           ! fw_file_exists "/lib/firmware/nvidia/ad102/sec2/scrubber-580.bin"; then
+            MISSING_ADA_FW="${MISSING_ADA_FW} scrubber-580.bin"
+        fi
         if [ -n "${MISSING_ADA_FW}" ]; then
             RM_OBJ_HINT="$(find /usr/src -maxdepth 3 -path '/usr/src/nvidia-580*/nvidia/nv-kernel.o_binary' 2>/dev/null | head -n 1 || true)"
             [ -n "${RM_OBJ_HINT}" ] || RM_OBJ_HINT="/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary"

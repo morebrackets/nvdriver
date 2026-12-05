@@ -3979,6 +3979,29 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 if u32::from(index) + u32::from(num_objects) > u32::from(fd_max) {
                     return status::OUT_OF_RANGE;
                 }
+                // Pre-validate the target device and every slot's GPU ownership before installing
+                // any handle so a mixed-GPU batch rejects atomically without partial imports.
+                let st = self.ensure_server_device(caller, request.client, h_parent);
+                if st != status::OK {
+                    return st;
+                }
+                let dst_gpu_id = self
+                    .classes
+                    .find(request.client, h_parent)
+                    .map_or(0, |d| d.gpu_id);
+                let mut check_i = 0u16;
+                while check_i < num_objects {
+                    if let Some(exp_slot) = self.exports.find_slot(fd_owner, index + check_i) {
+                        if let Some(exp) = self.exports.slots[exp_slot] {
+                            if let Some(mem) = exp.mem {
+                                if dst_gpu_id != 0 && mem.gpu != 0 && dst_gpu_id != mem.gpu {
+                                    return status::INVALID_PARAMETER;
+                                }
+                            }
+                        }
+                    }
+                    check_i += 1;
+                }
                 let mut i = 0u16;
                 while i < num_objects {
                     let slot_idx = index + i;

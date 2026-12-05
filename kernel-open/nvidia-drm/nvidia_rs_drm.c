@@ -2915,8 +2915,20 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 		goto err_cleanup;
 	}
 	if (nv_dev->kms_dev) {
-		(void)nv_kms.query_connectors(nv_dev->kms_dev, conns,
-					      NV_RS_KMS_MAX_CONNECTORS, &conn_count);
+		u32 attempt;
+
+		ret = -EIO;
+		for (attempt = 0; attempt < 3; attempt++) {
+			ret = nv_kms.query_connectors(nv_dev->kms_dev, conns,
+						      NV_RS_KMS_MAX_CONNECTORS, &conn_count);
+			if (ret == 0)
+				break;
+			usleep_range(5000, 10000);
+		}
+		if (ret) {
+			kfree(conns);
+			goto err_cleanup;
+		}
 	}
 	if (conn_count > NV_RS_KMS_MAX_CONNECTORS)
 		conn_count = NV_RS_KMS_MAX_CONNECTORS;

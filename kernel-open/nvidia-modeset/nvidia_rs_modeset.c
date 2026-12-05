@@ -658,6 +658,7 @@ struct nv_rs_kms_device {
 	bool rm_disp_ready;
 	bool hw_channels_ready;
 	bool has_physical_connectors;
+	bool connector_probe_ok;
 	struct nv_rs_kms_gpu_caps caps;
 	void __iomem *disp_bar0;
 	struct nv_rs_modeset_dma_buf core_pb;
@@ -878,6 +879,7 @@ static void kms_vblank_irq_trampoline(unsigned long user_data, u32 head)
 		return;
 	atomic_set(&dev->heads[head].hw_vblank_seen, 1);
 	atomic64_inc(&dev->heads[head].hw_vblank_seq);
+	smp_mb__after_atomic();
 	if ((atomic_read(&dev->heads[head].vblank_enabled) ||
 	     atomic_read(&dev->heads[head].vblank_waiters_count) > 0) &&
 	    nv_rs_kms_wq)
@@ -1563,8 +1565,10 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 		count++;
 	}
 
-	if (!dev->rm_disp_ready || probe_ok)
+	if (!dev->rm_disp_ready || probe_ok) {
 		dev->has_physical_connectors = (count > 0);
+		dev->connector_probe_ok = true;
+	}
 
 	if (dev->rm_disp_ready && !probe_ok) {
 		*out_count = 0;
@@ -2609,6 +2613,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	u64 cur_addr;
 	bool needs_modeset, cursor_changed, will_flip;
 
+	if (dev->rm_disp_ready && !dev->connector_probe_ok && !dev->has_physical_connectors)
+		return -EIO;
 	if (!dev->hw_channels_ready || !dev->disp_bar0 || !dev->has_physical_connectors)
 		return 0;
 	if (head >= NV_RS_KMS_MAX_HEADS || !dev->core_pb.cpu_va)
@@ -3407,6 +3413,7 @@ struct nv_rs_kms_free_device_req {
 struct nv_rs_kms_device_slot {
 	bool in_use;
 	bool has_ownership;
+	bool conns_valid;
 	u32 handle;
 	u32 rm_device_id;
 	u32 mig_device;
@@ -3592,6 +3599,7 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 	struct nv_rs_kms_device *kms_dev = NULL;
 	struct nv_rs_kms_connector_info *conns = NULL;
 	u32 num_conns = 0;
+	bool conns_valid = false;
 	u32 num_heads = 0;
 	u32 num_disps = 0;
 	size_t reply_len;
@@ -3618,7 +3626,9 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 
 	kms_dev = kms_open_for_rm_device(req.rm_device_id);
 	if (kms_dev) {
-		(void)kms_query_connectors(kms_dev, conns, NV_RS_KMS_MAX_CONNECTORS, &num_conns);
+		if (kms_query_connectors(kms_dev, conns, NV_RS_KMS_MAX_CONNECTORS,
+					 &num_conns) == 0)
+			conns_valid = true;
 		if (kms_dev->caps.display_present || num_conns > 0) {
 			num_heads = kms_dev->num_heads ? kms_dev->num_heads : 1u;
 			if (num_heads > NV_RS_KMS_MAX_HEADS)
@@ -3647,6 +3657,7 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 		handle = f->next_handle++;
 	slot->in_use = true;
 	slot->has_ownership = false;
+	slot->conns_valid = conns_valid;
 	slot->handle = handle;
 	slot->rm_device_id = req.rm_device_id;
 	slot->mig_device = req.mig_device;
@@ -3681,6 +3692,7 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 			nv_rs_modeset_release_owner_locked(f, handle, false);
 			slot->in_use = false;
 			slot->has_ownership = false;
+			slot->conns_valid = false;
 			slot->handle = 0;
 		}
 		mutex_unlock(&f->lock);
@@ -3703,6 +3715,7 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 			nv_rs_modeset_release_owner_locked(f, handle, false);
 			slot->in_use = false;
 			slot->has_ownership = false;
+			slot->conns_valid = false;
 			slot->handle = 0;
 		}
 		mutex_unlock(&f->lock);
@@ -3743,6 +3756,7 @@ static long nv_rs_modeset_free_device(struct nv_rs_modeset_file *f,
 			f->devices[i].kms_dev = NULL;
 			f->devices[i].in_use = false;
 			f->devices[i].has_ownership = false;
+			f->devices[i].conns_valid = false;
 			f->devices[i].handle = 0;
 			f->devices[i].rm_device_id = 0;
 			f->devices[i].mig_device = 0;
@@ -4145,15 +4159,23 @@ static long nv_rs_modeset_query_disp(struct nv_rs_modeset_file *f,
 		if (dev) {
 			if (qrc == 0) {
 				dev->num_conns = num_conns;
+				dev->conns_valid = true;
 				if (num_conns > 0)
 					memcpy(dev->conns, conns, num_conns * sizeof(*conns));
-			} else if (dev->num_conns > 0) {
-				/* Keep previously cached connectors on transient RM probe failure. */
+			} else if (dev->conns_valid) {
+				/* Keep previously cached connectors (including a confirmed empty
+				 * result) on transient RM probe failure. */
 				num_conns = dev->num_conns;
-				memcpy(conns, dev->conns, num_conns * sizeof(*conns));
+				if (num_conns > 0)
+					memcpy(conns, dev->conns, num_conns * sizeof(*conns));
+				qrc = 0;
 			}
 		}
 		mutex_unlock(&f->lock);
+		if (qrc != 0) {
+			kfree(conns);
+			return qrc;
+		}
 	}
 
 	memset(reply, 0, sizeof(reply));
@@ -5200,6 +5222,7 @@ static long nv_rs_modeset_notify_vblank(struct nv_rs_modeset_file *f,
 		list_add_tail(&waiter->link, &hs->vblank_waiters);
 		spin_lock_irqsave(&hs->vblank_work_lock, flags);
 		atomic_inc(&hs->vblank_waiters_count);
+		smp_mb__after_atomic();
 		/* On physical displays, real HW vblank IRQs wake vblank_work via kms_vblank_irq_trampoline;
 		 * re-check hw_vblank_seq after publishing the waiter so an IRQ racing between arm_seq
 		 * and vblank_waiters_count still delivers promptly. */
@@ -5537,7 +5560,7 @@ static bool nv_rs_modeset_check_mode_validation(const u8 *mv,
 		return false;
 	if (h_num > 0u) {
 		u64 pclk_hz = (u64)mt->pixel_clock_khz * 1000ULL;
-		u32 hsync_hz = (u32)div_u64(pclk_hz, mt->htotal);
+		u64 hsync_hz = div_u64(pclk_hz, mt->htotal);
 		bool in_range = false;
 
 		for (i = 0; i < h_num; i++) {
@@ -5545,7 +5568,7 @@ static bool nv_rs_modeset_check_mode_validation(const u8 *mv,
 
 			memcpy(&hi, mv + 16u + 8u + i * 8u, 4);
 			memcpy(&lo, mv + 16u + 8u + i * 8u + 4u, 4);
-			if (hsync_hz >= lo && hsync_hz <= hi) {
+			if (hsync_hz >= (u64)lo && hsync_hz <= (u64)hi) {
 				in_range = true;
 				break;
 			}
@@ -5561,18 +5584,18 @@ static bool nv_rs_modeset_check_mode_validation(const u8 *mv,
 	if (v_num > 0u) {
 		u64 denom = (u64)mt->htotal * (u64)mt->vtotal;
 		u64 num = (u64)mt->pixel_clock_khz * 1000000ULL;
-		u32 vrefresh_mhz;
+		u64 vrefresh_mhz;
 		bool in_range = false;
 
 		if (mt->flags & 0x10u) /* interlaced: two fields per frame */
 			num *= 2ULL;
-		vrefresh_mhz = (u32)div64_u64(num + denom / 2ULL, denom);
+		vrefresh_mhz = div64_u64(num + denom / 2ULL, denom);
 		for (i = 0; i < v_num; i++) {
 			u32 hi = 0, lo = 0;
 
 			memcpy(&hi, mv + 88u + 8u + i * 8u, 4);
 			memcpy(&lo, mv + 88u + 8u + i * 8u + 4u, 4);
-			if (vrefresh_mhz >= lo && vrefresh_mhz <= hi) {
+			if (vrefresh_mhz >= (u64)lo && vrefresh_mhz <= (u64)hi) {
 				in_range = true;
 				break;
 			}

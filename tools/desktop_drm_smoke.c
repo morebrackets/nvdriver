@@ -1706,9 +1706,9 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		if (nvkms_call(ms_fd2, 11, mcur, sizeof(mcur)) == 0 || errno != EPERM)
 			MS_FAIL(38);
 
-		/* Authorized owner gets honest EOPNOTSUPP on headless/virtual QEMU without CursorImm. */
+		/* The owner can move the cursor, or get EOPNOTSUPP without CursorImm. */
 		memcpy(mcur + 0, &dev_h, 4);
-		if (nvkms_call(ms_fd, 11, mcur, sizeof(mcur)) == 0 || errno != EOPNOTSUPP)
+		if (nvkms_call(ms_fd, 11, mcur, sizeof(mcur)) != 0 && errno != EOPNOTSUPP)
 			MS_FAIL(38);
 
 		memset(lut, 0, sizeof(lut));

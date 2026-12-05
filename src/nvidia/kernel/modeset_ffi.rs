@@ -2628,6 +2628,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_perm_acquire(
     grant_file_id: u64,
     out_perm_type: *mut u32,
     out_payload: *mut u8,
+    out_pending_token: *mut u64,
 ) -> i32 {
     if out_payload.is_null() {
         return nv_rs_core::nvkms::EINVAL;
@@ -2642,9 +2643,12 @@ pub unsafe extern "C" fn nv_rs_nvkms_perm_acquire(
         grant_file_id,
         out_pay,
     ) {
-        Ok(pt) => {
+        Ok((pt, tok)) => {
             if !out_perm_type.is_null() {
                 unsafe { *out_perm_type = pt };
+            }
+            if !out_pending_token.is_null() {
+                unsafe { *out_pending_token = tok };
             }
             0
         }
@@ -2653,9 +2657,9 @@ pub unsafe extern "C" fn nv_rs_nvkms_perm_acquire(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_nvkms_perm_commit(grant_file_id: u64) {
+pub unsafe extern "C" fn nv_rs_nvkms_perm_commit(grant_file_id: u64, pending_token: u64) {
     let tbl = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_PERMS) };
-    tbl.commit_acquire(grant_file_id);
+    tbl.commit_acquire(grant_file_id, pending_token);
 }
 
 #[unsafe(no_mangle)]
@@ -2663,9 +2667,15 @@ pub unsafe extern "C" fn nv_rs_nvkms_perm_rollback(
     acquirer_file_id: u64,
     acquirer_device_handle: u32,
     grant_file_id: u64,
+    pending_token: u64,
 ) {
     let tbl = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_PERMS) };
-    tbl.rollback_acquire(acquirer_file_id, acquirer_device_handle, grant_file_id);
+    tbl.rollback_acquire(
+        acquirer_file_id,
+        acquirer_device_handle,
+        grant_file_id,
+        pending_token,
+    );
 }
 
 #[unsafe(no_mangle)]
@@ -2835,6 +2845,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_sg_acquire(
     acquirer_rm_device_id: u32,
     grant_file_id: u64,
     out_handle: *mut u32,
+    out_pending_token: *mut u64,
 ) -> i32 {
     let reg = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_SWAP_GROUPS) };
     match reg.acquire(
@@ -2843,9 +2854,12 @@ pub unsafe extern "C" fn nv_rs_nvkms_sg_acquire(
         acquirer_rm_device_id,
         grant_file_id,
     ) {
-        Ok(h) => {
+        Ok((h, tok)) => {
             if !out_handle.is_null() {
                 unsafe { *out_handle = h };
+            }
+            if !out_pending_token.is_null() {
+                unsafe { *out_pending_token = tok };
             }
             0
         }
@@ -2854,9 +2868,9 @@ pub unsafe extern "C" fn nv_rs_nvkms_sg_acquire(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_nvkms_sg_commit(grant_file_id: u64) {
+pub unsafe extern "C" fn nv_rs_nvkms_sg_commit(grant_file_id: u64, pending_token: u64) {
     let reg = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_SWAP_GROUPS) };
-    reg.commit_acquire(grant_file_id);
+    reg.commit_acquire(grant_file_id, pending_token);
 }
 
 #[unsafe(no_mangle)]
@@ -2865,9 +2879,16 @@ pub unsafe extern "C" fn nv_rs_nvkms_sg_rollback(
     acquirer_file_id: u64,
     device_handle: u32,
     handle: u32,
+    pending_token: u64,
 ) {
     let reg = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_SWAP_GROUPS) };
-    reg.rollback_acquire(grant_file_id, acquirer_file_id, device_handle, handle);
+    reg.rollback_acquire(
+        grant_file_id,
+        acquirer_file_id,
+        device_handle,
+        handle,
+        pending_token,
+    );
 }
 
 #[unsafe(no_mangle)]

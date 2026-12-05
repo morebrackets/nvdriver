@@ -76,6 +76,8 @@ struct PermGrantEntry {
     /// True while an `acquire()` has copied out this grant and is waiting for
     /// userspace reply copyout to commit or roll back; keeps the slot reserved.
     pending_commit: bool,
+    /// Unique token binding this reservation to the single in-flight acquire call.
+    pending_token: u64,
     grant_file_id: u64,
     owner_file_id: u64,
     owner_device_handle: u32,
@@ -89,8 +91,10 @@ struct PermAcquireEntry {
     in_use: bool,
     /// True until `commit_acquire` runs after userspace reply copyout succeeds;
     /// keeps tentative authority hidden from `has_permission` and uniquely identifies
-    /// the in-flight acquisition for rollback.
+    /// the in-flight acquisition for commit/rollback.
     pending_commit: bool,
+    /// Unique token matching the reserved grant row for this in-flight acquire call.
+    pending_token: u64,
     acquirer_file_id: u64,
     acquirer_device_handle: u32,
     owner_file_id: u64,
@@ -102,6 +106,7 @@ struct PermAcquireEntry {
 }
 
 pub struct PermissionTable {
+    next_pending_token: u64,
     grants: [PermGrantEntry; MAX_PERM_GRANTS],
     acquires: [PermAcquireEntry; MAX_PERM_ACQUIRES],
 }
@@ -115,9 +120,11 @@ impl Default for PermissionTable {
 impl PermissionTable {
     pub const fn new() -> Self {
         Self {
+            next_pending_token: 1,
             grants: [PermGrantEntry {
                 in_use: false,
                 pending_commit: false,
+                pending_token: 0,
                 grant_file_id: 0,
                 owner_file_id: 0,
                 owner_device_handle: 0,
@@ -128,6 +135,7 @@ impl PermissionTable {
             acquires: [PermAcquireEntry {
                 in_use: false,
                 pending_commit: false,
+                pending_token: 0,
                 acquirer_file_id: 0,
                 acquirer_device_handle: 0,
                 owner_file_id: 0,
@@ -138,6 +146,15 @@ impl PermissionTable {
                 payload: [0u8; PERM_PAYLOAD_BYTES],
             }; MAX_PERM_ACQUIRES],
         }
+    }
+
+    fn alloc_pending_token(&mut self) -> u64 {
+        let tok = self.next_pending_token;
+        self.next_pending_token = self.next_pending_token.wrapping_add(1);
+        if self.next_pending_token == 0 {
+            self.next_pending_token = 1;
+        }
+        tok
     }
 
     pub fn grant(
@@ -173,6 +190,7 @@ impl PermissionTable {
         let g = &mut self.grants[idx];
         g.in_use = true;
         g.pending_commit = false;
+        g.pending_token = 0;
         g.grant_file_id = grant_file_id;
         g.owner_file_id = owner_file_id;
         g.owner_device_handle = owner_device_handle;
@@ -201,7 +219,7 @@ impl PermissionTable {
         acquirer_rm_device_id: u32,
         grant_file_id: u64,
         out_payload: &mut [u8; PERM_PAYLOAD_BYTES],
-    ) -> Result<u32, i32> {
+    ) -> Result<(u32, u64), i32> {
         if acquirer_file_id == 0 || acquirer_device_handle == 0 || grant_file_id == 0 {
             return Err(EINVAL);
         }
@@ -224,10 +242,12 @@ impl PermissionTable {
             }
         }
         let ai = free_idx.ok_or(ENOSPC)?;
+        let tok = self.alloc_pending_token();
         let g = &mut self.grants[gi];
         let a = &mut self.acquires[ai];
         a.in_use = true;
         a.pending_commit = true;
+        a.pending_token = tok;
         a.acquirer_file_id = acquirer_file_id;
         a.acquirer_device_handle = acquirer_device_handle;
         a.owner_file_id = g.owner_file_id;
@@ -239,51 +259,71 @@ impl PermissionTable {
         copy_payload(out_payload, &g.payload);
         // Reserve the grant slot until reply copyout commits or rolls back.
         g.pending_commit = true;
-        Ok(g.perm_type)
+        g.pending_token = tok;
+        Ok((g.perm_type, tok))
     }
 
-    /// Finalizes `ACQUIRE_PERMISSIONS` after reply copyout succeeds: publishes the
-    /// tentative acquired permission row and releases the reserved one-shot grant slot.
-    pub fn commit_acquire(&mut self, grant_file_id: u64) {
+    /// Finalizes `ACQUIRE_PERMISSIONS` after reply copyout succeeds: publishes ONLY the
+    /// tentative acquired permission row matching `(grant_file_id, pending_token)` and
+    /// releases its reserved one-shot grant slot.
+    pub fn commit_acquire(&mut self, grant_file_id: u64, pending_token: u64) {
         for a in &mut self.acquires {
-            if a.in_use && a.pending_commit && a.grant_file_id == grant_file_id {
+            if a.in_use
+                && a.pending_commit
+                && a.grant_file_id == grant_file_id
+                && a.pending_token == pending_token
+            {
                 a.pending_commit = false;
+                a.pending_token = 0;
                 break;
             }
         }
         for g in &mut self.grants {
-            if g.in_use && g.pending_commit && g.grant_file_id == grant_file_id {
+            if g.in_use
+                && g.pending_commit
+                && g.grant_file_id == grant_file_id
+                && g.pending_token == pending_token
+            {
                 g.in_use = false;
                 g.pending_commit = false;
+                g.pending_token = 0;
                 break;
             }
         }
     }
 
     /// Transactional rollback for `ACQUIRE_PERMISSIONS` if reply copyout faults:
-    /// removes ONLY the tentative acquired row and un-reserves the grant slot if it
-    /// is still live (never touching earlier committed rows or restoring revoked rights).
+    /// removes ONLY the tentative acquired row matching `pending_token` and un-reserves
+    /// ONLY its matching grant slot (never touching newer acquisitions or revoked rights).
     pub fn rollback_acquire(
         &mut self,
         acquirer_file_id: u64,
         acquirer_device_handle: u32,
         grant_file_id: u64,
+        pending_token: u64,
     ) {
         for a in &mut self.acquires {
             if a.in_use
                 && a.pending_commit
+                && a.pending_token == pending_token
                 && a.acquirer_file_id == acquirer_file_id
                 && a.acquirer_device_handle == acquirer_device_handle
                 && a.grant_file_id == grant_file_id
             {
                 a.in_use = false;
                 a.pending_commit = false;
+                a.pending_token = 0;
                 break;
             }
         }
         for g in &mut self.grants {
-            if g.in_use && g.pending_commit && g.grant_file_id == grant_file_id {
+            if g.in_use
+                && g.pending_commit
+                && g.grant_file_id == grant_file_id
+                && g.pending_token == pending_token
+            {
                 g.pending_commit = false;
+                g.pending_token = 0;
                 break;
             }
         }
@@ -564,6 +604,7 @@ struct SwapGroupEntry {
 struct SwapGroupGrantEntry {
     in_use: bool,
     pending_commit: bool,
+    pending_token: u64,
     grant_file_id: u64,
     group_id: u32,
 }
@@ -571,6 +612,7 @@ struct SwapGroupGrantEntry {
 #[derive(Debug, Clone, Copy, Default)]
 struct SwapGroupAcquireEntry {
     in_use: bool,
+    pending_token: u64,
     acquirer_file_id: u64,
     acquirer_device_handle: u32,
     acquirer_handle: u32,
@@ -590,6 +632,7 @@ struct SwapGroupMemberEntry {
 pub struct SwapGroupRegistry {
     next_id: u32,
     next_handle: u32,
+    next_pending_token: u64,
     groups: [SwapGroupEntry; MAX_SWAP_GROUPS],
     grants: [SwapGroupGrantEntry; MAX_SWAP_GROUP_GRANTS],
     acquires: [SwapGroupAcquireEntry; MAX_SWAP_GROUP_ACQUIRES],
@@ -607,6 +650,7 @@ impl SwapGroupRegistry {
         Self {
             next_id: 1,
             next_handle: 1,
+            next_pending_token: 1,
             groups: [SwapGroupEntry {
                 in_use: false,
                 group_id: 0,
@@ -620,11 +664,13 @@ impl SwapGroupRegistry {
             grants: [SwapGroupGrantEntry {
                 in_use: false,
                 pending_commit: false,
+                pending_token: 0,
                 grant_file_id: 0,
                 group_id: 0,
             }; MAX_SWAP_GROUP_GRANTS],
             acquires: [SwapGroupAcquireEntry {
                 in_use: false,
+                pending_token: 0,
                 acquirer_file_id: 0,
                 acquirer_device_handle: 0,
                 acquirer_handle: 0,
@@ -639,6 +685,15 @@ impl SwapGroupRegistry {
                 member_id: 0,
             }; MAX_SWAP_GROUP_MEMBERS],
         }
+    }
+
+    fn alloc_pending_token(&mut self) -> u64 {
+        let tok = self.next_pending_token;
+        self.next_pending_token = self.next_pending_token.wrapping_add(1);
+        if self.next_pending_token == 0 {
+            self.next_pending_token = 1;
+        }
+        tok
     }
 
     fn alloc_handle(&mut self) -> u32 {
@@ -794,6 +849,7 @@ impl SwapGroupRegistry {
         self.grants[idx] = SwapGroupGrantEntry {
             in_use: true,
             pending_commit: false,
+            pending_token: 0,
             grant_file_id,
             group_id: gid,
         };
@@ -819,7 +875,7 @@ impl SwapGroupRegistry {
         acquirer_device_handle: u32,
         acquirer_rm_device_id: u32,
         grant_file_id: u64,
-    ) -> Result<u32, i32> {
+    ) -> Result<(u32, u64), i32> {
         if acquirer_file_id == 0 || acquirer_device_handle == 0 || grant_file_id == 0 {
             return Err(EINVAL);
         }
@@ -851,8 +907,10 @@ impl SwapGroupRegistry {
         }
         let ai = free_idx.ok_or(ENOSPC)?;
         let handle = self.alloc_handle();
+        let tok = self.alloc_pending_token();
         self.acquires[ai] = SwapGroupAcquireEntry {
             in_use: true,
+            pending_token: tok,
             acquirer_file_id,
             acquirer_device_handle,
             acquirer_handle: handle,
@@ -860,44 +918,62 @@ impl SwapGroupRegistry {
         };
         // Reserve the grant slot until reply copyout commits or rolls back.
         self.grants[gi].pending_commit = true;
-        Ok(handle)
+        self.grants[gi].pending_token = tok;
+        Ok((handle, tok))
     }
 
-    /// Finalizes `ACQUIRE_SWAP_GROUP` after reply copyout succeeds, releasing the reserved
-    /// one-shot grant slot.
-    pub fn commit_acquire(&mut self, grant_file_id: u64) {
+    /// Finalizes `ACQUIRE_SWAP_GROUP` after reply copyout succeeds, releasing ONLY the
+    /// reserved one-shot grant slot matching `(grant_file_id, pending_token)`.
+    pub fn commit_acquire(&mut self, grant_file_id: u64, pending_token: u64) {
+        for ac in &mut self.acquires {
+            if ac.in_use && ac.pending_token == pending_token {
+                ac.pending_token = 0;
+                break;
+            }
+        }
         for gr in &mut self.grants {
-            if gr.in_use && gr.pending_commit && gr.grant_file_id == grant_file_id {
+            if gr.in_use
+                && gr.pending_commit
+                && gr.grant_file_id == grant_file_id
+                && gr.pending_token == pending_token
+            {
                 gr.in_use = false;
                 gr.pending_commit = false;
+                gr.pending_token = 0;
                 break;
             }
         }
     }
 
     /// Transactional rollback for `ACQUIRE_SWAP_GROUP` if reply copyout faults:
-    /// removes any matching acquired handle and resolves the reserved grant directly by
-    /// `grant_file_id` (even if acquirer device teardown already cleared the acquired row),
-    /// un-reserving it only when the underlying swap group is still live.
+    /// removes ONLY the matching tentative acquired handle and un-reserves ONLY the
+    /// reserved grant matching `pending_token` (never clearing a newer acquisition's reservation).
     pub fn rollback_acquire(
         &mut self,
         grant_file_id: u64,
         acquirer_file_id: u64,
         device_handle: u32,
         handle: u32,
+        pending_token: u64,
     ) {
         for ac in &mut self.acquires {
             if ac.in_use
+                && ac.pending_token == pending_token
                 && ac.acquirer_file_id == acquirer_file_id
                 && ac.acquirer_device_handle == device_handle
                 && ac.acquirer_handle == handle
             {
                 ac.in_use = false;
+                ac.pending_token = 0;
                 break;
             }
         }
         for gr in &mut self.grants {
-            if gr.in_use && gr.pending_commit && gr.grant_file_id == grant_file_id {
+            if gr.in_use
+                && gr.pending_commit
+                && gr.grant_file_id == grant_file_id
+                && gr.pending_token == pending_token
+            {
                 let mut group_alive = false;
                 for g in &self.groups {
                     if g.in_use && g.group_id == gr.group_id {
@@ -907,9 +983,11 @@ impl SwapGroupRegistry {
                 }
                 if group_alive {
                     gr.pending_commit = false;
+                    gr.pending_token = 0;
                 } else {
                     gr.in_use = false;
                     gr.pending_commit = false;
+                    gr.pending_token = 0;
                 }
                 break;
             }
@@ -1564,9 +1642,9 @@ impl DisplayControlState {
         if value < spec.min_or_mask || value > spec.max_val {
             return Err(EINVAL);
         }
-        // BacklightBrightness (attr 0) has no hardware PWM/DPCD backlight backend wired yet;
-        // do not mutate readback state and report honest -EOPNOTSUPP.
-        if attr == 0 {
+        // BacklightBrightness (0), RequestedColorRange (16), and Dpms (29) have no hardware
+        // backend wired yet; do not mutate readback state and report honest -EOPNOTSUPP.
+        if matches!(attr, 0 | 16 | 29) {
             return Err(EOPNOTSUPP);
         }
         let mut free_idx = None;
@@ -1620,9 +1698,9 @@ impl DisplayControlState {
         if value < spec.min_or_mask || value > spec.max_val {
             return Err(EINVAL);
         }
-        // BacklightBrightness (attr 0) has no hardware PWM/DPCD backlight backend wired yet;
-        // do not mutate readback state and report honest -EOPNOTSUPP.
-        if attr == 0 {
+        // BacklightBrightness (0), RequestedColorRange (16), and Dpms (29) have no hardware
+        // backend wired yet; do not mutate readback state and report honest -EOPNOTSUPP.
+        if matches!(attr, 0 | 16 | 29) {
             return Err(EOPNOTSUPP);
         }
         let mut free_idx = None;
@@ -1971,23 +2049,19 @@ mod tests {
         // Wrong device fails acquire.
         assert_eq!(pt.acquire(30, 2, 1, 20, &mut out_payload), Err(EINVAL));
         // Matching device succeeds, preserves exact 128-byte union payload, and reserves slot.
-        assert_eq!(
-            pt.acquire(30, 2, 0, 20, &mut out_payload),
-            Ok(PERM_TYPE_MODESET)
-        );
+        let (pt0, tok0) = pt.acquire(30, 2, 0, 20, &mut out_payload).unwrap();
+        assert_eq!(pt0, PERM_TYPE_MODESET);
         assert_eq!(out_payload, ms_payload);
         // Tentative acquisition stays hidden until commit_acquire publishes it.
         assert!(!pt.has_permission(30, 0, PERM_TYPE_MODESET));
         // Reserved slot cannot be re-acquired while copyout is in progress.
         assert_eq!(pt.acquire(30, 2, 0, 20, &mut out_payload), Err(EINVAL));
         // Transactional rollback un-reserves exact slot even if other grants fill the table.
-        pt.rollback_acquire(30, 2, 20);
+        pt.rollback_acquire(30, 2, 20, tok0);
         assert!(!pt.has_permission(30, 0, PERM_TYPE_MODESET));
-        assert_eq!(
-            pt.acquire(30, 2, 0, 20, &mut out_payload),
-            Ok(PERM_TYPE_MODESET)
-        );
-        pt.commit_acquire(20);
+        let (pt1, tok1) = pt.acquire(30, 2, 0, 20, &mut out_payload).unwrap();
+        assert_eq!(pt1, PERM_TYPE_MODESET);
+        pt.commit_acquire(20, tok1);
         assert!(pt.has_permission(30, 0, PERM_TYPE_MODESET));
         assert_eq!(pt.acquire(30, 2, 0, 20, &mut out_payload), Err(EINVAL));
 
@@ -2000,11 +2074,9 @@ mod tests {
             pt.grant(10, 2, 0, 21, PERM_TYPE_FLIPPING, &flip_payload),
             Ok(())
         );
-        assert_eq!(
-            pt.acquire(31, 3, 0, 21, &mut out_payload),
-            Ok(PERM_TYPE_FLIPPING)
-        );
-        pt.commit_acquire(21);
+        let (pt2, tok2) = pt.acquire(31, 3, 0, 21, &mut out_payload).unwrap();
+        assert_eq!(pt2, PERM_TYPE_FLIPPING);
+        pt.commit_acquire(21, tok2);
         assert_eq!(out_payload, flip_payload);
 
         // Freeing grantor device 1 clears acquired permissions from device 1 only.
@@ -2041,38 +2113,31 @@ mod tests {
             pt.grant(10, 2, 0, 23, PERM_TYPE_SUB_OWNERSHIP, &zero_payload),
             Ok(())
         );
-        assert_eq!(
-            pt.acquire(32, 3, 0, 23, &mut out_payload),
-            Ok(PERM_TYPE_SUB_OWNERSHIP)
-        );
+        let (pt3, tok3) = pt.acquire(32, 3, 0, 23, &mut out_payload).unwrap();
+        assert_eq!(pt3, PERM_TYPE_SUB_OWNERSHIP);
         assert!(!pt.has_permission(32, 0, PERM_TYPE_SUB_OWNERSHIP));
-        pt.commit_acquire(23);
+        pt.commit_acquire(23, tok3);
         assert!(pt.has_permission(32, 0, PERM_TYPE_SUB_OWNERSHIP));
 
         // Masked revoke during pending_commit reduces the reserved grant so rollback cannot restore revoked bits.
         let mut ms2 = [0u8; PERM_PAYLOAD_BYTES];
         ms2[0] = 0x03;
         assert_eq!(pt.grant(10, 2, 0, 24, PERM_TYPE_MODESET, &ms2), Ok(()));
-        assert_eq!(
-            pt.acquire(33, 4, 0, 24, &mut out_payload),
-            Ok(PERM_TYPE_MODESET)
-        );
+        let (pt4, tok4) = pt.acquire(33, 4, 0, 24, &mut out_payload).unwrap();
+        assert_eq!(pt4, PERM_TYPE_MODESET);
         assert_eq!(pt.revoke(10, 0, 1 << PERM_TYPE_MODESET, 0x01), Ok(()));
-        pt.rollback_acquire(33, 4, 24);
-        assert_eq!(
-            pt.acquire(33, 4, 0, 24, &mut out_payload),
-            Ok(PERM_TYPE_MODESET)
-        );
+        pt.rollback_acquire(33, 4, 24, tok4);
+        let (pt5, tok5) = pt.acquire(33, 4, 0, 24, &mut out_payload).unwrap();
+        assert_eq!(pt5, PERM_TYPE_MODESET);
         assert_eq!(out_payload[0], 0x02);
-        pt.commit_acquire(24);
+        pt.commit_acquire(24, tok5);
 
-        // Reusing the same grant_file_id after commit must not roll back the earlier committed row.
+        // Stale commit_acquire with an older token must NOT publish a newer tentative row.
         assert_eq!(pt.grant(10, 2, 0, 24, PERM_TYPE_MODESET, &ms2), Ok(()));
-        assert_eq!(
-            pt.acquire(33, 4, 0, 24, &mut out_payload),
-            Ok(PERM_TYPE_MODESET)
-        );
-        pt.rollback_acquire(33, 4, 24);
+        let (pt6, tok6) = pt.acquire(33, 4, 0, 24, &mut out_payload).unwrap();
+        assert_eq!(pt6, PERM_TYPE_MODESET);
+        pt.commit_acquire(24, tok4);
+        pt.rollback_acquire(33, 4, 24, tok6);
         assert!(pt.has_permission(33, 0, PERM_TYPE_MODESET));
         assert_eq!(pt.revoke(10, 0, 1 << PERM_TYPE_MODESET, 0), Ok(()));
 
@@ -2081,11 +2146,9 @@ mod tests {
             pt.grant(10, 2, 0, 22, PERM_TYPE_MODESET, &ms_payload),
             Ok(())
         );
-        assert_eq!(
-            pt.acquire(30, 2, 0, 22, &mut out_payload),
-            Ok(PERM_TYPE_MODESET)
-        );
-        pt.commit_acquire(22);
+        let (pt7, tok7) = pt.acquire(30, 2, 0, 22, &mut out_payload).unwrap();
+        assert_eq!(pt7, PERM_TYPE_MODESET);
+        pt.commit_acquire(22, tok7);
         assert_eq!(pt.revoke(10, 0, 1 << PERM_TYPE_MODESET, 0), Ok(()));
         assert!(!pt.has_permission(30, 0, PERM_TYPE_MODESET));
         // Invalid revoke mask rejected.
@@ -2114,26 +2177,33 @@ mod tests {
         assert_eq!(sg.set_clip_list(10, 1, h, 4), Ok(()));
         assert_eq!(sg.grant(10, 1, h, 99), Ok(()));
         assert_eq!(sg.grant_rm_device(99), Ok(0));
-        let ah = sg.acquire(20, 2, 0, 99).unwrap();
+        let (ah, tok0) = sg.acquire(20, 2, 0, 99).unwrap();
         // Reserved slot cannot be re-acquired before commit/rollback.
         assert_eq!(sg.acquire(20, 2, 0, 99), Err(EINVAL));
         // Rollback un-reserves exact slot for retry even if acquirer device tore down first.
         sg.release_device(20, 2);
-        sg.rollback_acquire(99, 20, 2, ah);
-        let ah = sg.acquire(20, 3, 0, 99).unwrap();
-        sg.commit_acquire(99);
+        sg.rollback_acquire(99, 20, 2, ah, tok0);
+        let (ah, tok1) = sg.acquire(20, 3, 0, 99).unwrap();
+        sg.commit_acquire(99, tok1);
         assert_eq!(sg.join(20, 3, ah, 88), Ok(()));
         // Releasing acquired handle removes its memberships without needing explicit leave.
         assert_eq!(sg.release(20, 3, ah), Ok(()));
         assert_eq!(sg.leave(10, 1, h, 77), Ok(()));
         assert_eq!(sg.free(10, 1, h), Ok(()));
         assert_eq!(sg.free(10, 1, h), Err(EINVAL));
-        // Freeing group during in-flight acquire copyout prevents rollback from resurrecting grant.
+        // Freeing group during in-flight acquire copyout prevents rollback from resurrecting grant,
+        // and stale rollback must not clear a newer acquisition's reservation on the same grant_file_id.
         let h2 = sg.alloc(10, 1, 0, &masks, 1, 1).unwrap();
         assert_eq!(sg.grant(10, 1, h2, 100), Ok(()));
-        let ah2 = sg.acquire(20, 2, 0, 100).unwrap();
+        let (ah2, tok2) = sg.acquire(20, 2, 0, 100).unwrap();
         assert_eq!(sg.free(10, 1, h2), Ok(()));
-        sg.rollback_acquire(100, 20, 2, ah2);
+        let h3 = sg.alloc(10, 1, 0, &masks, 1, 1).unwrap();
+        assert_eq!(sg.grant(10, 1, h3, 100), Ok(()));
+        let (_ah3, tok3) = sg.acquire(20, 3, 0, 100).unwrap();
+        sg.rollback_acquire(100, 20, 2, ah2, tok2);
+        // Reservation for tok3 must still be held (not cleared by stale tok2 rollback).
+        assert_eq!(sg.acquire(20, 4, 0, 100), Err(EINVAL));
+        sg.commit_acquire(100, tok3);
         assert_eq!(sg.grant_rm_device(100), Err(EINVAL));
     }
 

@@ -2552,10 +2552,15 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 	/* Detach scanout window and wait for Core UPDATE completion before
 	 * disabling vblank so atomic_flush never signals completion while scanout runs. */
 	if (nv_dev->kms_dev) {
+		int rc;
+
 		memset(&commit, 0, sizeof(commit));
 		commit.head = to_nv_crtc(crtc)->head;
 		commit.enable = 0;
-		nv_kms.commit_head(nv_dev->kms_dev, &commit);
+		rc = nv_kms.commit_head(nv_dev->kms_dev, &commit);
+		if (rc != 0)
+			pr_warn_ratelimited("nvidia_rs_drm: head %u disable detach timed out (%d)\n",
+					    commit.head, rc);
 	}
 	drm_crtc_vblank_off(crtc);
 }

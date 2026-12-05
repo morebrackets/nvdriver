@@ -609,6 +609,7 @@ struct SwapGroupEntry {
 struct SwapGroupGrantEntry {
     in_use: bool,
     pending_commit: bool,
+    released_explicitly: bool,
     pending_token: u64,
     grant_file_id: u64,
     group_id: u32,
@@ -669,6 +670,7 @@ impl SwapGroupRegistry {
             grants: [SwapGroupGrantEntry {
                 in_use: false,
                 pending_commit: false,
+                released_explicitly: false,
                 pending_token: 0,
                 grant_file_id: 0,
                 group_id: 0,
@@ -854,6 +856,7 @@ impl SwapGroupRegistry {
         self.grants[idx] = SwapGroupGrantEntry {
             in_use: true,
             pending_commit: false,
+            released_explicitly: false,
             pending_token: 0,
             grant_file_id,
             group_id: gid,
@@ -923,13 +926,15 @@ impl SwapGroupRegistry {
         };
         // Reserve the grant slot until reply copyout commits or rolls back.
         self.grants[gi].pending_commit = true;
+        self.grants[gi].released_explicitly = false;
         self.grants[gi].pending_token = tok;
         Ok((handle, tok))
     }
 
     /// Finalizes `ACQUIRE_SWAP_GROUP` after reply copyout succeeds, consuming ONLY the
     /// reserved one-shot grant slot matching `(grant_file_id, pending_token)` when its
-    /// tentative acquisition is still live (un-reserving if concurrent `FREE_DEVICE` cleared it).
+    /// tentative acquisition is still live or was explicitly released via `release()`
+    /// (un-reserving only when concurrent `FREE_DEVICE` teardown cleared it).
     pub fn commit_acquire(&mut self, grant_file_id: u64, pending_token: u64) {
         let mut found_acq = false;
         for ac in &mut self.acquires {
@@ -945,10 +950,11 @@ impl SwapGroupRegistry {
                 && gr.grant_file_id == grant_file_id
                 && gr.pending_token == pending_token
             {
-                if found_acq {
+                if found_acq || gr.released_explicitly {
                     gr.in_use = false;
                 }
                 gr.pending_commit = false;
+                gr.released_explicitly = false;
                 gr.pending_token = 0;
                 break;
             }
@@ -993,10 +999,12 @@ impl SwapGroupRegistry {
                 }
                 if group_alive {
                     gr.pending_commit = false;
+                    gr.released_explicitly = false;
                     gr.pending_token = 0;
                 } else {
                     gr.in_use = false;
                     gr.pending_commit = false;
+                    gr.released_explicitly = false;
                     gr.pending_token = 0;
                 }
                 break;
@@ -1011,6 +1019,7 @@ impl SwapGroupRegistry {
         handle: u32,
     ) -> Result<(), i32> {
         let mut found_gid = None;
+        let mut released_tok = 0u64;
         for ac in &mut self.acquires {
             if ac.in_use
                 && ac.acquirer_file_id == acquirer_file_id
@@ -1018,11 +1027,21 @@ impl SwapGroupRegistry {
                 && ac.acquirer_handle == handle
             {
                 found_gid = Some(ac.group_id);
+                released_tok = ac.pending_token;
                 ac.in_use = false;
+                ac.pending_token = 0;
                 break;
             }
         }
         let gid = found_gid.ok_or(EINVAL)?;
+        if released_tok != 0 {
+            for gr in &mut self.grants {
+                if gr.in_use && gr.pending_commit && gr.pending_token == released_tok {
+                    gr.released_explicitly = true;
+                    break;
+                }
+            }
+        }
         // Remove memberships acquired through this released handle without disturbing
         // memberships held via another live handle on the same device.
         for m in &mut self.members {

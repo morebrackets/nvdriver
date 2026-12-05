@@ -251,6 +251,28 @@ pub fn find_fwsec_for_arch(rom: &[u8], want_v2: bool) -> Result<VbiosFwsec> {
     find_fwsec_inner(rom, Some(want_v2))
 }
 
+/// Selects the FWSEC descriptor for `family`, returning `(vbios_fwsec, is_v2)`:
+/// - Turing (`Tu10x` / `Tu11x`): V2 only.
+/// - `Ga100` (A100 PCIe 40 GB `#584`): V3 if present, otherwise falls back to V2
+///   (matching stock `kern_vbios.c:1067-1082` + `kgspExecuteHsFalcon_TU102` for `GA100`).
+/// - GA10x / AD10x+: V3 only (never selects V2 when a dual-descriptor VBIOS carries both).
+pub fn find_fwsec_for_family(
+    rom: &[u8],
+    family: GspFirmwareChipFamily,
+) -> Result<(VbiosFwsec, bool)> {
+    if is_turing(family) {
+        return find_fwsec_for_arch(rom, true).map(|v| (v, true));
+    }
+    if family == GspFirmwareChipFamily::Ga100 {
+        return match find_fwsec_for_arch(rom, false) {
+            Ok(v) => Ok((v, false)),
+            Err(Error::NotFound) => find_fwsec_for_arch(rom, true).map(|v| (v, true)),
+            Err(e) => Err(e),
+        };
+    }
+    find_fwsec_for_arch(rom, false).map(|v| (v, false))
+}
+
 fn find_fwsec_inner(rom: &[u8], want_v2: Option<bool>) -> Result<VbiosFwsec> {
     if rd16(rom, 0)? != ROM_SIG {
         return Err(Error::BadMagic);
@@ -2025,6 +2047,27 @@ mod tests {
         wr32(&mut rom, 0x306, end as u32).unwrap();
         wr32(&mut rom, end, 60 << 16 | 2 << 8 | 1).unwrap();
         assert_eq!(find_fwsec(&rom).unwrap().desc, 0x400);
+    }
+
+    #[test]
+    fn find_fwsec_for_family_falls_back_to_v2_on_ga100_only() {
+        let mut rom = rom_with_fwsec();
+        rom[0x304] = 0x05;
+        for (i, v) in V2.iter().enumerate() {
+            wr32(&mut rom, 0x400 + 4 * i, *v).unwrap();
+        }
+        // V2-only PROM (A100 PCIe 40 GB, #584): Turing and GA100 accept V2; GA10x refuses it.
+        let (v_tu, is_v2_tu) = find_fwsec_for_family(&rom, GspFirmwareChipFamily::Tu10x).unwrap();
+        assert!(is_v2_tu);
+        assert_eq!(v_tu.desc, 0x400);
+        let (v_ga100, is_v2_ga100) =
+            find_fwsec_for_family(&rom, GspFirmwareChipFamily::Ga100).unwrap();
+        assert!(is_v2_ga100);
+        assert_eq!(v_ga100.desc, 0x400);
+        assert_eq!(
+            find_fwsec_for_family(&rom, GspFirmwareChipFamily::Ga10x),
+            Err(Error::NotFound)
+        );
     }
 
     #[test]

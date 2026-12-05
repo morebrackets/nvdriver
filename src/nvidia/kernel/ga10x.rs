@@ -179,6 +179,11 @@ impl Ga10xGpu {
         unsafe { (*self.gsp).boot_id }
     }
 
+    /// True if `NV_FUSE_STATUS_OPT_DISPLAY` reported display fused off during GSP boot.
+    pub fn display_fused_off(&self) -> bool {
+        !self.gsp.is_null() && unsafe { (*self.gsp).display_fused_off }
+    }
+
     /// Exact per-GPU `(main, pm, patch)` GR context buffer sizes matching 580.178.04
     /// `kgraphicsGetMainCtxBufferSize_IMPL` + `kgrctxAlloc{MainCtx,Pm,Patch}Buffer_IMPL`:
     /// `0x20800a32` (`gr_size[0]`, `gr_size[9]`, `gr_size[0x10]`), plus the per-subcontext header
@@ -1071,6 +1076,7 @@ impl Ga10xGpu {
             self.boot_id().arch_family(),
             Some(
                 nv_rs_core::gpu::chip_arch::ArchFamily::Turing
+                    | nv_rs_core::gpu::chip_arch::ArchFamily::Ada
                     | nv_rs_core::gpu::chip_arch::ArchFamily::Blackwell2
             )
         );

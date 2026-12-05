@@ -365,7 +365,7 @@ u32 nv_rs_v100_p0_volt_uv(void) {
  * observed on one card, not yet REA-confirmed. */
 static bool v100_pmu_power = false;
 module_param(v100_pmu_power, bool, 0444);
-MODULE_PARM_DESC(v100_pmu_power, "GV100: build the PMU PERF/PMGR groups from the VBIOS for live board power and power capping (#136; default: 0)");
+MODULE_PARM_DESC(v100_pmu_power, "GV100: force PMU PERF/PMGR groups from VBIOS for live board power even when INA3221 is present (#136/#484; automatic fallback when INA3221 is absent)");
 bool nv_rs_v100_pmu_power(void) { return v100_pmu_power; }
 void nv_rs_pmu_power_log(u32 gpu_id, u32 stage, u32 a, u32 b, u32 c)
 {

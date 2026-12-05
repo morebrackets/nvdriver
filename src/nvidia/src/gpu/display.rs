@@ -14,7 +14,10 @@ pub mod nvdisp_pushbuf;
 
 /// BAR0 register offsets used by attach-time display fuse probing (`class_db::DisplayFuse`).
 pub const REG_PDISP_FUSE_1373A0: u32 = 0x0013_73a0;
+/// `NV_FUSE_STATUS_OPT_DISPLAY` on Maxwell–Turing (`_nv030374rm`, `0x21c04`).
 pub const REG_FUSE_STATUS_OPT_DISPLAY: u32 = 0x0002_1c04;
+/// `NV_FUSE_STATUS_OPT_DISPLAY` on Ampere/Ada/Hopper/Blackwell (`_nv030373rm`, `0x820c04`).
+pub const REG_FUSE_STATUS_OPT_DISPLAY_GA100: u32 = 0x0082_0c04;
 
 /// Per-architecture display engine class IDs and topology limits in 580.178.04.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -229,8 +232,26 @@ impl DisplayProfile {
         }
     }
 
+    /// Returns the BAR0 offset of `NV_FUSE_STATUS_OPT_DISPLAY` for `family`:
+    /// `0x21c04` on Maxwell–Turing (`_nv030374rm`) and `0x820c04` on Ampere+ (`_nv030373rm`).
+    pub const fn opt_display_fuse_reg(family: ArchFamily) -> u32 {
+        match family {
+            ArchFamily::Maxwell1
+            | ArchFamily::Maxwell2
+            | ArchFamily::Pascal
+            | ArchFamily::Volta
+            | ArchFamily::Turing => REG_FUSE_STATUS_OPT_DISPLAY,
+            ArchFamily::Ampere
+            | ArchFamily::Ada
+            | ArchFamily::Hopper
+            | ArchFamily::Blackwell1
+            | ArchFamily::Blackwell2
+            | ArchFamily::Rubin => REG_FUSE_STATUS_OPT_DISPLAY_GA100,
+        }
+    }
+
     /// Evaluates whether the display engine is fused-enabled from `NV_FUSE_STATUS_OPT_DISPLAY`
-    /// (`0x21c04`, `_nv030372rm`: `~val & 1`).
+    /// (`0x21c04` pre-Ampere `_nv030374rm` / `0x820c04` Ampere+ `_nv030373rm`: `~val & 1`).
     pub const fn is_fused_enabled(opt_display: u32) -> bool {
         (opt_display & 1) == 0
     }
@@ -738,5 +759,36 @@ mod tests {
         assert_eq!(reg.enumerate_gpus(&mut out), 1);
         assert!(reg.unregister_gpu(0x0000_b300));
         assert_eq!(reg.enumerate_gpus(&mut out), 0);
+    }
+
+    #[test]
+    fn ada_display_profile_and_opt_display_fuse_register_match_stock_580() {
+        let ada = DisplayProfile::for_family(ArchFamily::Ada);
+        assert_eq!(ada.disp_class, 0xc770);
+        assert_eq!(ada.sf_user_class, 0xc771);
+        assert_eq!(ada.capabilities_class, 0xc773);
+        assert_eq!(ada.core_channel_class, 0xc77d);
+        assert_eq!(ada.window_channel_class, 0xc67e);
+        assert_eq!(ada.window_imm_channel_class, 0xc67b);
+        assert_eq!(ada.cursor_channel_class, 0xc67a);
+        assert_eq!(ada.max_heads, 4);
+        assert_eq!(ada.max_sors, 4);
+        assert_eq!(ada.max_windows, 8);
+        assert_eq!(
+            DisplayProfile::opt_display_fuse_reg(ArchFamily::Turing),
+            REG_FUSE_STATUS_OPT_DISPLAY
+        );
+        assert_eq!(
+            DisplayProfile::opt_display_fuse_reg(ArchFamily::Ampere),
+            REG_FUSE_STATUS_OPT_DISPLAY_GA100
+        );
+        assert_eq!(
+            DisplayProfile::opt_display_fuse_reg(ArchFamily::Ada),
+            REG_FUSE_STATUS_OPT_DISPLAY_GA100
+        );
+        assert_eq!(
+            DisplayProfile::opt_display_fuse_reg(ArchFamily::Blackwell1),
+            REG_FUSE_STATUS_OPT_DISPLAY_GA100
+        );
     }
 }

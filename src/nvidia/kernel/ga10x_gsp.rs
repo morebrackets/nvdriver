@@ -448,6 +448,8 @@ pub(crate) struct Ga10xGsp {
     /// The GSP-RM release booted: the firmware file, its `.fwversion` and the Booters (all-zero = 580.178.04).
     release: nv_rs_core::gpu::gsp_image::GspFwRelease,
     fwsec2: fw::FwsecV2,
+    /// `true` when the VBIOS FWSEC descriptor is V2 (Turing, or V2-only GA100 PROMs `#584`).
+    fwsec_is_v2: bool,
     /// A Turing boot has started FWSEC-FRTS, or the FSP was sent the boot message: from here on the falcons may hold our
     /// addresses and WPR2 may be ours.
     frts_started: bool,
@@ -504,6 +506,9 @@ pub(crate) struct Ga10xGsp {
     seq_mismatch: u32,
     pub boot_id: nv_rs_core::gpu::chip_arch::BootId,
     pub fw_family: nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily,
+    /// True when `NV_FUSE_STATUS_OPT_DISPLAY` (`0x21c04` Turing / `0x820c04` Ampere+) reports
+    /// display fused off (e.g. headless Ada L4, A100, H100, B200).
+    pub display_fused_off: bool,
     /// Decoded `EVENT_POST_EVENT` (`0x1003`) FIFO drained by `ga10x_events` / `gsp_route`.
     posted_events: [PostedEvent; POSTED_EVENT_RING],
     posted_head: u16,
@@ -933,6 +938,9 @@ impl Ga10xGsp {
                 self.tu_fwsec(which)
             };
         }
+        if which >= 2 && self.fwsec_is_v2 {
+            return self.tu_fwsec(which);
+        }
         self.hs_patch(which)?;
         self.hs_run(b, which, mbox0, mbox1)
     }
@@ -970,7 +978,7 @@ impl Ga10xGsp {
             unsafe { nv_rs_ga10x_cfg_write32(self.pci, 0x50, c50) };
         }
         let rom: &[u8] = rom;
-        self.vb = fw::find_fwsec_for_arch(rom, self.turing()).map_err(|e| {
+        let (vb, is_v2) = fw::find_fwsec_for_family(rom, self.fw_family).map_err(|e| {
             self.error(
                 b"VBIOS: no FWSEC (error)\0",
                 e as u64,
@@ -980,7 +988,9 @@ impl Ga10xGsp {
             );
             fw_errno(e)
         })?;
-        if self.turing() {
+        self.vb = vb;
+        self.fwsec_is_v2 = is_v2;
+        if self.fwsec_is_v2 {
             self.fwsec2 = fw::parse_fwsec_v2(rom, &self.vb).map_err(|e| {
                 self.error(
                     b"VBIOS: FWSEC V2 descriptor refused (error, desc)\0",
@@ -1268,8 +1278,9 @@ impl Ga10xGsp {
         // `ga10x_gsp.rs` speaks the 580 XOR-framed RPC protocol (`GspSystemInfo` 0x3a8, `GspStaticConfigInfo`
         // 0x700), shared by 580.178.04 and 580.196.07, so request that release's firmware for `self.fw_family`
         // directly (never cross-loading `gsp_ga10x.bin` on Turing/GA100/Hopper/Blackwell or R620).
+        let mut active_release = self.release;
         let Some(name) =
-            gsp_image::firmware_filename_cstr_for_release(self.fw_family, self.release)
+            gsp_image::firmware_filename_cstr_for_release(self.fw_family, active_release)
         else {
             self.error(
                 b"gsp firmware: no image of this release for the family\0",
@@ -1281,9 +1292,53 @@ impl Ga10xGsp {
             return Err(EOPNOTSUPP);
         };
         let (mut data, mut size, mut handle) = (ptr::null(), 0usize, ptr::null_mut());
-        let rc = unsafe {
+        let mut rc = unsafe {
             nv_rs_firmware_request(self.pci, name.as_ptr(), &mut data, &mut size, &mut handle)
         };
+        if (rc != 0 || data.is_null())
+            && active_release != gsp_image::GspFwRelease::V580_178_04
+        {
+            if !handle.is_null() {
+                unsafe { nv_rs_firmware_release(handle) };
+                handle = ptr::null_mut();
+            }
+            data = ptr::null();
+            size = 0;
+            if let Some(fb_name) = gsp_image::firmware_filename_cstr_for_release(
+                self.fw_family,
+                gsp_image::GspFwRelease::V580_178_04,
+            ) {
+                let fb_rc = unsafe {
+                    nv_rs_firmware_request(
+                        self.pci,
+                        fb_name.as_ptr(),
+                        &mut data,
+                        &mut size,
+                        &mut handle,
+                    )
+                };
+                if fb_rc == 0 && !data.is_null() {
+                    active_release = gsp_image::GspFwRelease::V580_178_04;
+                    self.release = active_release;
+                    rc = 0;
+                    // On GA10x, `prepare_vbios()` already built bundled booter load/unload
+                    // images for the initial release; rebuild both so booter binaries and
+                    // signatures stay paired with the fallback 580.178.04 release.
+                    if self.fw_family
+                        == nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily::Ga10x
+                    {
+                        self.booter_load.buf.free(&mut self.dma);
+                        self.booter_load.patched = false;
+                        self.booter_unload.buf.free(&mut self.dma);
+                        self.booter_unload.patched = false;
+                        if let Err(e) = self.booter_build(0).and_then(|_| self.booter_build(1)) {
+                            unsafe { nv_rs_firmware_release(handle) };
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        }
         if rc != 0 || data.is_null() {
             let err = if rc != 0 { rc } else { EIO };
             self.error(b"gsp firmware: request_firmware\0", err as u64, 0, 0, 0);
@@ -2244,8 +2299,13 @@ impl Ga10xGsp {
             nv_rs_core::rmapi::client::copy_configured_driver_version(&mut ver)
         };
         self.release = nv_rs_core::gpu::gsp_image::GspFwRelease::for_driver_version(&ver[..n]);
-        // only the families whose 580.196.07 Booters are bundled (TU102, TU116, GA102) boot that release
-        if booters_for(self.fw_family, self.release).is_none() {
+        // Only downgrade to 580.178.04 when a bundled-booter family lacks 580.196.07 bundled
+        // booters; external-booter families like Ada (AD10x, loading `ad102/gsp/*-580.bin`)
+        // must keep the requested 580.x release so `580.196.07/gsp_ga10x.bin` is tried first.
+        if booters_for(self.fw_family, nv_rs_core::gpu::gsp_image::GspFwRelease::V580_178_04)
+            .is_some()
+            && booters_for(self.fw_family, self.release).is_none()
+        {
             self.release = nv_rs_core::gpu::gsp_image::GspFwRelease::V580_178_04;
         }
         self.note(
@@ -2317,9 +2377,19 @@ impl Ga10xGsp {
         // any opt-in `vram_limit_mb` / `vram_limit_mb_map` ceiling is applied strictly to the
         // client heap (`Ga10xMem::init::client_last`, #174) so GSP-RM's top-of-VRAM layout stays intact.
         let has_frts = !self.is_fmc_boot() && self.fw_family != GspFirmwareChipFamily::Ga100;
-        // kgspPopulateWprMeta_TU102 reads the VGA workspace on Turing only when gpuFuseSupportsDisplay_GM107 says
-        // NV_FUSE_STATUS_OPT_DISPLAY (0x21c04) bit 0 is 0; otherwise the last MiB is reserved
-        let vga = if self.turing() && self.rd(0x2_1c04) & 1 != 0 {
+        // Check `NV_FUSE_STATUS_OPT_DISPLAY`: `0x21c04` on Turing (`_nv030374rm`) and `0x820c04`
+        // on Ampere/Ada/Hopper/Blackwell (`_nv030373rm`). When bit 0 is set (and not a PRI error
+        // word `0xbadf****`), display is fused off (e.g. headless Ada L4, A100, H100) so skip
+        // reading `0x625f04` (which would return a PRI error word and trigger `BadLayout`).
+        let opt_display_reg = if self.turing() {
+            nv_rs_core::gpu::display::REG_FUSE_STATUS_OPT_DISPLAY
+        } else {
+            nv_rs_core::gpu::display::REG_FUSE_STATUS_OPT_DISPLAY_GA100
+        };
+        let opt_display = self.rd(opt_display_reg);
+        let disp_fused_off = (opt_display >> 20) != 0xbad && (opt_display & 1) != 0;
+        self.display_fused_off = disp_fused_off;
+        let vga = if disp_fused_off {
             0
         } else {
             self.rd(0x62_5f04)
@@ -2345,9 +2415,13 @@ impl Ga10xGsp {
         if !self.is_fmc_boot() {
             self.booter_build(0)?;
             self.booter_build(1)?;
-            self.fwsec_build(fw::FWSEC_CMD_SB, 2)?;
-            // FWSEC-SB runs at unload, when the VBIOS copy is gone: its signature goes in now
-            self.hs_patch(2)?;
+            if self.fwsec_is_v2 {
+                self.fwsec2_build(fw::FWSEC_CMD_SB, 2)?;
+            } else {
+                self.fwsec_build(fw::FWSEC_CMD_SB, 2)?;
+                // FWSEC-SB runs at unload, when the VBIOS copy is gone: its signature goes in now
+                self.hs_patch(2)?;
+            }
         }
         Ok(())
     }
@@ -2477,14 +2551,14 @@ impl Ga10xGsp {
         {
             Ok(fw) => fw,
             Err(e) => {
-                self.note(
-                    b"ad10x scrubber firmware not installed (errno, scratch15)\0",
+                self.error(
+                    b"ad10x cold-boot scrubber missing (run tools/extract_gsp_boot_ucode.py --chip ad102)\0",
                     e as u64,
                     u64::from(self.rd(0x11_80fc)),
                     0,
                     0,
                 );
-                return Ok(());
+                return Err(e);
             }
         };
         let blob = unsafe { core::slice::from_raw_parts(data, size) };

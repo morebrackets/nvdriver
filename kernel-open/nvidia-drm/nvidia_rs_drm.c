@@ -14,6 +14,7 @@
  */
 #include <linux/atomic.h>
 #include <linux/capability.h>
+#include <linux/delay.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-fence.h>
 #include <linux/dma-resv.h>
@@ -470,6 +471,7 @@ struct nv_rs_semsurf_wait_cb {
 struct nv_rs_drm_fb {
 	struct drm_framebuffer base;
 	struct nv_rs_gem_object *nv_gem;
+	bool has_modifier;
 };
 
 static inline struct nv_rs_drm_device *to_nv_drm_dev(struct drm_device *dev)
@@ -511,8 +513,10 @@ static const u32 nv_rs_primary_formats[] = {
 #ifdef DRM_FORMAT_ABGR16161616F
 	DRM_FORMAT_ABGR16161616F,
 #endif
+#ifdef DRM_FORMAT_XBGR16161616F
+	DRM_FORMAT_XBGR16161616F,
+#endif
 	DRM_FORMAT_RGB565,
-	DRM_FORMAT_NV12,
 };
 
 static const u32 nv_rs_cursor_formats[] = {
@@ -709,10 +713,20 @@ static int nv_rs_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma
 		if (!nv_gem->kms_mem)
 			return -EINVAL;
 		if (nv_gem->kms_mem->is_vidmem && nv_gem->kms_mem->bar1_phys) {
+			unsigned long node_start = drm_vma_node_start(&obj->vma_node);
+			unsigned long rel_pgoff;
 			unsigned long size = vma->vm_end - vma->vm_start;
+			u64 off_bytes;
 
-			if (size > nv_gem->kms_mem->size)
+			if (vma->vm_pgoff < node_start)
 				return -EINVAL;
+			rel_pgoff = vma->vm_pgoff - node_start;
+			if (rel_pgoff > (nv_gem->kms_mem->size >> PAGE_SHIFT))
+				return -EINVAL;
+			off_bytes = (u64)rel_pgoff << PAGE_SHIFT;
+			if (size > nv_gem->kms_mem->size - off_bytes)
+				return -EINVAL;
+			vma->vm_pgoff = rel_pgoff;
 #if defined(NV_RS_HAVE_VM_FLAGS_SET)
 			vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
 #else
@@ -720,7 +734,8 @@ static int nv_rs_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma
 #endif
 			vma->vm_page_prot = pgprot_writecombine(vm_get_page_prot(vma->vm_flags));
 			return io_remap_pfn_range(vma, vma->vm_start,
-						  nv_gem->kms_mem->bar1_phys >> PAGE_SHIFT,
+						  (nv_gem->kms_mem->bar1_phys >> PAGE_SHIFT) +
+						  rel_pgoff,
 						  size, vma->vm_page_prot);
 		}
 		if (!nv_gem->kms_mem->pages)
@@ -2300,6 +2315,27 @@ static struct drm_framebuffer *nv_rs_fb_create(
 	    !mode_cmd->width || !mode_cmd->height)
 		return ERR_PTR(-EINVAL);
 
+	/* Validate explicit FB format modifiers against our advertised modifier list
+	 * and reject compressible NVIDIA block-linear modifiers (stock nvidia-drm-fb.c). */
+	if (mode_cmd->flags & DRM_MODE_FB_MODIFIERS) {
+		struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
+		u64 mod = mode_cmd->modifier[0];
+		bool mod_ok = false;
+
+		if ((mod >> 56) == 0x03ULL && ((mod >> 23) & 0x7ULL) != 0ULL)
+			return ERR_PTR(-EINVAL);
+		for (i = 0; i < ARRAY_SIZE(nv_dev->modifiers); i++) {
+			if (nv_dev->modifiers[i] == DRM_FORMAT_MOD_INVALID)
+				break;
+			if (nv_dev->modifiers[i] == mod) {
+				mod_ok = true;
+				break;
+			}
+		}
+		if (!mod_ok)
+			return ERR_PTR(-EINVAL);
+	}
+
 	num_planes = fmt_info->num_planes;
 	for (i = 0; i < num_planes; i++) {
 		unsigned int width = mode_cmd->width / (i ? fmt_info->hsub : 1U);
@@ -2356,6 +2392,7 @@ static struct drm_framebuffer *nv_rs_fb_create(
 	}
 
 	nv_fb->nv_gem = to_nv_gem(objs[0]);
+	nv_fb->has_modifier = (mode_cmd->flags & DRM_MODE_FB_MODIFIERS) != 0;
 	for (i = 0; i < num_planes; i++)
 		nv_fb->base.obj[i] = objs[i];
 #ifdef NV_RS_HAVE_DRM_FB_CREATE_FORMAT_INFO
@@ -2552,14 +2589,19 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 	/* Detach scanout window and wait for Core UPDATE completion before
 	 * disabling vblank so atomic_flush never signals completion while scanout runs. */
 	if (nv_dev->kms_dev) {
-		int rc;
+		int rc = 0, tries;
 
 		memset(&commit, 0, sizeof(commit));
 		commit.head = to_nv_crtc(crtc)->head;
 		commit.enable = 0;
-		rc = nv_kms.commit_head(nv_dev->kms_dev, &commit);
+		for (tries = 0; tries < 3; tries++) {
+			rc = nv_kms.commit_head(nv_dev->kms_dev, &commit);
+			if (rc != -EBUSY)
+				break;
+			usleep_range(1000, 2000);
+		}
 		if (rc != 0)
-			pr_warn_ratelimited("nvidia_rs_drm: head %u disable detach timed out (%d)\n",
+			pr_warn_ratelimited("nvidia_rs_drm: head %u disable commit failed (%d)\n",
 					    commit.head, rc);
 	}
 	drm_crtc_vblank_off(crtc);
@@ -2612,7 +2654,8 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 			commit.fb_height = ps->fb->height;
 			commit.fb_pitch = ps->fb->pitches[0];
 			commit.fb_format = ps->fb->format ? ps->fb->format->format : 0;
-			commit.fb_modifier = ps->fb->modifier;
+			commit.fb_modifier = nv_fb->has_modifier ?
+					     ps->fb->modifier : DRM_FORMAT_MOD_INVALID;
 			commit.fb_offset = ps->fb->offsets[0];
 			if (nv_fb->nv_gem) {
 				if (nv_fb->nv_gem->kind == NV_RS_GEM_DMABUF &&
@@ -2635,7 +2678,19 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 			if (cur_fb->nv_gem && cur_fb->nv_gem->kms_mem)
 				commit.cursor_mem = cur_fb->nv_gem->kms_mem;
 		}
-		nv_kms.commit_head(nv_dev->kms_dev, &commit);
+		{
+			int rc = 0, tries;
+
+			for (tries = 0; tries < 3; tries++) {
+				rc = nv_kms.commit_head(nv_dev->kms_dev, &commit);
+				if (rc != -EBUSY)
+					break;
+				usleep_range(1000, 2000);
+			}
+			if (rc != 0)
+				pr_warn_ratelimited("nvidia_rs_drm: head %u flip commit failed (%d)\n",
+						    commit.head, rc);
+		}
 	}
 
 	if (crtc_state && crtc_state->event) {
@@ -2804,6 +2859,10 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 	dev->mode_config.max_height = 16384;
 	dev->mode_config.cursor_width = 256;
 	dev->mode_config.cursor_height = 256;
+	dev->mode_config.preferred_depth = 24;
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 18, 0)
+	dev->mode_config.allow_fb_modifiers = true;
+#endif
 	dev->mode_config.funcs = &nv_rs_mode_config_funcs;
 
 	nv_rs_fill_modifiers(nv_dev);
@@ -2904,6 +2963,7 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 			dev->mode_config.max_height);
 	}
 	mutex_unlock(&dev->mode_config.mutex);
+	drm_kms_helper_poll_init(dev);
 	return 0;
 
 err_cleanup:
@@ -2948,6 +3008,7 @@ static void nv_rs_drm_release(struct drm_device *dev)
 		return;
 	dev->dev_private = NULL;
 	if (nv_dev->mode_config_inited) {
+		drm_kms_helper_poll_fini(dev);
 		drm_mode_config_cleanup(dev);
 		nv_dev->mode_config_inited = false;
 	}

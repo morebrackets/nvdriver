@@ -1575,4 +1575,95 @@ mod tests {
         assert_eq!(mv.update_off, 0x0200);
         assert_eq!(mv.update_val, 0);
     }
+
+    #[test]
+    fn ada_c77d_core_modeset_and_c67e_window_flip_encoding() {
+        // Ada (AD102..AD107) uses NvDisplay v4.1 (0xc77d Core, 0xc67e Window):
+        // head_stride = 0x400 (non-Blackwell), CTX_DMA + (off >> 8), pitch storage = 0x00,
+        // and supports DP_B (0x9) and HDMI_FRL (0xc) SOR protocols.
+        assert!(!is_blackwell_disp(ArchFamily::Ada));
+        assert!(is_c6_plus(ArchFamily::Ada));
+        assert_eq!(head_base(false, 0), 0x2000);
+        assert_eq!(head_base(false, 1), 0x2400);
+        assert_eq!(head_base(false, 3), 0x2c00);
+
+        let mut core_buf = [0u32; 64];
+        let mut core_pb = PushBuf::new(&mut core_buf);
+        let mode = CoreHeadModeset {
+            head: 1,
+            sor: 2,
+            sor_protocol: SOR_PROTOCOL_HDMI_FRL,
+            display_id: 0x0000_0004,
+            window: Some(1),
+            window_format_usage_bounds: 0x0003_ffff,
+            window_usage_bounds: 0x0012_0000,
+            h_total: 4400,
+            v_total: 2250,
+            h_sync_end: 87,
+            v_sync_end: 9,
+            h_blank_end: 383,
+            v_blank_end: 81,
+            h_blank_start: 4223,
+            v_blank_start: 2241,
+            pclk_khz: 1_188_000,
+            viewport_in_x: 0,
+            viewport_in_y: 0,
+            viewport_in_w: 3840,
+            viewport_in_h: 2160,
+            viewport_out_w: 3840,
+            viewport_out_h: 2160,
+            viewport_out_adjust_x: 0,
+            viewport_out_adjust_y: 0,
+            output_scaler: OUTPUT_SCALER_TAPS_2,
+            control_or: 0x0000_0051, // 10 bpc RGB + COMPLETE_RASTER
+            head_control: 0,
+            interlaced: false,
+            interlock_flags: 0,
+            window_interlock_flags: 0,
+            update_flags: 0,
+        };
+        encode_core_modeset(&mut core_pb, ArchFamily::Ada, &mode).unwrap();
+        let w = core_pb.written();
+        // Verify SOR 2 control header (0x300 + 2*0x20 = 0x340) & HDMI_FRL (0xc << 8) | (1 << 1)
+        let sor_hdr = inc_method_hdr(0x0340, 1);
+        let sor_pos = w.iter().position(|&v| v == sor_hdr).unwrap();
+        assert_eq!(w[sor_pos + 1], (SOR_PROTOCOL_HDMI_FRL << 8) | (1 << 1));
+        // Verify head 1 CONTROL_OR at 0x2404
+        let ctrl_or_hdr = inc_method_hdr(0x2404, 1);
+        let ctrl_or_pos = w.iter().position(|&v| v == ctrl_or_hdr).unwrap();
+        assert_eq!(w[ctrl_or_pos + 1], 0x0000_0051);
+
+        // Exercise Ada 0xc67e Window flip encoding (pitch storage = 0x00, ContextDma + off >> 8).
+        let mut win_buf = [0u32; 32];
+        let mut win_pb = PushBuf::new(&mut win_buf);
+        let flip = WindowFlip {
+            width: 3840,
+            height: 2160,
+            cropped_w: 3840,
+            cropped_h: 2160,
+            out_w: 3840,
+            out_h: 2160,
+            drm_fourcc: DRM_FORMAT_XRGB8888,
+            block_linear: false,
+            log2_gobs_per_block_y: 4,
+            pitch_bytes_or_blocks: 3840 * 4,
+            ctx_dma_iso: 0x0003_0042,
+            surface_addr: 0x0010_0000,
+            aperture: C9_ADDR_LO_APERTURE_VIDMEM,
+            clamp_limited_range: false,
+            control: 0,
+            update_flags: 0,
+        };
+        encode_window_flip(&mut win_pb, ArchFamily::Ada, &flip).unwrap();
+        let wwords = win_pb.written();
+        let find_win = |off: u32| -> Option<u32> {
+            wwords
+                .windows(2)
+                .find(|p| p[0] == inc_method_hdr(off, 1))
+                .map(|p| p[1])
+        };
+        assert_eq!(find_win(WIN_SET_STORAGE), Some(0x00));
+        assert_eq!(find_win(WIN_SET_CTX_DMA_ISO_0), Some(0x0003_0042));
+        assert_eq!(find_win(WIN_SET_OFFSET_ISO_0), Some(0x0010_0000 >> 8));
+    }
 }

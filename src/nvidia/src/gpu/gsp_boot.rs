@@ -557,7 +557,7 @@ pub const fn gsp_classes_for_profile(
         ArchFamily::Ada => Some(GspArchClasses {
             gpfifo: 0xc56f,
             compute: 0xc9c0,
-            copy_engine: 0xc8b5,
+            copy_engine: 0xc7b5,
         }),
         ArchFamily::Hopper => Some(GspArchClasses {
             gpfifo: 0xc86f,
@@ -2501,5 +2501,21 @@ impl GspSrMeta {
         out[16..24].copy_from_slice(&self.sysmem_addr_of_suspend_resume_data.to_le_bytes());
         out[24..32].copy_from_slice(&self.size_of_suspend_resume_data.to_le_bytes());
         Some(32)
+    }
+}
+
+#[cfg(test)]
+mod ada_class_tests {
+    use super::*;
+    use crate::gpu::chip_arch::{profile_for, ArchFamily};
+
+    #[test]
+    fn ada_gsp_classes_match_chip_arch_ampere_dma_copy_b() {
+        let ad102 = profile_for(0x19, 0x2).expect("AD102 profile");
+        assert_eq!(ad102.family, ArchFamily::Ada);
+        let cls = gsp_classes_for_profile(&ad102).expect("Ada GSP classes");
+        assert_eq!(cls.gpfifo, 0xc56f);
+        assert_eq!(cls.compute, 0xc9c0);
+        assert_eq!(cls.copy_engine, 0xc7b5);
     }
 }

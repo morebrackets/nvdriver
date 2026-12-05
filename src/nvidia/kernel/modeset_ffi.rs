@@ -991,6 +991,37 @@ pub unsafe extern "C" fn nv_rs_modeset_vram_bar1_info(
     }
 }
 
+/// Queries backing VRAM/BAR1/pte_kind metadata for an RM memory handle owned by `h_client`
+/// (e.g. imported via `0x00003d06` or allocated via `0x0040`) so `nvidia_rs_modeset.ko` can
+/// bind host-side `NV01_CONTEXT_DMA` descriptors on Ada/Ampere display channels.
+///
+/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_query_rm_mem(
+    h_client: u32,
+    h_memory: u32,
+    out: *mut NvRsModesetVramAlloc,
+) -> i32 {
+    unsafe {
+        if out.is_null() {
+            return -22;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            let _guard = LockGuard::acquire();
+            let _node_guard = RmapiNodeLockGuard::acquire();
+            crate::rmapi_node::query_modeset_rm_mem(h_client, h_memory, &mut *out)
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = (h_client, h_memory);
+            *out = NvRsModesetVramAlloc::default();
+            -19
+        }
+    }
+}
+
 /// Registers a VRAM or DMA-coherent display memory handle with GSP-RM when active.
 /// Returns `NV_OK` (`0`) on success or `0x56` (`NV_ERR_NOT_SUPPORTED`) when no GSP-RM GPU is active.
 ///
@@ -1167,7 +1198,24 @@ pub unsafe extern "C" fn nv_rs_modeset_get_rm_ops(rm_ops: *mut NvModesetRmOps) -
             caller_len += 1;
         }
         let _guard = LockGuard::acquire();
-        let expected = NV_MODESET_VERSION_STRING.as_bytes();
+        // Honor the module-configured 580.x driver_version (e.g. `driver_version=580.196.07`
+        // for Ubuntu 580-open stock `nvidia-modeset.ko`), while strictly enforcing the 580.x
+        // ABI branch (`"580."` prefix) so incompatible 610+/620+ `open_gpu` ABIs remain rejected.
+        let mut cfg_ver = [0u8; 64];
+        let cfg_len = {
+            let _ver_guard = crate::rmapi_node::VersionLockGuard::acquire();
+            nv_rs_core::rmapi::client::copy_configured_driver_version(&mut cfg_ver)
+        };
+        let expected: &[u8] = if cfg_len >= 4
+            && cfg_ver[0] == b'5'
+            && cfg_ver[1] == b'8'
+            && cfg_ver[2] == b'0'
+            && cfg_ver[3] == b'.'
+        {
+            &cfg_ver[..cfg_len]
+        } else {
+            NV_MODESET_VERSION_STRING.as_bytes()
+        };
         let mut matched = found_nul && caller_len == expected.len();
         if matched {
             let mut i = 0usize;

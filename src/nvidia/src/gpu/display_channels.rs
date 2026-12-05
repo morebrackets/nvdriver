@@ -72,12 +72,15 @@ pub mod regs {
     pub const NV_PDISP_IHUB_COMMON_CAPD: u32 = 0x0062_500c;
     pub const NV_PDISP_IHUB_COMMON_CAPE: u32 = 0x0062_5010;
 
-    /// User-area base addresses (`_nv040096rm`, `_nv040098rm`, `_nv040100rm`, `_nv040102rm`, `_nv040103rm`).
+    /// User-area base addresses (`_nv040102rm`, `_nv040104rm`, `_nv040106rm`, `_nv040108rm`, `_nv040109rm`).
     pub const NV_UDISP_EVO_BASE: u32 = 0x0064_0000;
     pub const NV_UDISP_NVDISP_CORE_BASE: u32 = 0x0068_0000;
     pub const NV_UDISP_NVDISP_CORE_SIZE: u32 = 0x0001_0000;
     pub const NV_UDISP_NVDISP_NONCORE_BASE: u32 = 0x0068_f000;
-    pub const NV_UDISP_NVDISP_SFUSER_BASE: u32 = 0x0069_0000;
+    /// EVO (`v02_*` Maxwell/Pascal) `DispSfUser` BAR0 base (`_nv040108rm`, `0x690000`).
+    pub const NV_UDISP_EVO_SFUSER_BASE: u32 = 0x0069_0000;
+    /// NvDisplay (`v03_00+` Volta–Blackwell, incl. Ada `0xc771`) `DispSfUser` BAR0 base (`_nv040109rm`, `0x6f0000`).
+    pub const NV_UDISP_NVDISP_SFUSER_BASE: u32 = 0x006f_0000;
     pub const NV_UDISP_BLACKWELL_SFUSER_BASE: u32 = 0x006f_0000;
     pub const NV_UDISP_CHANNEL_STRIDE: u32 = 0x0000_1000;
 }
@@ -233,18 +236,22 @@ pub const fn nvdisp_user_area(class: DispChannelClass, channel_num: u32) -> Disp
 }
 
 /// Returns the `DispSfUser` BAR0 register base and size for `family`, matching
-/// `_nv040096rm` (EVO), `_nv040102rm` (Volta–Ada), and `_nv040103rm` (Blackwell).
+/// `_nv005909rm` in 580.196.07 `nv-kernel.o_binary`: EVO (`Maxwell`/`Pascal`, `_nv040108rm`)
+/// at `0x690000`, and NvDisplay `v03_00+` (`Volta`–`Blackwell`, incl. Ada `0xc771`, `_nv040109rm`)
+/// at `0x6f0000`.
 pub const fn disp_sf_user_area(family: ArchFamily) -> DispUserArea {
     let offset = match family {
-        ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => regs::NV_UDISP_EVO_BASE,
+        ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => {
+            regs::NV_UDISP_EVO_SFUSER_BASE
+        }
         ArchFamily::Volta
         | ArchFamily::Turing
         | ArchFamily::Ampere
         | ArchFamily::Ada
-        | ArchFamily::Hopper => regs::NV_UDISP_NVDISP_SFUSER_BASE,
-        ArchFamily::Blackwell1 | ArchFamily::Blackwell2 | ArchFamily::Rubin => {
-            regs::NV_UDISP_BLACKWELL_SFUSER_BASE
-        }
+        | ArchFamily::Hopper
+        | ArchFamily::Blackwell1
+        | ArchFamily::Blackwell2
+        | ArchFamily::Rubin => regs::NV_UDISP_NVDISP_SFUSER_BASE,
     };
     DispUserArea {
         offset,
@@ -2369,8 +2376,9 @@ mod tests {
                 size: 0x1000
             }
         );
-        assert_eq!(disp_sf_user_area(ArchFamily::Pascal).offset, 0x640000);
-        assert_eq!(disp_sf_user_area(ArchFamily::Volta).offset, 0x690000);
+        assert_eq!(disp_sf_user_area(ArchFamily::Pascal).offset, 0x690000);
+        assert_eq!(disp_sf_user_area(ArchFamily::Volta).offset, 0x6f0000);
+        assert_eq!(disp_sf_user_area(ArchFamily::Ada).offset, 0x6f0000);
         assert_eq!(disp_sf_user_area(ArchFamily::Blackwell1).offset, 0x6f0000);
     }
 
@@ -2582,7 +2590,7 @@ mod tests {
             .unwrap();
         assert_eq!(common.rm_class, 0x0073);
         let sf = disp.alloc_object(0x1002, 0xc371, 0, 0).unwrap();
-        assert_eq!(sf.user_area_offset, 0x69_0000);
+        assert_eq!(sf.user_area_offset, 0x6f_0000);
         let core_ch = disp.alloc_object(0x2001, 0xc37d, 0, 0).unwrap();
         assert_eq!(core_ch.channel_num, 0);
         assert_eq!(core_ch.user_area_offset, 0x68_0000);

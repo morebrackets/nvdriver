@@ -24,6 +24,50 @@ if [ -n "${STUCK_NV}" ]; then
     exit 1
 fi
 
+fw_file_exists() {
+    local rel="$1"
+    local dir
+    for dir in "/lib/firmware/updates/${KVER}" "/lib/firmware/updates" "/lib/firmware/${KVER}" "/lib/firmware"; do
+        if [ -r "${dir}/${rel}" ] || [ -r "${dir}/${rel}.zst" ] || [ -r "${dir}/${rel}.xz" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Ada Lovelace (RTX 40 series) firmware check: cold-boot AD10x requires scrubber-580.bin
+# (in ad102/gsp/ or ad102/sec2/) plus bootloader/booter_{load,unload}-580.bin in ad102/gsp/.
+if [ -r "/sys/bus/pci/devices/${PCI_BDF}/device" ]; then
+    PCI_DEV_HEX="$(cat "/sys/bus/pci/devices/${PCI_BDF}/device" 2>/dev/null || echo 0)"
+    PCI_DEV_NUM=$((PCI_DEV_HEX))
+    if [ "${PCI_DEV_NUM}" -ge $((0x2680)) ] && [ "${PCI_DEV_NUM}" -le $((0x28ff)) ]; then
+        MISSING_ADA_FW=""
+        for fw in bootloader-580.bin booter_load-580.bin booter_unload-580.bin; do
+            if ! fw_file_exists "nvidia/ad102/gsp/${fw}"; then
+                MISSING_ADA_FW="${MISSING_ADA_FW} ${fw}"
+            fi
+        done
+        if ! fw_file_exists "nvidia/ad102/gsp/scrubber-580.bin" && \
+           ! fw_file_exists "nvidia/ad102/sec2/scrubber-580.bin"; then
+            MISSING_ADA_FW="${MISSING_ADA_FW} scrubber-580.bin"
+        fi
+        if [ -n "${MISSING_ADA_FW}" ]; then
+            RM_OBJ_HINT="/usr/src/nvidia-${DRIVER_VER}/nvidia/nv-kernel.o_binary"
+            if [ ! -r "${RM_OBJ_HINT}" ]; then
+                RM_OBJ_HINT="$(find /usr/src -maxdepth 3 -path '/usr/src/nvidia-580*/nvidia/nv-kernel.o_binary' 2>/dev/null | head -n 1 || true)"
+                [ -n "${RM_OBJ_HINT}" ] || RM_OBJ_HINT="/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary"
+            fi
+            echo "error: Ada Lovelace GPU (${PCI_BDF}, dev=${PCI_DEV_HEX}) is missing /lib/firmware/nvidia/ad102/gsp/:${MISSING_ADA_FW}" >&2
+            echo "       Extract 580 Ada GSP boot/scrubber ucode before cutting over the live desktop:" >&2
+            echo "         sudo python3 ${REPO_ROOT}/tools/extract_gsp_boot_ucode.py --rm-object \"${RM_OBJ_HINT}\" --chip ad102 --out-dir /lib/firmware/nvidia" >&2
+            if [ "${NV_RS_ALLOW_MISSING_FW:-0}" != "1" ]; then
+                echo "       Refusing to stop GDM/unbind stock nvidia without required cold-boot firmware (set NV_RS_ALLOW_MISSING_FW=1 to override)." >&2
+                exit 1
+            fi
+        fi
+    fi
+fi
+
 # Resolve the selected MOK certificate using the same key-pair precedence as
 # tools/sign_modules.sh, with certificate-only fallback for pre-signed modules.
 SELECTED_MOK_CERT=""

@@ -70,7 +70,7 @@ static void bridge_op(nvidia_modeset_stack_ptr sp, void *ops_cmd)
 				p[0], p[1], p[2], p[3],
 				(p[3] == NV_RM_DISP_CLASS_COMMON || (p[3] & 0x00f0U) == 0x0070U)
 					? " [DISP]" : "",
-				p[6]);
+				p[10]);
 			break;
 		case NV_RM_KERNEL_OP_CONTROL:
 			pr_info("nvidia_rs_modeset_bridge: op(CTRL hClient=0x%x hObj=0x%x cmd=0x%x%s sz=%u) -> status=0x%x\n",

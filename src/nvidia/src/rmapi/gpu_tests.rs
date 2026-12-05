@@ -5634,7 +5634,7 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
     use super::memory::Backing;
 
     // 1. Ampere GA102 (boot0 = 0x1720_00a1): 3D (0xc797), 2D (0x902d), I2M (0xa140),
-    //    Display (0x0073, 0xc670, 0xc67d, 0xc67e), DispSfUser (0xc671 -> BAR0 0x690000),
+    //    Display (0x0073, 0xc670, 0xc67d, 0xc67e), DispSfUser (0xc671 -> BAR0 0x6f0000),
     //    SemaphoreSurface (0x00da), MemoryExport (0x00e0), Hopper usermode (0xc661 -> BAR0 0x010000).
     {
         let mut node = Box::new(Node::new());
@@ -5710,8 +5710,8 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
         );
     }
 
-    // 2. Ada AD102 (boot0 = 0x1920_00a1): 3D (0xc997), Display (0x0073, 0xc770, 0xc67d, 0xc67e),
-    //    DispSfUser (0xc671 -> BAR0 0x690000).
+    // 2. Ada AD102 (boot0 = 0x1920_00a1): 3D (0xc997), Display (0x0073, 0xc770, 0xc77d, 0xc67e, 0xc67b, 0xc67a),
+    //    DispSfUser (0xc771 -> BAR0 0x6f0000), DispCapabilities (0xc773 -> BAR0 0x640000).
     {
         let mut node = Box::new(Node::new());
         node.gpus
@@ -5735,15 +5735,28 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
         assert_eq!(alloc(&mut node, &who, device, 0x0073, &[]).0, 0);
         let (st, disp) = alloc(&mut node, &who, device, 0xc770, &[]);
         assert_eq!(st, 0);
-        assert_eq!(alloc(&mut node, &who, disp, 0xc67d, &[0; 40]).0, 0);
+        assert_eq!(alloc(&mut node, &who, disp, 0xc77d, &[0; 40]).0, 0);
         assert_eq!(alloc(&mut node, &who, disp, 0xc67e, &[0; 40]).0, 0);
+        assert_eq!(alloc(&mut node, &who, disp, 0xc67b, &[0; 40]).0, 0);
+        assert_eq!(alloc(&mut node, &who, disp, 0xc67a, &[0; 16]).0, 0);
 
-        let (st, sf_user) = alloc(&mut node, &who, subdevice, 0xc671, &[]);
+        let (st, sf_user) = alloc(&mut node, &who, subdevice, 0xc771, &[]);
         assert_eq!(st, 0);
         assert_eq!(
             node.classes.memory.find(client, sf_user).unwrap().backing,
             Backing::Register {
                 offset: 0x6f_0000,
+                bytes: 0x1000,
+                write_only: false,
+                bar1: false,
+            }
+        );
+        let (st, disp_caps) = alloc(&mut node, &who, disp, 0xc773, &[]);
+        assert_eq!(st, 0);
+        assert_eq!(
+            node.classes.memory.find(client, disp_caps).unwrap().backing,
+            Backing::Register {
+                offset: 0x64_0000,
                 bytes: 0x1000,
                 write_only: false,
                 bar1: false,

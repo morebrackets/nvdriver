@@ -14,6 +14,7 @@
  */
 #include <linux/atomic.h>
 #include <linux/capability.h>
+#include <linux/delay.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-fence.h>
 #include <linux/dma-resv.h>
@@ -470,6 +471,7 @@ struct nv_rs_semsurf_wait_cb {
 struct nv_rs_drm_fb {
 	struct drm_framebuffer base;
 	struct nv_rs_gem_object *nv_gem;
+	bool has_modifier;
 };
 
 static inline struct nv_rs_drm_device *to_nv_drm_dev(struct drm_device *dev)
@@ -2352,6 +2354,7 @@ static struct drm_framebuffer *nv_rs_fb_create(
 	}
 
 	nv_fb->nv_gem = to_nv_gem(objs[0]);
+	nv_fb->has_modifier = (mode_cmd->flags & DRM_MODE_FB_MODIFIERS) != 0;
 	for (i = 0; i < num_planes; i++)
 		nv_fb->base.obj[i] = objs[i];
 #ifdef NV_RS_HAVE_DRM_FB_CREATE_FORMAT_INFO
@@ -2523,18 +2526,23 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 	struct nv_rs_kms_head_commit commit;
 
 	(void)state;
-	drm_crtc_vblank_off(crtc);
 	if (nv_dev->kms_dev) {
-		int rc;
+		int rc = 0, tries;
 
 		memset(&commit, 0, sizeof(commit));
 		commit.head = to_nv_crtc(crtc)->head;
 		commit.enable = 0;
-		rc = nv_kms.commit_head(nv_dev->kms_dev, &commit);
+		for (tries = 0; tries < 3; tries++) {
+			rc = nv_kms.commit_head(nv_dev->kms_dev, &commit);
+			if (rc != -EBUSY)
+				break;
+			usleep_range(1000, 2000);
+		}
 		if (rc != 0)
 			pr_warn_ratelimited("nvidia_rs_drm: head %u disable commit failed (%d)\n",
 					    commit.head, rc);
 	}
+	drm_crtc_vblank_off(crtc);
 }
 
 static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
@@ -2584,7 +2592,8 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 			commit.fb_height = ps->fb->height;
 			commit.fb_pitch = ps->fb->pitches[0];
 			commit.fb_format = ps->fb->format ? ps->fb->format->format : 0;
-			commit.fb_modifier = ps->fb->modifier;
+			commit.fb_modifier = nv_fb->has_modifier ?
+					     ps->fb->modifier : DRM_FORMAT_MOD_INVALID;
 			commit.fb_offset = ps->fb->offsets[0];
 			if (nv_fb->nv_gem) {
 				if (nv_fb->nv_gem->kind == NV_RS_GEM_DMABUF &&
@@ -2608,8 +2617,14 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				commit.cursor_mem = cur_fb->nv_gem->kms_mem;
 		}
 		{
-			int rc = nv_kms.commit_head(nv_dev->kms_dev, &commit);
+			int rc = 0, tries;
 
+			for (tries = 0; tries < 3; tries++) {
+				rc = nv_kms.commit_head(nv_dev->kms_dev, &commit);
+				if (rc != -EBUSY)
+					break;
+				usleep_range(1000, 2000);
+			}
 			if (rc != 0)
 				pr_warn_ratelimited("nvidia_rs_drm: head %u flip commit failed (%d)\n",
 						    commit.head, rc);

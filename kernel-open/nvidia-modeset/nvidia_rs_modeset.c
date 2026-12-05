@@ -2298,7 +2298,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	struct nv_rs_kms_head_state *hs;
 	u32 cur_handle;
 	u64 cur_addr;
-	bool needs_modeset, cursor_changed;
+	bool needs_modeset, cursor_changed, will_flip;
 
 	if (!dev->hw_channels_ready || !dev->disp_bar0 || !dev->has_physical_connectors)
 		return 0;
@@ -2346,6 +2346,15 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			 (dev->caps.core_channel_class >= 0xc97dU &&
 			  hs->hw_cursor_addr != cur_addr) ||
 			 (hs->hw_cursor_w != commit->cursor_w);
+	will_flip = dev->win_ready[head] && dev->win_pb[head].cpu_va &&
+		    (commit->primary_mem || commit->primary_dma_addr != 0) &&
+		    commit->fb_width > 0 && commit->fb_height > 0;
+
+	/* Reserve Window pushbuffer space up front so Core modeset/cursor submission is never
+	 * split from a Window flip that times out with -EBUSY. */
+	if (will_flip &&
+	    !nvdisp_pb_make_room(win_ctrl, &dev->win_pb[head], &dev->win_put[head], 128U))
+		return -EBUSY;
 
 	/* 1. Full Core modeset (ONLY on off->on, mode change, connector change, or bpc change).
 	 * Programming Core FIRST guarantees window ownership, format/usage bounds, SOR crossbar,
@@ -2483,9 +2492,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	}
 
 	/* 2. Program Window[head] channel surface geometry, format, storage & address (fast flip path). */
-	if (dev->win_ready[head] && dev->win_pb[head].cpu_va &&
-	    (commit->primary_mem || commit->primary_dma_addr != 0) &&
-	    commit->fb_width > 0 && commit->fb_height > 0) {
+	if (will_flip) {
 		u32 fmt = nvdisp_fourcc_to_hw_fmt(dev->caps.window_channel_class,
 						  commit->fb_format);
 		u32 wh = ((commit->fb_height & 0x7fffU) << 16) |
@@ -2509,8 +2516,6 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			storage = (dev->caps.window_channel_class >= 0xc67eU) ? 0x00U : 0x10U;
 		}
 
-		if (!nvdisp_pb_make_room(win_ctrl, &dev->win_pb[head], &dev->win_put[head], 128U))
-			return -EBUSY;
 		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 				NVDISP_WIN_SET_SIZE, wh);
 		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],

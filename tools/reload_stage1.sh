@@ -25,8 +25,14 @@ if [ -n "${STUCK_NV}" ]; then
 fi
 
 fw_file_exists() {
-    local base="$1"
-    [ -r "${base}" ] || [ -r "${base}.zst" ] || [ -r "${base}.xz" ] || [ -r "${base}.gz" ]
+    local rel="$1"
+    local dir
+    for dir in "/lib/firmware/updates/${KVER}" "/lib/firmware/updates" "/lib/firmware/${KVER}" "/lib/firmware"; do
+        if [ -r "${dir}/${rel}" ] || [ -r "${dir}/${rel}.zst" ] || [ -r "${dir}/${rel}.xz" ]; then
+            return 0
+        fi
+    done
+    return 1
 }
 
 # Ada Lovelace (RTX 40 series) firmware check: cold-boot AD10x requires scrubber-580.bin
@@ -37,12 +43,12 @@ if [ -r "/sys/bus/pci/devices/${PCI_BDF}/device" ]; then
     if [ "${PCI_DEV_NUM}" -ge $((0x2680)) ] && [ "${PCI_DEV_NUM}" -le $((0x28ff)) ]; then
         MISSING_ADA_FW=""
         for fw in bootloader-580.bin booter_load-580.bin booter_unload-580.bin; do
-            if ! fw_file_exists "/lib/firmware/nvidia/ad102/gsp/${fw}"; then
+            if ! fw_file_exists "nvidia/ad102/gsp/${fw}"; then
                 MISSING_ADA_FW="${MISSING_ADA_FW} ${fw}"
             fi
         done
-        if ! fw_file_exists "/lib/firmware/nvidia/ad102/gsp/scrubber-580.bin" && \
-           ! fw_file_exists "/lib/firmware/nvidia/ad102/sec2/scrubber-580.bin"; then
+        if ! fw_file_exists "nvidia/ad102/gsp/scrubber-580.bin" && \
+           ! fw_file_exists "nvidia/ad102/sec2/scrubber-580.bin"; then
             MISSING_ADA_FW="${MISSING_ADA_FW} scrubber-580.bin"
         fi
         if [ -n "${MISSING_ADA_FW}" ]; then

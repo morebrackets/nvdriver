@@ -3671,6 +3671,9 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                         && crate::gsp_bringup::forward_escape(target_gpu, escape, top, params)
                             .is_some()
                     {
+                        if escape == 0x29 {
+                            crate::gsp_route::post_forwarded_free(target_gpu, top);
+                        }
                         return;
                     }
                 }
@@ -3876,6 +3879,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                         && crate::gsp_bringup::forward_escape(target_gpu, escape, top, params_slice)
                             .is_some()
                     {
+                        if escape == 0x29 {
+                            crate::gsp_route::post_forwarded_free(target_gpu, top);
+                        }
                         return 0;
                     }
                 }

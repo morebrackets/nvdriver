@@ -2525,10 +2525,15 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 	(void)state;
 	drm_crtc_vblank_off(crtc);
 	if (nv_dev->kms_dev) {
+		int rc;
+
 		memset(&commit, 0, sizeof(commit));
 		commit.head = to_nv_crtc(crtc)->head;
 		commit.enable = 0;
-		nv_kms.commit_head(nv_dev->kms_dev, &commit);
+		rc = nv_kms.commit_head(nv_dev->kms_dev, &commit);
+		if (rc != 0)
+			pr_warn_ratelimited("nvidia_rs_drm: head %u disable commit failed (%d)\n",
+					    commit.head, rc);
 	}
 }
 
@@ -2602,7 +2607,13 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 			if (cur_fb->nv_gem && cur_fb->nv_gem->kms_mem)
 				commit.cursor_mem = cur_fb->nv_gem->kms_mem;
 		}
-		nv_kms.commit_head(nv_dev->kms_dev, &commit);
+		{
+			int rc = nv_kms.commit_head(nv_dev->kms_dev, &commit);
+
+			if (rc != 0)
+				pr_warn_ratelimited("nvidia_rs_drm: head %u flip commit failed (%d)\n",
+						    commit.head, rc);
+		}
 	}
 
 	if (crtc->state && crtc->state->event) {

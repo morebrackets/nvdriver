@@ -2408,6 +2408,28 @@ fn patch_fb_info_v2_heap(
     Ok(())
 }
 
+/// Cleans up display instance-memory bindings and host modeset records when a `0x29`
+/// (`RM_FREE`) escape is forwarded directly to GSP-RM via `gsp_bringup::forward_escape`
+/// (which returns before `gsp_route::post`). Runs only when the forwarded free succeeded.
+#[inline(never)]
+pub(crate) fn post_forwarded_free(gpu_id: u32, top: &[u8]) {
+    if top.len() < 16 || rd(top, 12) != 0 {
+        return;
+    }
+    let (root, object) = (rd(top, 0), rd(top, 8));
+    if object == root {
+        if let Some(g) = ga10x::get(gpu_id) {
+            disp_instmem_unbind_client(g, root);
+        }
+        purge_modeset_client(root);
+    } else if let Some(g) = ga10x::get(gpu_id) {
+        disp_instmem_unbind_all(g, root, object);
+        purge_and_unbind_modeset(Some(g), root, object);
+    } else {
+        purge_and_unbind_modeset(None, root, object);
+    }
+}
+
 /// After a successful native execution: device / subdevice allocations and frees mirrored into GSP-RM, and the
 /// GSP-RM objects of a GA10x GPU given their kernel-side parts. A GSP-RM failure is returned in the escape's status.
 #[inline(never)]

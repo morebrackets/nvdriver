@@ -1422,6 +1422,8 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 				entry->mem.rm_mem_handle = h_mem;
 				entry->mem.refcount = 1;
 
+				bool ctx_ok = false;
+
 				if (nv_rs_modeset_gsp_register_mem(
 					    dev->gpu_id, dev->h_client, NV_KMS_H_DEVICE,
 					    h_mem, 0x0040U, vram_off, vram_size,
@@ -1430,23 +1432,36 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 					    dev->gpu_id, dev->h_client, NV_KMS_H_DEVICE,
 					    NV_KMS_H_SUBDEVICE, h_ctx, h_mem, 0, 0,
 					    vram_size - 1) == 0) {
-					entry->mem.rm_ctxdma_handle = h_ctx;
+					bool bind_ok = true;
+
 					if (dev->hw_channels_ready) {
 						u32 h;
 
-						(void)nv_rs_modeset_gsp_bind_ctxdma(
-							dev->gpu_id, dev->h_client,
-							NV_KMS_H_CORE_CH, h_ctx);
-						for (h = 0; h < NV_RS_KMS_MAX_HEADS; h++) {
-							if (dev->win_ready[h]) {
-								(void)nv_rs_modeset_gsp_bind_ctxdma(
-									dev->gpu_id,
-									dev->h_client,
-									NV_KMS_H_WIN_CH_BASE + h,
-									h_ctx);
-							}
+						if (nv_rs_modeset_gsp_bind_ctxdma(
+							    dev->gpu_id, dev->h_client,
+							    NV_KMS_H_CORE_CH, h_ctx) != 0)
+							bind_ok = false;
+						for (h = 0; h < NV_RS_KMS_MAX_HEADS && bind_ok; h++) {
+							if (dev->win_ready[h] &&
+							    nv_rs_modeset_gsp_bind_ctxdma(
+								    dev->gpu_id,
+								    dev->h_client,
+								    NV_KMS_H_WIN_CH_BASE + h,
+								    h_ctx) != 0)
+								bind_ok = false;
 						}
 					}
+					if (bind_ok) {
+						entry->mem.rm_ctxdma_handle = h_ctx;
+						ctx_ok = true;
+					} else {
+						kms_rm_free(dev->h_client, NV_KMS_H_DEVICE, h_ctx);
+					}
+				}
+				if (!ctx_ok && dev->caps.window_channel_class < 0xc97eU) {
+					kms_rm_free(dev->h_client, NV_KMS_H_DEVICE, h_mem);
+					kfree(entry);
+					return NULL;
 				}
 
 				mutex_lock(&nv_rs_kms_lock);
@@ -1482,6 +1497,7 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 				u32 slot = (u32)(hid & 0xffffU);
 				u32 h_mem = NV_KMS_H_FB_MEM_BASE + slot;
 				u32 h_ctx = NV_KMS_H_FB_CTX_BASE + slot;
+				bool ctx_ok = false;
 
 				if (nv_rs_modeset_gsp_register_mem(
 					    dev->gpu_id, dev->h_client, NV_KMS_H_DEVICE,
@@ -1492,24 +1508,40 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 						    dev->gpu_id, dev->h_client, NV_KMS_H_DEVICE,
 						    NV_KMS_H_SUBDEVICE, h_ctx, h_mem, 0, 0,
 						    va.size - 1) == 0) {
-						entry->mem.rm_ctxdma_handle = h_ctx;
+						bool bind_ok = true;
+
 						if (dev->hw_channels_ready) {
 							u32 h;
 
-							(void)nv_rs_modeset_gsp_bind_ctxdma(
-								dev->gpu_id, dev->h_client,
-								NV_KMS_H_CORE_CH, h_ctx);
-							for (h = 0; h < NV_RS_KMS_MAX_HEADS; h++) {
-								if (dev->win_ready[h]) {
-									(void)nv_rs_modeset_gsp_bind_ctxdma(
-										dev->gpu_id,
-										dev->h_client,
-										NV_KMS_H_WIN_CH_BASE + h,
-										h_ctx);
-								}
+							if (nv_rs_modeset_gsp_bind_ctxdma(
+								    dev->gpu_id, dev->h_client,
+								    NV_KMS_H_CORE_CH, h_ctx) != 0)
+								bind_ok = false;
+							for (h = 0; h < NV_RS_KMS_MAX_HEADS && bind_ok; h++) {
+								if (dev->win_ready[h] &&
+								    nv_rs_modeset_gsp_bind_ctxdma(
+									    dev->gpu_id,
+									    dev->h_client,
+									    NV_KMS_H_WIN_CH_BASE + h,
+									    h_ctx) != 0)
+									bind_ok = false;
 							}
 						}
+						if (bind_ok) {
+							entry->mem.rm_ctxdma_handle = h_ctx;
+							ctx_ok = true;
+						} else {
+							kms_rm_free(dev->h_client, NV_KMS_H_DEVICE, h_ctx);
+						}
 					}
+				}
+				if (!ctx_ok && dev->caps.window_channel_class < 0xc97eU) {
+					if (entry->mem.rm_mem_handle)
+						kms_rm_free(dev->h_client, NV_KMS_H_DEVICE,
+							    entry->mem.rm_mem_handle);
+					nv_rs_modeset_vram_free(dev->gpu_id, va.token);
+					kfree(entry);
+					return NULL;
 				}
 			}
 
@@ -1862,11 +1894,12 @@ static bool nvdisp_pb_make_room(void __iomem *ch_ctrl,
 	if (!ring || !ch_ctrl)
 		return false;
 	if (*put + need_bytes + 4U > NVDISP_PB_PUT_LIMIT) {
-		/* Wait until [0 .. need_bytes + 16] is clear before writing JUMP or mutating *put. */
+		/* Wait until GPU GET has crossed any prior wrap (get <= *put) AND cleared
+		 * [0 .. need_bytes + 16] before writing JUMP_0 or mutating *put. */
 		for (tries = 0; tries < 4000; tries++) {
 			u32 get = readl(ch_ctrl + 0x004U);
 
-			if (get != 0xffffffffU && get > need_bytes + 16U) {
+			if (get != 0xffffffffU && get <= *put && get > need_bytes + 16U) {
 				ready = true;
 				break;
 			}
@@ -2457,10 +2490,10 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 						  commit->fb_format);
 		u32 wh = ((commit->fb_height & 0x7fffU) << 16) |
 			 (commit->fb_width & 0x7fffU);
-		bool mod_bl = ((commit->fb_modifier >> 56) == 0x03ULL) &&
-			      ((commit->fb_modifier & 0x10ULL) != 0ULL);
-		bool is_bl = mod_bl ||
-			     (commit->primary_mem ? (commit->primary_mem->block_linear != 0) : false);
+		bool is_bl = (commit->fb_modifier == 0ULL) ? false :
+			     (((commit->fb_modifier >> 56) == 0x03ULL) ?
+			      ((commit->fb_modifier & 0x10ULL) != 0ULL) :
+			      (commit->primary_mem ? (commit->primary_mem->block_linear != 0) : false));
 		bool is_vid = commit->primary_mem ? (commit->primary_mem->is_vidmem != 0) : false;
 		u32 storage;
 		u64 addr = is_vid ? (commit->primary_mem->vram_offset + commit->fb_offset)

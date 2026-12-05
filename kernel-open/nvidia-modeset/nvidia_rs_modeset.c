@@ -1566,6 +1566,11 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 	if (!dev->rm_disp_ready || probe_ok)
 		dev->has_physical_connectors = (count > 0);
 
+	if (dev->rm_disp_ready && !probe_ok) {
+		*out_count = 0;
+		return -EIO;
+	}
+
 	/* Headless/VM virtual display fallback when no physical display connectors exist. */
 	if (count == 0 && !dev->has_physical_connectors && virtual_display && max_conns >= 1) {
 		memset(&out_conns[0], 0, sizeof(out_conns[0]));
@@ -2932,7 +2937,7 @@ static void kms_disable_vblank(struct nv_rs_kms_device *dev, u32 head)
 	 * disable_vblank from its softirq vblank-disable timer with IRQs disabled. */
 	spin_lock_irqsave(&hs->vblank_work_lock, flags);
 	atomic_set(&hs->vblank_enabled, 0);
-	if (dev->has_physical_connectors || atomic_read(&hs->vblank_waiters_count) == 0)
+	if (atomic_read(&hs->vblank_waiters_count) == 0)
 		cancel_delayed_work(&hs->vblank_work);
 	spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
 }
@@ -3702,8 +3707,10 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 		}
 		mutex_unlock(&f->lock);
 		mutex_unlock(&nv_rs_modeset_owner_lock);
-		if (drop_dev)
+		if (drop_dev) {
+			kms_cancel_vblank_waiters(drop_dev, f, handle, false);
 			kms_close_device(drop_dev);
+		}
 		return -EFAULT;
 	}
 	kfree(zeros);
@@ -4559,6 +4566,7 @@ static long nv_rs_modeset_move_cursor(struct nv_rs_modeset_file *f,
 		s16 x;
 		s16 y;
 	} req;
+	struct nv_rs_kms_device_slot *dev;
 	struct nv_rs_kms_device *kms_dev = NULL;
 	u32 zero = 0;
 	int rc;
@@ -4571,28 +4579,53 @@ static long nv_rs_modeset_move_cursor(struct nv_rs_modeset_file *f,
 					      req.disp_handle, req.head);
 	if (rc)
 		return rc;
-	if (!nv_rs_modeset_has_disp_head(f, req.device_handle, req.disp_handle, req.head))
-		return -EINVAL;
-	if (nv_rs_modeset_get_device_info(f, req.device_handle, NULL, NULL, NULL, &kms_dev) &&
-	    kms_dev) {
-		mutex_lock(&nv_rs_kms_lock);
-		kms_dev->heads[req.head].cursor_x = req.x;
-		kms_dev->heads[req.head].cursor_y = req.y;
-		if (kms_dev->disp_bar0 && kms_dev->cursor_ready[req.head] &&
-		    kms_dev->caps.cursor_channel_class != 0) {
-			void __iomem *cur_ctrl = kms_dev->disp_bar0 + 0x58000U +
-						 req.head * NV_UDISP_CHANNEL_STRIDE;
-			u32 pos = (((u32)(s32)req.y & 0xffffU) << 16) |
-				  ((u32)(s32)req.x & 0xffffU);
 
-			if (readl(cur_ctrl + 0x008U) >= 2U) {
-				writel(pos, cur_ctrl + 0x208U);
-				writel(0U, cur_ctrl + 0x200U);
-			}
-		}
-		mutex_unlock(&nv_rs_kms_lock);
-		kms_close_device(kms_dev);
+	mutex_lock(&nv_rs_modeset_owner_lock);
+	mutex_lock(&f->lock);
+	dev = nv_rs_modeset_find_device_locked(f, req.device_handle);
+	if (!dev || req.disp_handle < 1u || req.disp_handle > dev->num_disps ||
+	    req.head >= dev->num_heads) {
+		mutex_unlock(&f->lock);
+		mutex_unlock(&nv_rs_modeset_owner_lock);
+		return -EINVAL;
 	}
+	/* Require exclusive display-control ownership before programming shared CursorImm MMIO. */
+	if (!nv_rs_modeset_is_owner_locked(f, dev)) {
+		mutex_unlock(&f->lock);
+		mutex_unlock(&nv_rs_modeset_owner_lock);
+		return -EPERM;
+	}
+	kms_dev = dev->kms_dev;
+	if (!kms_dev) {
+		mutex_unlock(&f->lock);
+		mutex_unlock(&nv_rs_modeset_owner_lock);
+		return -EOPNOTSUPP;
+	}
+	mutex_lock(&nv_rs_kms_lock);
+	if (kms_dev->disp_bar0 && kms_dev->cursor_ready[req.head] &&
+	    kms_dev->caps.cursor_channel_class != 0) {
+		void __iomem *cur_ctrl = kms_dev->disp_bar0 + 0x58000U +
+					 req.head * NV_UDISP_CHANNEL_STRIDE;
+		u32 pos = (((u32)(s32)req.y & 0xffffU) << 16) |
+			  ((u32)(s32)req.x & 0xffffU);
+
+		if (readl(cur_ctrl + 0x008U) >= 2U) {
+			writel(pos, cur_ctrl + 0x208U);
+			writel(0U, cur_ctrl + 0x200U);
+			kms_dev->heads[req.head].cursor_x = req.x;
+			kms_dev->heads[req.head].cursor_y = req.y;
+			rc = 0;
+		} else {
+			rc = -EBUSY;
+		}
+	} else {
+		rc = -EOPNOTSUPP;
+	}
+	mutex_unlock(&nv_rs_kms_lock);
+	mutex_unlock(&f->lock);
+	mutex_unlock(&nv_rs_modeset_owner_lock);
+	if (rc)
+		return rc;
 	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 16u, &zero, sizeof(zero)))
 		return -EFAULT;
 	return 0;
@@ -5724,7 +5757,11 @@ static long nv_rs_modeset_validate_mode(struct nv_rs_modeset_file *f,
 	memcpy(&vss, req_buf + 0xc0u + 24u, 2);
 	memcpy(&vse, req_buf + 0xc0u + 26u, 2);
 	memcpy(&vt, req_buf + 0xc0u + 28u, 2);
-	mt.pixel_clock_khz = (u32)div_u64(pclk_hz, 1000u);
+	{
+		u64 pclk_khz = div_u64(pclk_hz, 1000u);
+
+		mt.pixel_clock_khz = (pclk_khz > 2400000ULL) ? 0u : (u32)pclk_khz;
+	}
 	mt.hdisplay = hv;
 	mt.hsync_start = hss;
 	mt.hsync_end = hse;
@@ -5744,7 +5781,8 @@ static long nv_rs_modeset_validate_mode(struct nv_rs_modeset_file *f,
 	if (req_buf[0xc0u + 39u])
 		mt.flags |= 0x08u;
 
-	valid = nv_rs_modeset_check_mode_validation(req_buf + 12u, &mt);
+	valid = (mt.pixel_clock_khz != 0u) &&
+		nv_rs_modeset_check_mode_validation(req_buf + 12u, &mt);
 	kfree(req_buf);
 
 	reply = kzalloc(0x160u, GFP_KERNEL);
@@ -5886,17 +5924,16 @@ static long nv_rs_modeset_set_dpy_attribute(struct nv_rs_modeset_file *f,
 			return -EPERM;
 		if (req.value < vv.min_or_mask || req.value > vv.max_val)
 			return -EINVAL;
-		if (req.attr == 0u || req.attr == 16u || req.attr == 29u)
-			return -EOPNOTSUPP;
 	}
-	/* Copy the zero reply before publishing shared state so an -EFAULT leaves no mutation. */
-	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 24u, &zero, sizeof(zero)))
-		return -EFAULT;
-
+	/* Delegate to Rust backend (returns -EOPNOTSUPP for unwired attributes without mutation). */
 	mutex_lock(&nv_rs_modeset_owner_lock);
 	rc = nv_rs_nvkms_dpy_attr_set(rm_dev_id, req.dpy_id, req.attr, req.value);
 	mutex_unlock(&nv_rs_modeset_owner_lock);
-	return rc;
+	if (rc)
+		return rc;
+	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 24u, &zero, sizeof(zero)))
+		return -EFAULT;
+	return 0;
 }
 
 static long nv_rs_modeset_get_dpy_attribute(struct nv_rs_modeset_file *f,
@@ -6043,14 +6080,15 @@ static long nv_rs_modeset_set_disp_attribute(struct nv_rs_modeset_file *f,
 		if (req.value < vv.min_or_mask || req.value > vv.max_val)
 			return -EINVAL;
 	}
-	/* Copy the zero reply before publishing shared state so an -EFAULT leaves no mutation. */
-	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 24u, &zero, sizeof(zero)))
-		return -EFAULT;
-
+	/* Delegate to Rust backend (returns -EOPNOTSUPP for unwired attributes without mutation). */
 	mutex_lock(&nv_rs_modeset_owner_lock);
 	rc = nv_rs_nvkms_disp_attr_set(rm_dev_id, req.disp_handle, req.attr, req.value);
 	mutex_unlock(&nv_rs_modeset_owner_lock);
-	return rc;
+	if (rc)
+		return rc;
+	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 24u, &zero, sizeof(zero)))
+		return -EFAULT;
+	return 0;
 }
 
 static long nv_rs_modeset_get_disp_attribute(struct nv_rs_modeset_file *f,

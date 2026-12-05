@@ -1671,30 +1671,9 @@ impl DisplayControlState {
         if value < spec.min_or_mask || value > spec.max_val {
             return Err(EINVAL);
         }
-        // BacklightBrightness (0), RequestedColorRange (16), and Dpms (29) have no hardware
-        // backend wired yet; do not mutate readback state and report honest -EOPNOTSUPP.
-        if matches!(attr, 0 | 16 | 29) {
-            return Err(EOPNOTSUPP);
-        }
-        let mut free_idx = None;
-        for (idx, e) in self.dpy_attrs.iter_mut().enumerate() {
-            if e.in_use && e.rm_device_id == rm_device_id && e.dpy_id == dpy_id && e.attr == attr {
-                e.value = value;
-                return Ok(());
-            }
-            if !e.in_use && free_idx.is_none() {
-                free_idx = Some(idx);
-            }
-        }
-        let idx = free_idx.ok_or(ENOSPC)?;
-        self.dpy_attrs[idx] = DpyAttrOverride {
-            in_use: true,
-            rm_device_id,
-            dpy_id,
-            attr,
-            value,
-        };
-        Ok(())
+        // No DPY attribute write is wired to display hardware yet; do not store fake
+        // readback overrides and report honest -EOPNOTSUPP.
+        Err(EOPNOTSUPP)
     }
 
     pub fn get_dpy_attr(&self, rm_device_id: u32, dpy_id: u32, attr: u32) -> Result<i64, i32> {
@@ -1727,34 +1706,9 @@ impl DisplayControlState {
         if value < spec.min_or_mask || value > spec.max_val {
             return Err(EINVAL);
         }
-        // BacklightBrightness (0), RequestedColorRange (16), and Dpms (29) have no hardware
-        // backend wired yet; do not mutate readback state and report honest -EOPNOTSUPP.
-        if matches!(attr, 0 | 16 | 29) {
-            return Err(EOPNOTSUPP);
-        }
-        let mut free_idx = None;
-        for (idx, e) in self.disp_attrs.iter_mut().enumerate() {
-            if e.in_use
-                && e.rm_device_id == rm_device_id
-                && e.disp_handle == disp_handle
-                && e.attr == attr
-            {
-                e.value = value;
-                return Ok(());
-            }
-            if !e.in_use && free_idx.is_none() {
-                free_idx = Some(idx);
-            }
-        }
-        let idx = free_idx.ok_or(ENOSPC)?;
-        self.disp_attrs[idx] = DispAttrOverride {
-            in_use: true,
-            rm_device_id,
-            disp_handle,
-            attr,
-            value,
-        };
-        Ok(())
+        // No DISP attribute write is wired to display hardware yet; do not store fake
+        // readback overrides and report honest -EOPNOTSUPP.
+        Err(EOPNOTSUPP)
     }
 
     pub fn get_disp_attr(
@@ -2247,15 +2201,17 @@ mod tests {
         assert_eq!(st.get_dpy_attr(0, 1, 17), Ok(0)); // CurrentColorRange
         assert_eq!(st.get_dpy_attr(0, 1, 19), Ok(2)); // DigitalSignal = DISPLAYPORT
         assert_eq!(st.get_dpy_attr(0, 1, 10), Ok(0)); // DigitalVibrance default
-        assert_eq!(st.set_dpy_attr(0, 1, 10, 256), Ok(()));
-        assert_eq!(st.get_dpy_attr(0, 1, 10), Ok(256));
+        assert_eq!(st.set_dpy_attr(0, 1, 10, 256), Err(EOPNOTSUPP));
+        assert_eq!(st.get_dpy_attr(0, 1, 10), Ok(0)); // unchanged default
         assert_eq!(st.set_dpy_attr(0, 1, 10, 5000), Err(EINVAL)); // out of range
         assert_eq!(st.set_dpy_attr(0, 1, 1, 10), Err(EPERM)); // Scanline read-only
         assert_eq!(st.get_dpy_attr(0, 1, 99), Err(EINVAL));
 
         assert_eq!(st.get_disp_attr(0, 1, 1), Ok(0));
-        assert_eq!(st.set_disp_attr(0, 1, 1, 42), Ok(()));
-        assert_eq!(st.get_disp_attr(0, 1, 1), Ok(42));
+        assert_eq!(st.set_disp_attr(0, 1, 1, 42), Err(EOPNOTSUPP));
+        assert_eq!(st.get_disp_attr(0, 1, 1), Ok(0)); // unchanged default
+        assert_eq!(st.set_disp_attr(0, 1, 0, 1), Err(EPERM)); // Backlight read-only
+        assert_eq!(st.set_disp_attr(0, 1, 1, -1), Err(EINVAL)); // out of range
 
         let vs = st.enable_vblank_sync(10, 1, 0, 0).unwrap();
         assert_eq!(st.disable_vblank_sync(10, 1, 0, vs), Ok(()));

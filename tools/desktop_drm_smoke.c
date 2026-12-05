@@ -1696,13 +1696,19 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		if (nvkms_call(ms_fd, 10, cur, sizeof(cur)) == 0 || errno != EOPNOTSUPP)
 			MS_FAIL(37);
 
+		/* Unauthorized non-owner ms_fd2 must fail MOVE_CURSOR with EPERM. */
 		memset(mcur, 0, sizeof(mcur));
-		memcpy(mcur + 0, &dev_h, 4);
+		memcpy(mcur + 0, &dev_h2, 4);
 		memcpy(mcur + 4, &disp_h, 4);
 		memcpy(mcur + 8, &head, 4);
 		memcpy(mcur + 12, &cx, 2);
 		memcpy(mcur + 14, &cy, 2);
-		if (nvkms_call(ms_fd, 11, mcur, sizeof(mcur)) != 0)
+		if (nvkms_call(ms_fd2, 11, mcur, sizeof(mcur)) == 0 || errno != EPERM)
+			MS_FAIL(38);
+
+		/* Authorized owner gets honest EOPNOTSUPP on headless/virtual QEMU without CursorImm. */
+		memcpy(mcur + 0, &dev_h, 4);
+		if (nvkms_call(ms_fd, 11, mcur, sizeof(mcur)) == 0 || errno != EOPNOTSUPP)
 			MS_FAIL(38);
 
 		memset(lut, 0, sizeof(lut));
@@ -1766,7 +1772,7 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		memcpy(sbuf + 8, &dpy_id, 4);
 		memcpy(sbuf + 12, &dpy_attr, 4);
 		memcpy(sbuf + 16, &set_v, 8);
-		if (nvkms_call(ms_fd, 22, sbuf, sizeof(sbuf)) != 0)
+		if (nvkms_call(ms_fd, 22, sbuf, sizeof(sbuf)) == 0 || errno != EOPNOTSUPP)
 			MS_FAIL(46);
 
 		memset(gbuf, 0, sizeof(gbuf));
@@ -1777,7 +1783,7 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		if (nvkms_call(ms_fd, 23, gbuf, sizeof(gbuf)) != 0)
 			MS_FAIL(47);
 		memcpy(&got_v, gbuf + 16, 8);
-		if (got_v != 128)
+		if (got_v != 0)
 			MS_FAIL(48);
 
 		memset(vbuf, 0, sizeof(vbuf));
@@ -1821,7 +1827,7 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		memcpy(sbuf + 4, &disp_h, 4);
 		memcpy(sbuf + 8, &disp_attr, 4);
 		memcpy(sbuf + 16, &set_v, 8);
-		if (nvkms_call(ms_fd, 25, sbuf, sizeof(sbuf)) != 0)
+		if (nvkms_call(ms_fd, 25, sbuf, sizeof(sbuf)) == 0 || errno != EOPNOTSUPP)
 			MS_FAIL(51);
 
 		memset(gbuf, 0, sizeof(gbuf));
@@ -1831,7 +1837,7 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		if (nvkms_call(ms_fd, 26, gbuf, sizeof(gbuf)) != 0)
 			MS_FAIL(52);
 		memcpy(&got_v, gbuf + 16, 8);
-		if (got_v != 42)
+		if (got_v != 0)
 			MS_FAIL(53);
 
 		memset(vbuf, 0, sizeof(vbuf));

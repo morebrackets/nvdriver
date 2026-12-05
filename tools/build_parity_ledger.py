@@ -601,8 +601,10 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
     # AND the corresponding dedicated unit test exists in nvkms/mod.rs.
     # Commands without hardware/full-decode backends remain honestly PARTIAL:
     # - 9, 10, 15: userspace NVKMS full SetMode/SetCursorImage/Flip surface commit
+    # - 11: hardware CursorImm move (requires display ownership; returns -EOPNOTSUPP without CursorImm)
     # - 12, 13: hardware LUT programming / LUT notifier
     # - 14: hardware base-channel idle wait
+    # - 22, 25: hardware DPY/DISP attribute writes (return -EOPNOTSUPP until wired to display HW)
     # - 28..31: Quadro Sync framelock (numFrameLocks == 0)
     # - 33: chardev event interest producer (nonzero mask returns -EOPNOTSUPP)
     # - 35, 36: 3DVision dongle/Aegis
@@ -624,17 +626,14 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
         6: ("nv_rs_nvkms_edid_name(", "test_query_dpy_dynamic_data"),
         7: ("nv_rs_nvkms_mode_from_edid(", "test_validate_mode_index"),
         8: ("nv_rs_nvkms_validate_mode(", "test_validate_mode"),
-        11: ("nv_rs_nvkms_validate_move_cursor(", "test_move_cursor"),
         16: ("nv_rs_nvkms_validate_declare_dynamic_dpy_interest(", "test_declare_dynamic_dpy_interest"),
         17: ("nv_rs_nvkms_surface_register(", "test_register_surface"),
         18: ("nv_rs_nvkms_surface_unregister(", "test_unregister_surface"),
         19: ("nv_rs_nvkms_surface_grant(", "test_grant_surface"),
         20: ("nv_rs_nvkms_surface_acquire(", "test_acquire_surface"),
         21: ("nv_rs_nvkms_surface_release(", "test_release_surface"),
-        22: ("nv_rs_nvkms_dpy_attr_set(", "test_set_dpy_attribute"),
         23: ("nv_rs_nvkms_dpy_attr_get(", "test_get_dpy_attribute"),
         24: ("nv_rs_nvkms_dpy_attr_valid(", "test_get_dpy_attribute_valid_values"),
-        25: ("nv_rs_nvkms_disp_attr_set(", "test_set_disp_attribute"),
         26: ("nv_rs_nvkms_disp_attr_get(", "test_get_disp_attribute"),
         27: ("nv_rs_nvkms_disp_attr_valid(", "test_get_disp_attribute_valid_values"),
         32: ("nv_rs_nvkms_validate_get_next_event(", "test_get_next_event"),

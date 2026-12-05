@@ -265,8 +265,10 @@ impl PermissionTable {
 
     /// Finalizes `ACQUIRE_PERMISSIONS` after reply copyout succeeds: publishes ONLY the
     /// tentative acquired permission row matching `(grant_file_id, pending_token)` and
-    /// releases its reserved one-shot grant slot.
+    /// consumes the reserved one-shot grant slot only when that acquisition is still live
+    /// (if a concurrent `FREE_DEVICE` already removed the tentative row, un-reserve instead).
     pub fn commit_acquire(&mut self, grant_file_id: u64, pending_token: u64) {
+        let mut found_acq = false;
         for a in &mut self.acquires {
             if a.in_use
                 && a.pending_commit
@@ -275,6 +277,7 @@ impl PermissionTable {
             {
                 a.pending_commit = false;
                 a.pending_token = 0;
+                found_acq = true;
                 break;
             }
         }
@@ -284,7 +287,9 @@ impl PermissionTable {
                 && g.grant_file_id == grant_file_id
                 && g.pending_token == pending_token
             {
-                g.in_use = false;
+                if found_acq {
+                    g.in_use = false;
+                }
                 g.pending_commit = false;
                 g.pending_token = 0;
                 break;
@@ -922,12 +927,15 @@ impl SwapGroupRegistry {
         Ok((handle, tok))
     }
 
-    /// Finalizes `ACQUIRE_SWAP_GROUP` after reply copyout succeeds, releasing ONLY the
-    /// reserved one-shot grant slot matching `(grant_file_id, pending_token)`.
+    /// Finalizes `ACQUIRE_SWAP_GROUP` after reply copyout succeeds, consuming ONLY the
+    /// reserved one-shot grant slot matching `(grant_file_id, pending_token)` when its
+    /// tentative acquisition is still live (un-reserving if concurrent `FREE_DEVICE` cleared it).
     pub fn commit_acquire(&mut self, grant_file_id: u64, pending_token: u64) {
+        let mut found_acq = false;
         for ac in &mut self.acquires {
             if ac.in_use && ac.pending_token == pending_token {
                 ac.pending_token = 0;
+                found_acq = true;
                 break;
             }
         }
@@ -937,7 +945,9 @@ impl SwapGroupRegistry {
                 && gr.grant_file_id == grant_file_id
                 && gr.pending_token == pending_token
             {
-                gr.in_use = false;
+                if found_acq {
+                    gr.in_use = false;
+                }
                 gr.pending_commit = false;
                 gr.pending_token = 0;
                 break;
@@ -2132,12 +2142,15 @@ mod tests {
         assert_eq!(out_payload[0], 0x02);
         pt.commit_acquire(24, tok5);
 
-        // Stale commit_acquire with an older token must NOT publish a newer tentative row.
+        // Stale commit_acquire with an older token must NOT publish a newer tentative row
+        // (tested on distinct acquirer file 34 so no prior committed grant masks the check).
         assert_eq!(pt.grant(10, 2, 0, 24, PERM_TYPE_MODESET, &ms2), Ok(()));
-        let (pt6, tok6) = pt.acquire(33, 4, 0, 24, &mut out_payload).unwrap();
+        let (pt6, tok6) = pt.acquire(34, 5, 0, 24, &mut out_payload).unwrap();
         assert_eq!(pt6, PERM_TYPE_MODESET);
         pt.commit_acquire(24, tok4);
-        pt.rollback_acquire(33, 4, 24, tok6);
+        assert!(!pt.has_permission(34, 0, PERM_TYPE_MODESET));
+        pt.rollback_acquire(34, 5, 24, tok6);
+        assert!(!pt.has_permission(34, 0, PERM_TYPE_MODESET));
         assert!(pt.has_permission(33, 0, PERM_TYPE_MODESET));
         assert_eq!(pt.revoke(10, 0, 1 << PERM_TYPE_MODESET, 0), Ok(()));
 

@@ -617,6 +617,7 @@ struct nv_rs_kms_head_state {
 	struct list_head vblank_waiters;
 	atomic_t vblank_waiters_count;
 	atomic64_t hw_vblank_seq;
+	spinlock_t vblank_work_lock;
 	struct mutex vblank_deliver_lock;
 	struct nv_rs_kms_mode_timings mode;
 };
@@ -1201,6 +1202,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		atomic_set(&dev->heads[i].vblank_enabled, 0);
 		atomic_set(&dev->heads[i].vblank_waiters_count, 0);
 		atomic64_set(&dev->heads[i].hw_vblank_seq, 0);
+		spin_lock_init(&dev->heads[i].vblank_work_lock);
 		mutex_init(&dev->heads[i].vblank_deliver_lock);
 		dev->heads[i].vblank_irq_slot = -1;
 		INIT_LIST_HEAD(&dev->heads[i].vblank_waiters);
@@ -1460,6 +1462,10 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 			u32 retries;
 			bool conn_state_ok = false;
 
+			/* Record physical-connector presence as soon as GET_SUPPORTED reports
+			 * hardware displays so a transient GET_CONNECT_STATE failure never leaves
+			 * has_physical_connectors == false on a new device. */
+			dev->has_physical_connectors = true;
 			for (retries = 0; retries < 5; retries++) {
 				u32 st;
 
@@ -2452,32 +2458,36 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 static int kms_enable_vblank(struct nv_rs_kms_device *dev, u32 head)
 {
 	struct nv_rs_kms_head_state *hs;
+	unsigned long flags;
 
 	if (!dev || head >= dev->num_heads)
 		return -EINVAL;
 
 	hs = &dev->heads[head];
+	spin_lock_irqsave(&hs->vblank_work_lock, flags);
 	if (atomic_xchg(&hs->vblank_enabled, 1) == 0 && nv_rs_kms_wq)
 		queue_delayed_work(nv_rs_kms_wq, &hs->vblank_work,
 				   kms_vblank_delay_jiffies(hs));
+	spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
 	return 0;
 }
 
 static void kms_disable_vblank(struct nv_rs_kms_device *dev, u32 head)
 {
 	struct nv_rs_kms_head_state *hs;
+	unsigned long flags;
 
 	if (!dev || head >= dev->num_heads)
 		return;
 
 	hs = &dev->heads[head];
-	/* Serialize with NOTIFY_VBLANK registration so a virtual waiter cannot be
-	 * added between reading vblank_waiters_count and cancelling vblank_work. */
-	mutex_lock(&nv_rs_kms_lock);
+	/* Use irq-safe spinlock (never sleeping mutex) because DRM core invokes
+	 * disable_vblank from its softirq vblank-disable timer with IRQs disabled. */
+	spin_lock_irqsave(&hs->vblank_work_lock, flags);
 	atomic_set(&hs->vblank_enabled, 0);
 	if (dev->has_physical_connectors || atomic_read(&hs->vblank_waiters_count) == 0)
 		cancel_delayed_work(&hs->vblank_work);
-	mutex_unlock(&nv_rs_kms_lock);
+	spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
 }
 
 static int kms_get_crc32(struct nv_rs_kms_device *dev, u32 head,
@@ -4701,20 +4711,27 @@ static long nv_rs_modeset_notify_vblank(struct nv_rs_modeset_file *f,
 		return -EINVAL;
 	}
 	mutex_lock(&nv_rs_kms_lock);
-	waiter->is_hw = kms_dev->has_physical_connectors;
-	waiter->arm_seq = (u64)atomic64_read(&kms_dev->heads[req[2]].hw_vblank_seq);
-	list_add_tail(&waiter->link, &kms_dev->heads[req[2]].vblank_waiters);
-	atomic_inc(&kms_dev->heads[req[2]].vblank_waiters_count);
-	/* On physical displays, real HW vblank IRQs wake vblank_work via kms_vblank_irq_trampoline;
-	 * re-check hw_vblank_seq after publishing the waiter so an IRQ racing between arm_seq
-	 * and vblank_waiters_count still delivers promptly. */
-	if (kms_dev->has_physical_connectors) {
-		if ((u64)atomic64_read(&kms_dev->heads[req[2]].hw_vblank_seq) > waiter->arm_seq &&
-		    nv_rs_kms_wq)
-			queue_delayed_work(nv_rs_kms_wq, &kms_dev->heads[req[2]].vblank_work, 0);
-	} else if (nv_rs_kms_wq) {
-		queue_delayed_work(nv_rs_kms_wq, &kms_dev->heads[req[2]].vblank_work,
-				   kms_vblank_delay_jiffies(&kms_dev->heads[req[2]]));
+	{
+		struct nv_rs_kms_head_state *hs = &kms_dev->heads[req[2]];
+		unsigned long flags;
+
+		waiter->is_hw = kms_dev->has_physical_connectors;
+		waiter->arm_seq = (u64)atomic64_read(&hs->hw_vblank_seq);
+		list_add_tail(&waiter->link, &hs->vblank_waiters);
+		spin_lock_irqsave(&hs->vblank_work_lock, flags);
+		atomic_inc(&hs->vblank_waiters_count);
+		/* On physical displays, real HW vblank IRQs wake vblank_work via kms_vblank_irq_trampoline;
+		 * re-check hw_vblank_seq after publishing the waiter so an IRQ racing between arm_seq
+		 * and vblank_waiters_count still delivers promptly. */
+		if (kms_dev->has_physical_connectors) {
+			if ((u64)atomic64_read(&hs->hw_vblank_seq) > waiter->arm_seq &&
+			    nv_rs_kms_wq)
+				queue_delayed_work(nv_rs_kms_wq, &hs->vblank_work, 0);
+		} else if (nv_rs_kms_wq) {
+			queue_delayed_work(nv_rs_kms_wq, &hs->vblank_work,
+					   kms_vblank_delay_jiffies(hs));
+		}
+		spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
 	}
 	mutex_unlock(&nv_rs_kms_lock);
 	mutex_unlock(&f->lock);

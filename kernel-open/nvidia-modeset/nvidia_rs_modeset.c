@@ -2105,67 +2105,82 @@ static bool kms_set_sor_flush_mode_gsp(struct nv_rs_kms_device *dev, u32 sor,
 
 /* Issues 4-stage NV0073_CTRL_CMD_DP2X_LINK_TRAINING_CTRL (0x00731383, 24 bytes) for
  * Blackwell RTX 50 DP 2.1 UHBR10 / UHBR13.5 / UHBR20 (128b/132b channel coding).
- * Checks both RM control status and the reply `err` field (+0x14) after every stage.
- * Returns true only when all stages and SOR flush exit succeed. */
+ * Tries each GPU-supported UHBR rate that carries req_mbps in ascending order so a
+ * sink lacking an intermediate rate (e.g. UHBR13.5) cleanly falls through to a higher
+ * mutually supported rate (e.g. UHBR20). Checks both RM control status and the reply
+ * `err` field (+0x14) after every stage. Returns true only when SOR flush entry, all
+ * four training stages for a candidate rate, and SOR flush exit succeed. */
 static bool kms_train_dp2x_uhbr_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 				    u32 sor, u32 head, u64 req_mbps, u32 uhbr_mask)
 {
+	static const struct {
+		u32 mask_bit;
+		u32 bw_code;
+		u64 max_mbps;
+	} uhbr_rates[3] = {
+		{ 0x1U, 0x0aU, 38680ULL }, /* UHBR10.0 (~38680 Mbps usable, 4 lanes) */
+		{ 0x2U, 0x0bU, 52220ULL }, /* UHBR13.5 (~52220 Mbps usable, 4 lanes) */
+		{ 0x4U, 0x0cU, 77370ULL }, /* UHBR20.0 (~77370 Mbps usable, 4 lanes) */
+	};
 	static const u32 stages[4] = {
 		0x00000003U, /* SETTING_TRUE | SET_PRE_LT  (1 << 1) */
 		0x00000005U, /* SETTING_TRUE | SET_CHNL_EQ (2 << 1) */
 		0x00000007U, /* SETTING_TRUE | SET_CDS     (3 << 1) */
 		0x00000009U, /* SETTING_TRUE | SET_POST_LT (4 << 1) */
 	};
-	u32 bw_code = 0U;
-	u32 data, i;
-	bool ok = true;
-	bool flush_entered, flush_ok = true;
+	bool has_candidate = false;
+	bool trained = false;
+	bool flush_ok;
+	u32 c, i;
 
-	/* Select lowest supported UHBR rate that fits uncompressed 4-lane 128b/132b stream:
-	 * usable rates: UHBR10 ~38680 Mbps (bit 0), UHBR13.5 ~52220 Mbps (bit 1),
-	 * UHBR20 ~77370 Mbps (bit 2). */
-	if (req_mbps <= 38680ULL) {
-		if (uhbr_mask & 0x1U)
-			bw_code = 0x0aU; /* UHBR10.0 */
-		else if (uhbr_mask & 0x2U)
-			bw_code = 0x0bU; /* UHBR13.5 */
-		else if (uhbr_mask & 0x4U)
-			bw_code = 0x0cU; /* UHBR20.0 */
-	} else if (req_mbps <= 52220ULL) {
-		if (uhbr_mask & 0x2U)
-			bw_code = 0x0bU; /* UHBR13.5 */
-		else if (uhbr_mask & 0x4U)
-			bw_code = 0x0cU; /* UHBR20.0 */
-	} else if (req_mbps <= 77370ULL) {
-		if (uhbr_mask & 0x4U)
-			bw_code = 0x0cU; /* UHBR20.0 */
-	}
-	if (bw_code == 0U)
-		return false;
-
-	data = ((bw_code & 0xfU) << 4) | 4U; /* 4 lanes */
-	flush_entered = kms_set_sor_flush_mode_gsp(dev, sor, head, true);
-	for (i = 0; i < ARRAY_SIZE(stages); i++) {
-		u8 params[24];
-		u32 cmd = stages[i];
-		u32 st, err = 0;
-
-		memset(params, 0, sizeof(params));
-		memcpy(params + 0x04, &dpy_id, sizeof(dpy_id));
-		memcpy(params + 0x08, &cmd, sizeof(cmd));
-		memcpy(params + 0x0c, &data, sizeof(data));
-		st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
-				    NV0073_CMD_DP2X_LINK_TRAINING_CTRL,
-				    params, sizeof(params));
-		memcpy(&err, params + 0x14, sizeof(err));
-		if (st != 0 || err != 0) {
-			ok = false;
+	for (c = 0; c < ARRAY_SIZE(uhbr_rates); c++) {
+		if ((uhbr_mask & uhbr_rates[c].mask_bit) &&
+		    req_mbps <= uhbr_rates[c].max_mbps) {
+			has_candidate = true;
 			break;
 		}
 	}
-	if (flush_entered)
-		flush_ok = kms_set_sor_flush_mode_gsp(dev, sor, head, false);
-	return ok && flush_ok;
+	if (!has_candidate)
+		return false;
+
+	if (!kms_set_sor_flush_mode_gsp(dev, sor, head, true))
+		return false;
+
+	for (c = 0; c < ARRAY_SIZE(uhbr_rates); c++) {
+		u32 data;
+		bool stage_ok = true;
+
+		if (!(uhbr_mask & uhbr_rates[c].mask_bit) ||
+		    req_mbps > uhbr_rates[c].max_mbps)
+			continue;
+
+		data = ((uhbr_rates[c].bw_code & 0xfU) << 4) | 4U; /* 4 lanes */
+		for (i = 0; i < ARRAY_SIZE(stages); i++) {
+			u8 params[24];
+			u32 cmd = stages[i];
+			u32 st, err = 0;
+
+			memset(params, 0, sizeof(params));
+			memcpy(params + 0x04, &dpy_id, sizeof(dpy_id));
+			memcpy(params + 0x08, &cmd, sizeof(cmd));
+			memcpy(params + 0x0c, &data, sizeof(data));
+			st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
+					    NV0073_CMD_DP2X_LINK_TRAINING_CTRL,
+					    params, sizeof(params));
+			memcpy(&err, params + 0x14, sizeof(err));
+			if (st != 0 || err != 0) {
+				stage_ok = false;
+				break;
+			}
+		}
+		if (stage_ok) {
+			trained = true;
+			break;
+		}
+	}
+
+	flush_ok = kms_set_sor_flush_mode_gsp(dev, sor, head, false);
+	return trained && flush_ok;
 }
 
 /* Issues NV0073_CTRL_CMD_DP_CTRL (0x00731343, 28 bytes, REA _nv000100kms / DPSerializerLinkTrain)

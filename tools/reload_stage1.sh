@@ -65,7 +65,8 @@ if [ -r "/sys/bus/pci/devices/${PCI_BDF}/device" ]; then
                 exit 1
             fi
         fi
-    elif [ "${PCI_DEV_NUM}" -ge $((0x2b80)) ] && [ "${PCI_DEV_NUM}" -le $((0x2fff)) ]; then
+    elif { [ "${PCI_DEV_NUM}" -ge $((0x2b80)) ] && [ "${PCI_DEV_NUM}" -le $((0x2dff)) ]; } || \
+         { [ "${PCI_DEV_NUM}" -ge $((0x2f00)) ] && [ "${PCI_DEV_NUM}" -le $((0x2fff)) ]; }; then
         MISSING_BW_FW=""
         for fw in bootloader-580.bin fmc-580.bin; do
             if ! fw_file_exists "nvidia/gb202/gsp/${fw}"; then

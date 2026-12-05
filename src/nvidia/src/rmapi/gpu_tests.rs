@@ -5764,8 +5764,10 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
         );
     }
 
-    // 3. Blackwell GB202 (boot0 = 0x1b20_00a1): 3D (0xcd97), DispSfUser (0xc971 -> BAR0 0x6f0000),
-    //    Blackwell usermode (0xc761 -> BAR0 0x010000), SemaphoreSurface (0x00da), MemoryExport (0x00e0).
+    // 3. Blackwell GB202 (boot0 = 0x1b20_00a1): GPFIFO (0xca6f), 3D (0xce97),
+    //    Disp (0xca70), Core/Win/WinImm/Cur (0xca7d/0xca7e/0xca7b/0xca7a),
+    //    DispSfUser (0xca71 -> BAR0 0x6f0000), DispCapabilities (0xca73 -> BAR0 0x640000),
+    //    Blackwell usermode (0xc761 -> BAR0 0xbb0000), SemaphoreSurface (0x00da), MemoryExport (0x00e0).
     {
         let mut node = Box::new(Node::new());
         node.gpus
@@ -5780,22 +5782,39 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
         let (st, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
         assert_eq!(st, 0);
 
-        let (st, channel) = alloc(&mut node, &who, device, 0xc96f, &[0; 368]);
+        let (st, channel) = alloc(&mut node, &who, device, 0xca6f, &[0; 368]);
         assert_eq!(st, 0);
-        assert_eq!(alloc(&mut node, &who, channel, 0xcd97, &[0; 16]).0, 0);
+        assert_eq!(alloc(&mut node, &who, channel, 0xce97, &[0; 16]).0, 0);
         assert_eq!(alloc(&mut node, &who, channel, 0x902d, &[0; 16]).0, 0);
         assert_eq!(alloc(&mut node, &who, channel, 0xa140, &[0; 16]).0, 0);
 
         assert_eq!(alloc(&mut node, &who, device, 0x0073, &[]).0, 0);
-        assert_eq!(alloc(&mut node, &who, device, 0xc770, &[]).0, 0);
+        let (st, disp) = alloc(&mut node, &who, device, 0xca70, &[]);
+        assert_eq!(st, 0);
+        assert_eq!(alloc(&mut node, &who, disp, 0xca7d, &[0; 40]).0, 0);
+        assert_eq!(alloc(&mut node, &who, disp, 0xca7e, &[0; 40]).0, 0);
+        assert_eq!(alloc(&mut node, &who, disp, 0xca7b, &[0; 40]).0, 0);
+        assert_eq!(alloc(&mut node, &who, disp, 0xca7a, &[0; 16]).0, 0);
 
-        // Blackwell DispSfUser (0xc971) maps BAR0 0x6f0000 (4 KiB).
-        let (st, sf_user) = alloc(&mut node, &who, subdevice, 0xc971, &[]);
+        // Blackwell CA DispSfUser (0xca71) maps BAR0 0x6f0000 (4 KiB).
+        let (st, sf_user) = alloc(&mut node, &who, subdevice, 0xca71, &[]);
         assert_eq!(st, 0);
         assert_eq!(
             node.classes.memory.find(client, sf_user).unwrap().backing,
             Backing::Register {
                 offset: 0x6f_0000,
+                bytes: 0x1000,
+                write_only: false,
+                bar1: false,
+            }
+        );
+        // Blackwell CA DispCapabilities (0xca73) maps BAR0 0x640000 (4 KiB).
+        let (st, disp_caps) = alloc(&mut node, &who, disp, 0xca73, &[]);
+        assert_eq!(st, 0);
+        assert_eq!(
+            node.classes.memory.find(client, disp_caps).unwrap().backing,
+            Backing::Register {
+                offset: 0x64_0000,
                 bytes: 0x1000,
                 write_only: false,
                 bar1: false,

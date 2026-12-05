@@ -221,10 +221,8 @@ pub fn profile_for(boot42_arch: u32, boot42_impl: u32) -> Option<ChipProfile> {
         ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => None,
         ArchFamily::Volta => Some(0xc361),
         ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada => Some(0xc461),
-        ArchFamily::Hopper
-        | ArchFamily::Blackwell1
-        | ArchFamily::Blackwell2
-        | ArchFamily::Rubin => Some(0xc661),
+        ArchFamily::Hopper | ArchFamily::Blackwell1 => Some(0xc661),
+        ArchFamily::Blackwell2 | ArchFamily::Rubin => Some(0xc761),
     };
     let boot42 = ((boot42_arch & 0x3f) << 24) | ((boot42_impl & 0xf) << 20);
     let cap = hardware::firmware_capability(boot42, false, false);

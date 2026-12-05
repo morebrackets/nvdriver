@@ -235,6 +235,7 @@ MODULE_PARM_DESC(max_alloc_mb,
 #define NV0073_CMD_DFP_ASSIGN_SOR             0x00731152U
 #define NV0073_CMD_DP_CTRL                    0x00731343U
 #define NV0073_CMD_DP_GET_CAPS                0x00731369U
+#define NV0073_CMD_DP2X_LINK_TRAINING_CTRL    0x00731383U
 #define NV5070_CMD_SET_SOR_FLUSH_MODE         0x50700457U
 
 /* NV0073_CTRL_SPECIFIC_GET_CONNECTOR_DATA type encodings. */
@@ -280,6 +281,8 @@ MODULE_PARM_DESC(max_alloc_mb,
 #define NVDISP_HEAD_SET_OFF_CURSOR0    0x0090U
 #define NVDISP_HEAD_SET_STORAGE_CURSOR 0x0098U
 #define NVDISP_HEAD_SET_CTRL_CURSOR    0x009cU
+#define NVDISP_HEAD_SET_PCLK_FREQ_HI   0x00c0U
+#define NVDISP_HEAD_SET_PCLK_MAX_HI    0x00c4U
 #define NVDISP_HEAD_SET_CUR_ADDR_HI    0x0170U
 #define NVDISP_HEAD_SET_CUR_ADDR_LO    0x0178U
 
@@ -530,8 +533,7 @@ struct nv_rs_kms_head_state {
 	u32  hw_dpy_id;
 	u32  hw_sor;
 	u32  hw_sor_proto;
-	u32  hw_cursor_handle;
-	u64  hw_cursor_addr;
+	u64  hw_cursor_handle_id;
 	u32  hw_cursor_w;
 	u32  hw_fb_format;
 	struct nv_rs_kms_mode_timings hw_mode;
@@ -1422,46 +1424,49 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 				entry->mem.rm_mem_handle = h_mem;
 				entry->mem.refcount = 1;
 
-				bool ctx_ok = false;
+				{
+					bool ctx_ok = false;
 
-				if (nv_rs_modeset_gsp_register_mem(
-					    dev->gpu_id, dev->h_client, NV_KMS_H_DEVICE,
-					    h_mem, 0x0040U, vram_off, vram_size,
-					    pte_kind, 0) == 0 &&
-				    nv_rs_modeset_gsp_alloc_ctxdma(
-					    dev->gpu_id, dev->h_client, NV_KMS_H_DEVICE,
-					    NV_KMS_H_SUBDEVICE, h_ctx, h_mem, 0, 0,
-					    vram_size - 1) == 0) {
-					bool bind_ok = true;
+					if (dev->caps.window_channel_class < 0xc97eU &&
+					    nv_rs_modeset_gsp_register_mem(
+						    dev->gpu_id, dev->h_client, NV_KMS_H_DEVICE,
+						    h_mem, 0x0040U, vram_off, vram_size,
+						    pte_kind, 0) == 0 &&
+					    nv_rs_modeset_gsp_alloc_ctxdma(
+						    dev->gpu_id, dev->h_client, NV_KMS_H_DEVICE,
+						    NV_KMS_H_SUBDEVICE, h_ctx, h_mem, 0, 0,
+						    vram_size - 1) == 0) {
+						bool bind_ok = true;
 
-					if (dev->hw_channels_ready) {
-						u32 h;
+						if (dev->hw_channels_ready) {
+							u32 h;
 
-						if (nv_rs_modeset_gsp_bind_ctxdma(
-							    dev->gpu_id, dev->h_client,
-							    NV_KMS_H_CORE_CH, h_ctx) != 0)
-							bind_ok = false;
-						for (h = 0; h < NV_RS_KMS_MAX_HEADS && bind_ok; h++) {
-							if (dev->win_ready[h] &&
-							    nv_rs_modeset_gsp_bind_ctxdma(
-								    dev->gpu_id,
-								    dev->h_client,
-								    NV_KMS_H_WIN_CH_BASE + h,
-								    h_ctx) != 0)
+							if (nv_rs_modeset_gsp_bind_ctxdma(
+								    dev->gpu_id, dev->h_client,
+								    NV_KMS_H_CORE_CH, h_ctx) != 0)
 								bind_ok = false;
+							for (h = 0; h < NV_RS_KMS_MAX_HEADS && bind_ok; h++) {
+								if (dev->win_ready[h] &&
+								    nv_rs_modeset_gsp_bind_ctxdma(
+									    dev->gpu_id,
+									    dev->h_client,
+									    NV_KMS_H_WIN_CH_BASE + h,
+									    h_ctx) != 0)
+									bind_ok = false;
+							}
+						}
+						if (bind_ok) {
+							entry->mem.rm_ctxdma_handle = h_ctx;
+							ctx_ok = true;
+						} else {
+							kms_rm_free(dev->h_client, NV_KMS_H_DEVICE, h_ctx);
 						}
 					}
-					if (bind_ok) {
-						entry->mem.rm_ctxdma_handle = h_ctx;
-						ctx_ok = true;
-					} else {
-						kms_rm_free(dev->h_client, NV_KMS_H_DEVICE, h_ctx);
+					if (!ctx_ok && dev->caps.window_channel_class < 0xc97eU) {
+						kms_rm_free(dev->h_client, NV_KMS_H_DEVICE, h_mem);
+						kfree(entry);
+						return NULL;
 					}
-				}
-				if (!ctx_ok && dev->caps.window_channel_class < 0xc97eU) {
-					kms_rm_free(dev->h_client, NV_KMS_H_DEVICE, h_mem);
-					kfree(entry);
-					return NULL;
 				}
 
 				mutex_lock(&nv_rs_kms_lock);
@@ -1504,7 +1509,8 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 					    h_mem, 0x0040U, va.vram_offset, va.size,
 					    va.pte_kind, 0) == 0) {
 					entry->mem.rm_mem_handle = h_mem;
-					if (nv_rs_modeset_gsp_alloc_ctxdma(
+					if (dev->caps.window_channel_class < 0xc97eU &&
+					    nv_rs_modeset_gsp_alloc_ctxdma(
 						    dev->gpu_id, dev->h_client, NV_KMS_H_DEVICE,
 						    NV_KMS_H_SUBDEVICE, h_ctx, h_mem, 0, 0,
 						    va.size - 1) == 0) {
@@ -1674,7 +1680,8 @@ static struct nv_rs_kms_memory *kms_import_memory_fd(struct nv_rs_kms_device *de
 			entry->mem.size = va.size;
 			entry->mem.page_count = (u32)(va.size >> PAGE_SHIFT);
 
-			if (dev->rm_disp_ready) {
+			if (dev->rm_disp_ready &&
+			    dev->caps.window_channel_class < 0xc97eU) {
 				bool ctx_ok = false;
 
 				if (nv_rs_modeset_gsp_alloc_ctxdma(
@@ -2096,18 +2103,85 @@ static bool kms_set_sor_flush_mode_gsp(struct nv_rs_kms_device *dev, u32 sor,
 			      NV5070_CMD_SET_SOR_FLUSH_MODE, params, sizeof(params)) == 0;
 }
 
+/* Issues 4-stage NV0073_CTRL_CMD_DP2X_LINK_TRAINING_CTRL (0x00731383, 24 bytes) for
+ * Blackwell RTX 50 DP 2.1 UHBR10 / UHBR13.5 / UHBR20 (128b/132b channel coding).
+ * Checks both RM control status and the reply `err` field (+0x14) after every stage.
+ * Returns true only when all stages and SOR flush exit succeed. */
+static bool kms_train_dp2x_uhbr_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
+				    u32 sor, u32 head, u64 req_mbps, u32 uhbr_mask)
+{
+	static const u32 stages[4] = {
+		0x00000003U, /* SETTING_TRUE | SET_PRE_LT  (1 << 1) */
+		0x00000005U, /* SETTING_TRUE | SET_CHNL_EQ (2 << 1) */
+		0x00000007U, /* SETTING_TRUE | SET_CDS     (3 << 1) */
+		0x00000009U, /* SETTING_TRUE | SET_POST_LT (4 << 1) */
+	};
+	u32 bw_code = 0U;
+	u32 data, i;
+	bool ok = true;
+	bool flush_entered, flush_ok = true;
+
+	/* Select lowest supported UHBR rate that fits uncompressed 4-lane 128b/132b stream:
+	 * usable rates: UHBR10 ~38680 Mbps (bit 0), UHBR13.5 ~52220 Mbps (bit 1),
+	 * UHBR20 ~77370 Mbps (bit 2). */
+	if (req_mbps <= 38680ULL) {
+		if (uhbr_mask & 0x1U)
+			bw_code = 0x0aU; /* UHBR10.0 */
+		else if (uhbr_mask & 0x2U)
+			bw_code = 0x0bU; /* UHBR13.5 */
+		else if (uhbr_mask & 0x4U)
+			bw_code = 0x0cU; /* UHBR20.0 */
+	} else if (req_mbps <= 52220ULL) {
+		if (uhbr_mask & 0x2U)
+			bw_code = 0x0bU; /* UHBR13.5 */
+		else if (uhbr_mask & 0x4U)
+			bw_code = 0x0cU; /* UHBR20.0 */
+	} else if (req_mbps <= 77370ULL) {
+		if (uhbr_mask & 0x4U)
+			bw_code = 0x0cU; /* UHBR20.0 */
+	}
+	if (bw_code == 0U)
+		return false;
+
+	data = ((bw_code & 0xfU) << 4) | 4U; /* 4 lanes */
+	flush_entered = kms_set_sor_flush_mode_gsp(dev, sor, head, true);
+	for (i = 0; i < ARRAY_SIZE(stages); i++) {
+		u8 params[24];
+		u32 cmd = stages[i];
+		u32 st, err = 0;
+
+		memset(params, 0, sizeof(params));
+		memcpy(params + 0x04, &dpy_id, sizeof(dpy_id));
+		memcpy(params + 0x08, &cmd, sizeof(cmd));
+		memcpy(params + 0x0c, &data, sizeof(data));
+		st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
+				    NV0073_CMD_DP2X_LINK_TRAINING_CTRL,
+				    params, sizeof(params));
+		memcpy(&err, params + 0x14, sizeof(err));
+		if (st != 0 || err != 0) {
+			ok = false;
+			break;
+		}
+	}
+	if (flush_entered)
+		flush_ok = kms_set_sor_flush_mode_gsp(dev, sor, head, false);
+	return ok && flush_ok;
+}
+
 /* Issues NV0073_CTRL_CMD_DP_CTRL (0x00731343, 28 bytes, REA _nv000100kms / DPSerializerLinkTrain)
- * with NV5070_CTRL_CMD_SET_SOR_FLUSH_MODE bracketing, DP 1.4a rate selection accounting for
- * programmed output bpc via DP_GET_CAPS (0x00731369), and FALLBACK_CONFIG retry (0x4000).
- * Returns true only when link training and SOR flush exit succeed. */
+ * with NV5070_CTRL_CMD_SET_SOR_FLUSH_MODE bracketing, DP 2.1 UHBR10/13.5/20 (0x00731383) on
+ * Blackwell+ when stream bitrate exceeds 4-lane HBR3 (25920 Mbps), DP 1.4a rate selection
+ * accounting for programmed output bpc via DP_GET_CAPS (0x00731369), and FALLBACK_CONFIG
+ * retry (0x4000). Returns true only when link training and SOR flush exit succeed. */
 static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
-				  u32 sor, u32 head, u32 pclk_hz, bool is_10bpc)
+				  u32 sor, u32 head, u64 pclk_hz, bool is_10bpc)
 {
 	u8 caps[60];
 	u8 params[28];
 	/* SET_LANE_COUNT_ENABLE | SET_LINK_BW_ENABLE | SET_ENHANCED_FRAMING (0x83). */
 	u32 cmd = 0x00000083U;
 	u32 max_bw = 0x1eU; /* Allow HBR3 (8.1G) on DP 1.4a GPUs (Ada/Ampere/Turing/Blackwell). */
+	u32 dp_vers = 0U, uhbr_mask = 0U;
 	u64 req_mbps;
 	u32 link_bw;
 	u32 data;
@@ -2126,7 +2200,9 @@ static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 		/* NV0073_CTRL_CMD_DP_GET_CAPS (+0x08) returns maxLinkRate as enum 1..4
 		 * (1=RBR 1.62G, 2=HBR 2.7G, 3=HBR2 5.4G, 4=HBR3 8.1G; REA _nv001208kms). */
 		memcpy(&cap_rate, caps + 0x08, sizeof(cap_rate));
-		switch (cap_rate) {
+		memcpy(&dp_vers, caps + 0x0c, sizeof(dp_vers));
+		memcpy(&uhbr_mask, caps + 0x10, sizeof(uhbr_mask));
+		switch (cap_rate & 0x7U) {
 		case 1U:
 			max_bw = 0x06U;
 			break;
@@ -2145,8 +2221,14 @@ static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 	}
 
 	/* Required stream bitrate (Mbps) = pclk_hz * (3 * bpc) / 1e6; compare against
-	 * 4-lane 8b/10b usable capacities: RBR 5184, HBR 8640, HBR2 17280, HBR3 25920 Mbps. */
-	req_mbps = div_u64((u64)pclk_hz * (is_10bpc ? 30ULL : 24ULL) + 999999ULL, 1000000ULL);
+	 * 4-lane 8b/10b usable capacities: RBR 5184, HBR 8640, HBR2 17280, HBR3 25920 Mbps,
+	 * or 4-lane 128b/132b DP 2.1 UHBR10/13.5/20 on Blackwell+ when > 25920 Mbps. */
+	req_mbps = div_u64(pclk_hz * (is_10bpc ? 30ULL : 24ULL) + 999999ULL, 1000000ULL);
+	if (req_mbps > 25920ULL && (dp_vers & 0x4U) && uhbr_mask != 0U) {
+		if (kms_train_dp2x_uhbr_gsp(dev, dpy_id, sor, head, req_mbps, uhbr_mask))
+			return true;
+	}
+
 	if (req_mbps <= 5184ULL)
 		link_bw = 0x06U; /* RBR (1.62 Gbps) */
 	else if (req_mbps <= 8640ULL)
@@ -2156,7 +2238,7 @@ static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 	else if (req_mbps <= 25920ULL)
 		link_bw = 0x1eU; /* HBR3 (8.1 Gbps) */
 	else
-		return false; /* Exceeds 4-lane HBR3 without DSC */
+		return false; /* Exceeds 4-lane HBR3 and DP 2.1 UHBR did not succeed */
 	if (link_bw > max_bw)
 		return false;
 
@@ -2254,33 +2336,43 @@ static u32 nvdisp_fourcc_to_hw_fmt(u32 win_class, u32 fourcc)
 static void kms_hw_push_cursor_core(struct nv_rs_kms_device *dev, u32 hbase,
 				    const struct nv_rs_kms_head_commit *commit)
 {
+	bool cur_valid = false;
+
 	if (commit->cursor_mem && commit->cursor_w > 0) {
 		u32 sz_code = nvdisp_cursor_size_code(commit->cursor_w);
 		/* ENABLE=1 (bit 31) | SIZE (sz_code << 8, bits 9:8) | FORMAT=A8R8G8B8 (0xcf, bits 7:0). */
 		u32 cur_ctrl_val = 0x800000cfU | ((sz_code & 0x3U) << 8);
 
 		if (dev->caps.core_channel_class >= 0xc97dU) {
-			u64 caddr = commit->cursor_mem->is_vidmem ?
-				    commit->cursor_mem->vram_offset : 0ULL;
-			u32 clo = ((u32)(caddr & ~0xfULL)) | 0x5U;
+			/* Blackwell C9/CA: only enable HW cursor when backed by a real VRAM
+			 * offset (never program VRAM address 0x0 for non-vidmem buffers). */
+			if (commit->cursor_mem->is_vidmem && commit->cursor_mem->vram_offset != 0ULL) {
+				u64 caddr = commit->cursor_mem->vram_offset;
+				u32 clo = ((u32)(caddr & ~0xfULL)) | 0x5U; /* VIDMEM | VALID */
 
-			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-					hbase + NVDISP_HEAD_SET_CUR_ADDR_HI,
-					(u32)(caddr >> 32));
-			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-					hbase + NVDISP_HEAD_SET_CUR_ADDR_LO, clo);
+				nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+						hbase + NVDISP_HEAD_SET_CUR_ADDR_HI,
+						(u32)(caddr >> 32));
+				nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+						hbase + NVDISP_HEAD_SET_CUR_ADDR_LO, clo);
+				cur_valid = true;
+			}
 		} else if (commit->cursor_mem->rm_ctxdma_handle != 0) {
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 					hbase + NVDISP_HEAD_SET_CTX_CURSOR0,
 					commit->cursor_mem->rm_ctxdma_handle);
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 					hbase + NVDISP_HEAD_SET_OFF_CURSOR0, 0U);
+			cur_valid = true;
 		}
-		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-				hbase + NVDISP_HEAD_SET_STORAGE_CURSOR, 0U);
-		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-				hbase + NVDISP_HEAD_SET_CTRL_CURSOR, cur_ctrl_val);
-	} else {
+		if (cur_valid) {
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+					hbase + NVDISP_HEAD_SET_STORAGE_CURSOR, 0U);
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+					hbase + NVDISP_HEAD_SET_CTRL_CURSOR, cur_ctrl_val);
+		}
+	}
+	if (!cur_valid) {
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				hbase + NVDISP_HEAD_SET_CTRL_CURSOR, 0U);
 	}
@@ -2296,8 +2388,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	void __iomem *core_ctrl = dev->disp_bar0;
 	void __iomem *win_ctrl = dev->disp_bar0 + 0x10000U + win * NV_UDISP_CHANNEL_STRIDE;
 	struct nv_rs_kms_head_state *hs;
-	u32 cur_handle;
-	u64 cur_addr;
+	u64 cur_handle_id;
 	bool needs_modeset, cursor_changed, will_flip;
 
 	if (!dev->hw_channels_ready || !dev->disp_bar0 || !dev->has_physical_connectors)
@@ -2326,25 +2417,20 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			kms_set_monitor_power_gsp(dev, prev_dpy, false);
 		hs->hw_active = false;
 		hs->hw_dpy_id = 0;
-		hs->hw_cursor_handle = 0;
-		hs->hw_cursor_addr = 0;
+		hs->hw_cursor_handle_id = 0;
 		hs->hw_cursor_w = 0;
 		hs->hw_fb_format = 0;
 		memset(&hs->hw_mode, 0, sizeof(hs->hw_mode));
 		return 0;
 	}
 
-	cur_handle = commit->cursor_mem ? commit->cursor_mem->rm_ctxdma_handle : 0U;
-	cur_addr = (commit->cursor_mem && commit->cursor_mem->is_vidmem) ?
-		   commit->cursor_mem->vram_offset : 0ULL;
+	cur_handle_id = commit->cursor_mem ? commit->cursor_mem->handle_id : 0ULL;
 	needs_modeset = !hs->hw_active ||
 			hs->hw_dpy_id != commit->dpy_id ||
 			memcmp(&hs->hw_mode, &commit->mode, sizeof(hs->hw_mode)) != 0 ||
 			(nvdisp_fourcc_is_10bpc(commit->fb_format) !=
 			 nvdisp_fourcc_is_10bpc(hs->hw_fb_format));
-	cursor_changed = (hs->hw_cursor_handle != cur_handle) ||
-			 (dev->caps.core_channel_class >= 0xc97dU &&
-			  hs->hw_cursor_addr != cur_addr) ||
+	cursor_changed = (hs->hw_cursor_handle_id != cur_handle_id) ||
 			 (hs->hw_cursor_w != commit->cursor_w);
 	will_flip = dev->win_ready[head] && dev->win_pb[head].cpu_va &&
 		    (commit->primary_mem || commit->primary_dma_addr != 0) &&
@@ -2362,8 +2448,10 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	if (needs_modeset && commit->mode.hdisplay > 0 && commit->mode.vdisplay > 0) {
 		const struct nv_rs_kms_mode_timings *m = &commit->mode;
 		bool is_10bpc = nvdisp_fourcc_is_10bpc(commit->fb_format);
-		u32 pclk_hz = m->pixel_clock_khz * 1000U;
-		u64 tmds_hz = is_10bpc ? div_u64((u64)pclk_hz * 5ULL, 4U) : (u64)pclk_hz;
+		u64 pclk_hz = (u64)m->pixel_clock_khz * 1000ULL;
+		u32 pclk_lo = (u32)(pclk_hz & 0x7fffffffULL);
+		u32 pclk_hi = (u32)((pclk_hz >> 31) & 0xfULL);
+		u64 tmds_hz = is_10bpc ? div_u64(pclk_hz * 5ULL, 4U) : pclk_hz;
 		u32 sync_w = (m->hsync_end > m->hsync_start) ?
 			     (m->hsync_end - m->hsync_start) : 1U;
 		u32 sync_h = (m->vsync_end > m->vsync_start) ?
@@ -2380,7 +2468,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		u32 sor = kms_assign_sor_gsp(dev, commit->dpy_id, fallback_sor);
 		u32 sor_proto;
 		bool link_ok = true;
-		/* NVC77D_HEAD_SET_CONTROL_OUTPUT_RESOURCE:
+		/* NVC77D/NVC97D/NVCA7D_HEAD_SET_CONTROL_OUTPUT_RESOURCE:
 		 * bits [1:0]=COMPLETE_RASTER (1), bit 2=NHSYNC, bit 3=NVSYNC,
 		 * bits [7:4]=PIXEL_DEPTH (4=BPP_24_444 8bpc, 5=BPP_30_444 10bpc). */
 		u32 ctrl_or = 0x00000001U |
@@ -2435,9 +2523,17 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				hbase + NVDISP_HEAD_SET_DISPLAY_ID0, commit->dpy_id);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-				hbase + NVDISP_HEAD_SET_PCLK_FREQ, pclk_hz);
+				hbase + NVDISP_HEAD_SET_PCLK_FREQ, pclk_lo);
+		if (dev->caps.core_channel_class >= 0xc97dU) {
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+					hbase + NVDISP_HEAD_SET_PCLK_FREQ_HI, pclk_hi);
+		}
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-				hbase + NVDISP_HEAD_SET_PCLK_MAX, pclk_hz);
+				hbase + NVDISP_HEAD_SET_PCLK_MAX, pclk_lo);
+		if (dev->caps.core_channel_class >= 0xc97dU) {
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+					hbase + NVDISP_HEAD_SET_PCLK_MAX_HI, pclk_hi);
+		}
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				hbase + NVDISP_HEAD_SET_USAGE_BOUNDS, 0x00000004U);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
@@ -2475,8 +2571,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		hs->hw_sor_proto = sor_proto;
 		hs->hw_mode = commit->mode;
 		hs->hw_fb_format = commit->fb_format;
-		hs->hw_cursor_handle = cur_handle;
-		hs->hw_cursor_addr = cur_addr;
+		hs->hw_cursor_handle_id = cur_handle_id;
 		hs->hw_cursor_w = commit->cursor_w;
 	} else if (cursor_changed) {
 		/* Fast Core update for cursor image/enable change without modeset or link retrain. */
@@ -2486,8 +2581,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_UPDATE, 0U);
 		nvdisp_pb_kickoff(core_ctrl, dev->core_put);
-		hs->hw_cursor_handle = cur_handle;
-		hs->hw_cursor_addr = cur_addr;
+		hs->hw_cursor_handle_id = cur_handle_id;
 		hs->hw_cursor_w = commit->cursor_w;
 	}
 
@@ -2505,6 +2599,10 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		u32 storage;
 		u64 addr = is_vid ? (commit->primary_mem->vram_offset + commit->fb_offset)
 				  : (commit->primary_dma_addr + commit->fb_offset);
+
+		/* Never emit a Blackwell C9/CA VALID=1 surface descriptor pointing at DMA 0x0. */
+		if (dev->caps.window_channel_class >= 0xc97eU && addr == 0ULL)
+			goto out_cursor_imm;
 
 		if (is_bl) {
 			u32 log2_gobs = 4U;
@@ -2554,6 +2652,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	}
 
 	/* 3. Update CursorImm PIO hotspot position if a hardware cursor is attached. */
+out_cursor_imm:
 	if (commit->cursor_mem && dev->cursor_ready[head] &&
 	    dev->caps.cursor_channel_class != 0) {
 		void __iomem *cur_ctrl = dev->disp_bar0 + 0x58000U +

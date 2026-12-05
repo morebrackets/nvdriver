@@ -532,9 +532,10 @@ static void nv_rs_fill_modifiers(struct nv_rs_drm_device *nv_dev)
 	u32 kind = nv_dev->caps.generic_page_kind;
 	u32 sector = nv_dev->caps.sector_layout;
 
+	/* Match stock nvidia-drm-drv.c:779-788 descending GOB height order (5..0). */
 	for (gob = 0; gob <= 5 && idx < 6; gob++) {
 		nv_dev->modifiers[idx++] =
-			DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(0, sector, gen, kind, gob);
+			DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(0, sector, gen, kind, 5U - gob);
 	}
 #endif
 	nv_dev->modifiers[idx++] = DRM_FORMAT_MOD_LINEAR;

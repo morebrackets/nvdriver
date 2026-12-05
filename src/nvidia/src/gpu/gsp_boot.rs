@@ -564,13 +564,22 @@ pub const fn gsp_classes_for_profile(
             compute: 0xcbc0,
             copy_engine: 0xc8b5,
         }),
-        ArchFamily::Blackwell1 | ArchFamily::Blackwell2 | ArchFamily::Rubin => {
-            Some(GspArchClasses {
-                gpfifo: 0xc96f,
-                compute: 0xcdc0,
-                copy_engine: 0xc9b5,
-            })
-        }
+        ArchFamily::Blackwell1 => Some(GspArchClasses {
+            gpfifo: 0xc96f,
+            compute: 0xcdc0,
+            copy_engine: 0xc9b5,
+        }),
+        ArchFamily::Blackwell2 => Some(GspArchClasses {
+            // Discrete Blackwell GB202..GB207 (`_nv030498rm`, matching `chip_arch::arch_classes`).
+            gpfifo: 0xca6f,
+            compute: 0xcec0,
+            copy_engine: 0xcab5,
+        }),
+        ArchFamily::Rubin => Some(GspArchClasses {
+            gpfifo: 0xcb6f,
+            compute: 0xcfc0,
+            copy_engine: 0xcbb5,
+        }),
         _ => None,
     }
 }
@@ -1562,7 +1571,9 @@ mod tests {
         assert_eq!(gsp_classes_for_profile(&ga102).unwrap().compute, 0xc7c0);
         assert_eq!(gsp_classes_for_profile(&ad102).unwrap().compute, 0xc9c0);
         assert_eq!(gsp_classes_for_profile(&gh100).unwrap().compute, 0xcbc0);
-        assert_eq!(gsp_classes_for_profile(&gb202).unwrap().compute, 0xcdc0);
+        assert_eq!(gsp_classes_for_profile(&gb202).unwrap().compute, 0xcec0);
+        assert_eq!(gsp_classes_for_profile(&gb202).unwrap().gpfifo, 0xca6f);
+        assert_eq!(gsp_classes_for_profile(&gb202).unwrap().copy_engine, 0xcab5);
 
         for fam in [
             ArchFamily::Turing,

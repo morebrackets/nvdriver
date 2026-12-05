@@ -275,6 +275,24 @@ if [ -r "/sys/bus/pci/devices/${PCI_BDF}/device" ]; then
             echo "               --rm-object \"${RM_OBJ_HINT}\" \\"
             echo "               --chip ad102 --out-dir /lib/firmware/nvidia"
         fi
+    elif [ "${PCI_DEV_NUM}" -ge $((0x2b80)) ] && [ "${PCI_DEV_NUM}" -le $((0x2fff)) ]; then
+        MISSING_BW_FW=""
+        for fw in bootloader-580.bin fmc-580.bin; do
+            if ! fw_file_exists "nvidia/gb202/gsp/${fw}"; then
+                MISSING_BW_FW="${MISSING_BW_FW} ${fw}"
+            fi
+        done
+        if [ -n "${MISSING_BW_FW}" ]; then
+            RM_OBJ_HINT="$(find /usr/src -maxdepth 3 -path '/usr/src/nvidia-580*/nvidia/nv-kernel.o_binary' 2>/dev/null | head -n 1 || true)"
+            [ -n "${RM_OBJ_HINT}" ] || RM_OBJ_HINT="/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary"
+            echo ""
+            echo "WARNING: Blackwell (RTX 50 series, PCI ${PCI_BDF} dev=${PCI_DEV_HEX}) detected, but"
+            echo "         /lib/firmware/nvidia/gb202/gsp/ is missing:${MISSING_BW_FW}"
+            echo "         Extract 580 Blackwell GSP-FMC ucode before booting:"
+            echo "           sudo python3 ${REPO_ROOT}/tools/extract_gsp_boot_ucode.py \\"
+            echo "               --rm-object \"${RM_OBJ_HINT}\" \\"
+            echo "               --chip gb202 --out-dir /lib/firmware/nvidia"
+        fi
     fi
 fi
 echo ""

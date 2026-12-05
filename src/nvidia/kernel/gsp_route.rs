@@ -6390,86 +6390,46 @@ pub(crate) fn modeset_gsp_alloc_ctxdma(
     if !ensure_client(g, h_client, KERNEL_MODESET_OWNER) {
         return ST_INVALID_STATE;
     }
-    // `NV01_CONTEXT_DMA` (`0x0002`) is 100% host-side in 580.x open-RM (`ctxdmaConstruct_IMPL`)
-    // when Display Instance Memory (`disp_instmem_pa`) is active; never send `0x0002` to GSP-RM
-    // (which rejects it on Ada/Ampere 580 GSP firmware and would prevent Core/Window channel
-    // pushbuffers and scanout FBs from ever binding).
-    if g.disp_instmem_pa != 0 {
-        let mut has_mem = unsafe {
-            (*core::ptr::addr_of!(MODESET_MEMS))
-                .iter()
-                .any(|m| m.used && m.client == h_client && m.h_mem == h_memory)
-        };
-        if !has_mem {
-            let mut info = crate::modeset_ffi::NvRsModesetVramAlloc::default();
-            if unsafe { crate::rmapi_node::query_modeset_rm_mem(h_client, h_memory, &mut info) }
-                == 0
-                && info.size != 0
-            {
-                if !record_modeset_mem(
-                    h_client,
-                    h_device,
-                    h_memory,
-                    true,
-                    info.vram_offset,
-                    info.size,
-                    u32::from(info.pte_kind),
-                ) {
-                    return nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES.0;
-                }
-                has_mem = true;
-            }
-        }
-        if !has_mem {
-            return nv_rs_core::rmapi::status::INVALID_OBJECT_HANDLE.0;
-        }
-        if !record_modeset_ctx(h_client, h_device, h_ctxdma, h_memory, flags, offset, limit) {
-            return nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES.0;
-        }
-        return 0;
-    }
-    if !has_modeset_ctx_capacity(h_client, h_ctxdma) || !has_mirror_capacity() {
+    // `NV01_CONTEXT_DMA` (`0x0002`) is 100% host-side in 580.x open-RM (`ctxdmaConstruct_IMPL`);
+    // never forward `0x0002` to 580 GSP-RM (which rejects it on Ada/Blackwell/Ampere firmware).
+    // Recording host-side regardless of `g.disp_instmem_pa` ensures `set_disp_channel_pushbuf`
+    // (`0x2080_0a58`) always resolves `hObjectBuffer` on Blackwell CA (`0xca7d`/`0xca7e`) even
+    // when display instance memory hash binding is unused.
+    let _ = (g, h_subdevice);
+    if !has_modeset_ctx_capacity(h_client, h_ctxdma) {
         return nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES.0;
     }
-    // Fallback for non-instmem channels: allocate `0x0002` on GSP-RM.
-    // NV_CONTEXT_DMA_ALLOCATION_PARAMS (0x20 bytes, verified in RmDeprecatedAllocContextDma):
-    // +0x00 hSubDevice, +0x04 flags, +0x08 hMemory, +0x0c pad, +0x10 offset (u64), +0x18 limit (u64).
-    let p = scratch(0x20);
-    wr(p, 0x00, h_subdevice);
-    wr(p, 0x04, flags);
-    wr(p, 0x08, h_memory);
-    let _ = fw::wr64(p, 0x10, offset);
-    let _ = fw::wr64(p, 0x18, limit);
-    let r = g.rm_alloc(h_client, h_device, h_ctxdma, 0x0002, p);
-    trace(
-        b"modeset gsp alloc_ctxdma (client, ctxdma, mem, status)\0",
-        h_client,
-        h_ctxdma,
-        h_memory,
-        err(r),
-    );
-    if r != Ok(0) {
-        return status(r);
+    let mut has_mem = unsafe {
+        (*core::ptr::addr_of!(MODESET_MEMS))
+            .iter()
+            .any(|m| m.used && m.client == h_client && m.h_mem == h_memory)
+    };
+    if !has_mem {
+        let mut info = crate::modeset_ffi::NvRsModesetVramAlloc::default();
+        if unsafe { crate::rmapi_node::query_modeset_rm_mem(h_client, h_memory, &mut info) } == 0
+            && info.size != 0
+        {
+            if !record_modeset_mem(
+                h_client,
+                h_device,
+                h_memory,
+                true,
+                info.vram_offset,
+                info.size,
+                u32::from(info.pte_kind),
+            ) {
+                return nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES.0;
+            }
+            has_mem = true;
+        }
+    }
+    if !has_mem {
+        return nv_rs_core::rmapi::status::INVALID_OBJECT_HANDLE.0;
     }
     if !record_modeset_ctx(h_client, h_device, h_ctxdma, h_memory, flags, offset, limit) {
-        let _ = g.rm_free(h_client, h_device, h_ctxdma);
         return nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES.0;
     }
-    record(
-        g,
-        Mirror {
-            used: true,
-            gpu: gpu_id,
-            owner: KERNEL_MODESET_OWNER,
-            client: h_client,
-            parent: h_device,
-            object: h_ctxdma,
-            class: 0x0002,
-            next: 0,
-        },
-    )
-    .err()
-    .unwrap_or(0)
+    0
 }
 
 /// Binds an allocated `NV01_CONTEXT_DMA` (`h_ctxdma`) to display channel `h_channel` on GSP-RM

@@ -215,7 +215,7 @@ pub fn class_kind(class: u32) -> Option<ClassKind> {
             ClassKind::CopyEngine
         }
         0xb0c0 | 0xb1c0 | 0xc0c0 | 0xc1c0 | 0xc3c0 | 0xc4c0 | 0xc5c0 | 0xc6c0 | 0xc7c0 | 0xc9c0
-        | 0xcbc0 | 0xcdc0 => ClassKind::Compute,
+        | 0xcbc0 | 0xcdc0 | 0xcec0 => ClassKind::Compute,
         0xb069 | 0xc369 => ClassKind::FaultBuffer,
         0xc365 => ClassKind::AccessCounterBuffer,
         0x95a1 | 0xcba2 => ClassKind::Sec2,

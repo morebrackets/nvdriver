@@ -424,7 +424,16 @@ impl MediaEngineProfile {
                 nvjpg_class: Some(0xced0),
                 ofa_class: Some(0xcefa),
             },
+            (ArchFamily::Blackwell2, boot42_impl) if boot42_impl < 0xb => Self {
+                // Discrete Blackwell GB202..GB207 (RTX 50 series, `_nv030498rm`).
+                family,
+                nvdec_class: 0xcfb0,
+                nvenc_class: Some(0xcfb7),
+                nvjpg_class: Some(0xcfd1),
+                ofa_class: Some(0xcffa),
+            },
             (ArchFamily::Blackwell2 | ArchFamily::Rubin, _) => Self {
+                // GB20B / GB20C (`_nv030499rm`) and Rubin.
                 family,
                 nvdec_class: 0xd1b0,
                 nvenc_class: Some(0xd1b7),
@@ -722,9 +731,14 @@ mod tests {
         assert_eq!(h_media.nvjpg_class, Some(0xcdd1));
         assert_eq!(h_media.ofa_class, Some(0xcdfa));
         let b2_media = MediaEngineProfile::for_chip(ArchFamily::Blackwell2, 2);
-        assert_eq!(b2_media.nvdec_class, 0xd1b0);
-        assert_eq!(b2_media.nvenc_class, Some(0xd1b7));
-        assert_eq!(b2_media.ofa_class, Some(0xd1fa));
+        assert_eq!(b2_media.nvdec_class, 0xcfb0);
+        assert_eq!(b2_media.nvenc_class, Some(0xcfb7));
+        assert_eq!(b2_media.nvjpg_class, Some(0xcfd1));
+        assert_eq!(b2_media.ofa_class, Some(0xcffa));
+        let gb20b_media = MediaEngineProfile::for_chip(ArchFamily::Blackwell2, 0xb);
+        assert_eq!(gb20b_media.nvdec_class, 0xd1b0);
+        assert_eq!(gb20b_media.nvenc_class, Some(0xd1b7));
+        assert_eq!(gb20b_media.ofa_class, Some(0xd1fa));
     }
 
     #[test]

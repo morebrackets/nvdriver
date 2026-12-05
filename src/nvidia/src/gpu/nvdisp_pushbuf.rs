@@ -1666,4 +1666,66 @@ mod tests {
         assert_eq!(find_win(WIN_SET_CTX_DMA_ISO_0), Some(0x0003_0042));
         assert_eq!(find_win(WIN_SET_OFFSET_ISO_0), Some(0x0010_0000 >> 8));
     }
+
+    #[test]
+    fn blackwell_gb202_ca7d_pclk_hi_stride_and_64bit_surface_encoding() {
+        // Blackwell GB202 (Blackwell2, 0xca7d Core, 0xca7e Window):
+        // head_stride = 0x800, >2.147 GHz pixel clock splits across PCLK_FREQ + PCLK_FREQ_HI,
+        // and surfaces use direct 64-bit HI/LO addresses (no CTX_DMA).
+        assert!(is_blackwell_disp(ArchFamily::Blackwell2));
+        assert!(is_c6_plus(ArchFamily::Blackwell2));
+        assert_eq!(head_base(true, 0), 0x2000);
+        assert_eq!(head_base(true, 1), 0x2800);
+        assert_eq!(head_base(true, 3), 0x3800);
+
+        // 8K@60Hz / 4K@240Hz DP 2.1 UHBR pixel clock: 2,376,000 kHz = 2,376,000,000 Hz (> 2^31).
+        let (lo, hi) = split_pclk_hz(2_376_000_000u64);
+        assert_eq!(hi, 1);
+        assert_eq!(lo, 2_376_000_000u32 & 0x7fff_ffff);
+
+        let mut core_buf = [0u32; 64];
+        let mut core_pb = PushBuf::new(&mut core_buf);
+        let mode = CoreHeadModeset {
+            head: 1,
+            sor: 0,
+            sor_protocol: SOR_PROTOCOL_DP_A,
+            display_id: 0x0000_0001,
+            window: Some(1),
+            window_format_usage_bounds: 0x0003_ffff,
+            window_usage_bounds: 0x0012_0000,
+            h_total: 8800,
+            v_total: 4500,
+            h_sync_end: 175,
+            v_sync_end: 19,
+            h_blank_end: 767,
+            v_blank_end: 161,
+            h_blank_start: 8447,
+            v_blank_start: 4481,
+            pclk_khz: 2_376_000,
+            viewport_in_x: 0,
+            viewport_in_y: 0,
+            viewport_in_w: 7680,
+            viewport_in_h: 4320,
+            viewport_out_w: 7680,
+            viewport_out_h: 4320,
+            viewport_out_adjust_x: 0,
+            viewport_out_adjust_y: 0,
+            output_scaler: OUTPUT_SCALER_TAPS_2,
+            control_or: 0x0000_0051,
+            head_control: 0,
+            interlaced: false,
+            interlock_flags: 0,
+            window_interlock_flags: 0,
+            update_flags: 0,
+        };
+        encode_core_modeset(&mut core_pb, ArchFamily::Blackwell2, &mode).unwrap();
+        let w = core_pb.written();
+        // Head 1 base = 0x2800 -> PCLK_FREQ_HI = 0x28c0, PCLK_MAX_HI = 0x28c4
+        let hi_hdr = inc_method_hdr(0x28c0, 1);
+        let hi_pos = w.iter().position(|&v| v == hi_hdr).unwrap();
+        assert_eq!(w[hi_pos + 1], 1);
+        let max_hi_hdr = inc_method_hdr(0x28c4, 1);
+        let max_hi_pos = w.iter().position(|&v| v == max_hi_hdr).unwrap();
+        assert_eq!(w[max_hi_pos + 1], 1);
+    }
 }

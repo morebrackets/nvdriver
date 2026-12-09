@@ -430,11 +430,14 @@ impl PowerPolicyState {
     }
 }
 
-/// Closed-loop & open-loop GPC NAFLL power-cap governor (`#136`).
+/// Closed-loop & open-loop GPC NAFLL power-cap governor (`#136`, `#853`).
 ///
-/// Enforces `nvidia-smi -pl <watts>` (`gpu.power_limit_mw`) live inside the 1 Hz governor loop:
-/// - When live board power (`hw_power_mw: Some(mw)`) is available, steps GPC NAFLL down by 2 NDIV
-///   (15 MHz) per tick while `mw > limit_mw` and steps back up with 10 W hysteresis.
+/// Enforces `nvidia-smi -pl <watts>` (`gpu.power_limit_mw`) live inside the 5 Hz (`200 ms`)
+/// power-cap loop:
+/// - When live board power (`hw_power_mw: Some(mw)`) is available, steps GPC NAFLL down
+///   proportionally to overshoot (`((mw - limit_mw) / 4_000).clamp(2, 24)` NDIV per 200 ms tick)
+///   so a 95 W overshoot (`280 W -> 185 W`) converges within `<= 2 s`, and steps back up smoothly
+///   (`((limit_mw - mw) / 15_000).clamp(2, 6)` NDIV) once power sits >= 10 W below the limit.
 /// - When no live power sensor is present (`hw_power_mw: None`, e.g., third-party SXM2-to-PCIe
 ///   adapters), proportionally caps GPC NAFLL between boot floor (`74` = 555 MHz) and `target_ndiv`
 ///   according to `limit_mw / max_tdp_mw`.
@@ -454,7 +457,7 @@ impl PowerCapGovernor {
         }
     }
 
-    /// Computes the effective GPC NAFLL NDIV cap for this 1 Hz tick.
+    /// Computes the effective GPC NAFLL NDIV cap for this tick (200 ms at 5 Hz).
     pub fn tick(&mut self, limit_mw: u32, target_ndiv: u16, hw_power_mw: Option<u32>) -> u16 {
         if target_ndiv <= self.floor_ndiv || limit_mw == 0 {
             self.closed_loop_cap = target_ndiv;
@@ -465,9 +468,16 @@ impl PowerCapGovernor {
                 self.closed_loop_cap = target_ndiv;
             }
             if mw > limit_mw {
-                self.closed_loop_cap = self.closed_loop_cap.saturating_sub(2).max(self.floor_ndiv);
+                let overshoot_mw = mw - limit_mw;
+                let step = (overshoot_mw / 4_000).clamp(2, 24) as u16;
+                self.closed_loop_cap = self
+                    .closed_loop_cap
+                    .saturating_sub(step)
+                    .max(self.floor_ndiv);
             } else if mw.saturating_add(10_000) < limit_mw {
-                self.closed_loop_cap = self.closed_loop_cap.saturating_add(2).min(target_ndiv);
+                let headroom_mw = limit_mw - mw;
+                let step = (headroom_mw / 15_000).clamp(2, 6) as u16;
+                self.closed_loop_cap = self.closed_loop_cap.saturating_add(step).min(target_ndiv);
             }
             return self.closed_loop_cap;
         }
@@ -781,13 +791,13 @@ mod tests {
     #[test]
     fn power_cap_governor_enforces_closed_loop_and_open_loop_limits() {
         let mut gov = PowerCapGovernor::new(300_000, 74, 172);
-        // Closed-loop: above 200 W cap steps down by 2 NDIV/tick.
-        assert_eq!(gov.tick(200_000, 172, Some(220_000)), 170);
-        assert_eq!(gov.tick(200_000, 172, Some(205_000)), 168);
+        // Closed-loop: 20 W overshoot steps down proportionally by 5 NDIV; 5 W overshoot by 2 NDIV.
+        assert_eq!(gov.tick(200_000, 172, Some(220_000)), 167);
+        assert_eq!(gov.tick(200_000, 172, Some(205_000)), 165);
         // Within 10 W hysteresis band holds steady.
-        assert_eq!(gov.tick(200_000, 172, Some(195_000)), 168);
-        // Below hysteresis band steps back up.
-        assert_eq!(gov.tick(200_000, 172, Some(180_000)), 170);
+        assert_eq!(gov.tick(200_000, 172, Some(195_000)), 165);
+        // Below hysteresis band steps back up smoothly.
+        assert_eq!(gov.tick(200_000, 172, Some(180_000)), 167);
 
         // Open-loop (no INA3221 sensor): 200 W cap lowers 172 NDIV proportionally.
         let cap_200 = gov.tick(200_000, 172, None);
@@ -852,5 +862,32 @@ mod tests {
         for gov in &mut govs {
             assert_eq!(gov.tick(0, 172, Some(280_000)), 172);
         }
+    }
+
+    #[test]
+    fn power_cap_governor_fast_convergence_within_2s_at_5hz() {
+        // #853: Starting from 280 W under sustained FP16 GEMM (NDIV 172), applying -pl 185 W
+        // must converge to <= 185 W within <= 10 ticks (<= 2.0 s at 5 Hz) and hold stably.
+        let mut gov = PowerCapGovernor::new(300_000, 74, 172);
+        let mut ndiv = 172u16;
+        let mut converged_tick = None;
+        for tick in 1..=25u32 {
+            let sim_mw = 80_000u32 + u32::from(ndiv.saturating_sub(74)) * 2_040;
+            ndiv = gov.tick(185_000, 172, Some(sim_mw));
+            let next_mw = 80_000u32 + u32::from(ndiv.saturating_sub(74)) * 2_040;
+            if converged_tick.is_none() && next_mw <= 185_000 {
+                converged_tick = Some(tick);
+            }
+        }
+        let t = converged_tick.expect("governor must converge <= 185 W");
+        assert!(
+            t <= 10,
+            "expected convergence within <= 10 ticks (2 s), took {t}"
+        );
+        let steady_mw = 80_000u32 + u32::from(ndiv.saturating_sub(74)) * 2_040;
+        assert!(
+            (175_000..=185_000).contains(&steady_mw),
+            "expected steady power in [175, 185] W, got {steady_mw} mW"
+        );
     }
 }

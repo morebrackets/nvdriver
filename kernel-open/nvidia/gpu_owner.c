@@ -735,14 +735,14 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
          * and run concurrently; re-acquire before teardown so ApiGuard stays balanced. */
         nv_rs_rm_api_unlock();
     }
-    /* Park in TASK_IDLE (TASK_UNINTERRUPTIBLE | TASK_NOLOAD) so idle nvidia_rs_rtN
-     * workers do not inflate system load average by +1 per GPU or appear as D-state
-     * tasks while retaining identical wake_up() and signal-ignoring semantics. */
+    /* Park in TASK_IDLE (TASK_UNINTERRUPTIBLE | TASK_NOLOAD) at 5 Hz (200 ms) so
+     * live power-cap enforcement (#853) converges within <= 2 s while idle
+     * nvidia_rs_rtN workers do not inflate load average or appear as D-state tasks. */
     wait_event_idle_timeout(owner->runtime_wq,
                             READ_ONCE(owner->runtime_stop_req) ||
                                 READ_ONCE(owner->runtime_gr_reset_req) ||
                                 READ_ONCE(owner->runtime_hshub_req),
-                            msecs_to_jiffies(1000));
+                            msecs_to_jiffies(200));
     if (READ_ONCE(owner->runtime_gr_reset_req) && !READ_ONCE(owner->runtime_stop_req)) {
         WRITE_ONCE(owner->runtime_gr_reset_req, false);
         return 1;

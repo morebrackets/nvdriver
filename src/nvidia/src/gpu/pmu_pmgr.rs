@@ -377,12 +377,14 @@ impl Default for IdlePstateGovernor {
 }
 
 /// Writes the 12-byte `RM_PMU_BOARDOBJGRP_E32` super-header (`_nv017941rm` / `_nv017939rm`).
+/// Stock 580.178.04 writes `[0x01, 0xff, class_id, 0x00]` at `+0..+4` (verified in
+/// `gv100_pmu_tables::e32_header`; writing `32` at `+1` caused PMU `EXCI 0x11` halt `#353`).
 pub fn write_boardobjgrp_e32_header(buf: &mut [u8], class_id: u8, obj_slots: u8, obj_mask: u32) {
     if buf.len() < 12 {
         return;
     }
     buf[0] = 0x01; // RM_PMU_BOARDOBJGRP_TYPE_E32
-    buf[1] = 32; // E32 slot capacity (32)
+    buf[1] = 0xff; // NV2080_CTRL_BOARDOBJGRP_CLASS_ID_INVALID (stock 580.178.04)
     buf[2] = class_id;
     buf[3] = 0x00;
     let slots16 = u16::from(obj_slots).to_le_bytes();

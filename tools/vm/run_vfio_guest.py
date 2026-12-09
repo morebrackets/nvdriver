@@ -19,6 +19,7 @@ import json
 import lzma
 import os
 import re
+import select
 import shlex
 import shutil
 import subprocess
@@ -873,6 +874,64 @@ def build_qemu_cmd(
     return qemu_cmd
 
 
+def run_qemu_streaming(
+    cmd: Sequence[str],
+    log_out: Path,
+    timeout: float,
+) -> Tuple[str, Optional[int], bool]:
+    """Run QEMU and stream stdout+stderr directly to `log_out` with fsync so guest dmesg
+    survives a mid-VM host panic or power loss."""
+    log_out.parent.mkdir(parents=True, exist_ok=True)
+    chunks: List[bytes] = []
+    timed_out = False
+    deadline = time.monotonic() + timeout
+    with log_out.open("wb", buffering=0) as log_f:
+        proc = subprocess.Popen(
+            list(cmd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        assert proc.stdout is not None
+        fd = proc.stdout.fileno()
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                    break
+                ready, _, _ = select.select([fd], [], [], min(0.25, remaining))
+                if ready:
+                    data = os.read(fd, 4096)
+                    if not data:
+                        break
+                    chunks.append(data)
+                    log_f.write(data)
+                    os.fsync(log_f.fileno())
+                elif proc.poll() is not None:
+                    # Drain any trailing buffered bytes after child exit.
+                    while True:
+                        r2, _, _ = select.select([fd], [], [], 0)
+                        if not r2:
+                            break
+                        data = os.read(fd, 4096)
+                        if not data:
+                            break
+                        chunks.append(data)
+                        log_f.write(data)
+                        os.fsync(log_f.fileno())
+                    break
+        finally:
+            proc.stdout.close()
+        rc = None if timed_out else proc.wait(timeout=5)
+    return b"".join(chunks).decode(errors="replace"), rc, timed_out
+
+
 def _check(cond: bool, msg: str) -> None:
     if not cond:
         raise AssertionError(msg)
@@ -1077,7 +1136,26 @@ def run_self_check() -> int:
         except RuntimeError as exc:
             _check("Incomplete /dev/nvidia* holder scan" in str(exc), "worker fail closed error message")
 
-    print(json.dumps({"self_check": "PASS", "checks": 5}, indent=2))
+        # 6. Live streaming serial logger persists output immediately and handles timeouts.
+        stream_log = Path(td) / "stream.log"
+        out, rc, timed_out = run_qemu_streaming(
+            [sys.executable, "-c", "import sys; print('line1'); sys.stdout.flush(); print('line2')"],
+            stream_log,
+            timeout=5.0,
+        )
+        _check(not timed_out and rc == 0 and "line1" in out and "line2" in out, "streaming normal exit")
+        _check(stream_log.read_text() == out, "streaming log matches captured output")
+
+        timeout_log = Path(td) / "timeout.log"
+        out_t, rc_t, timed_out_t = run_qemu_streaming(
+            [sys.executable, "-c", "import sys, time; print('before_hang'); sys.stdout.flush(); time.sleep(5)"],
+            timeout_log,
+            timeout=0.4,
+        )
+        _check(timed_out_t and rc_t is None and "before_hang" in out_t, "streaming timeout capture")
+        _check("before_hang" in timeout_log.read_text(), "streaming timeout persisted to disk")
+
+    print(json.dumps({"self_check": "PASS", "checks": 6}, indent=2))
     return 0
 
 
@@ -1174,18 +1252,8 @@ def main() -> int:
     )
 
     t0 = time.monotonic()
-    timed_out = False
-    try:
-        proc = subprocess.run(qemu_cmd, capture_output=True, text=True, timeout=args.timeout)
-        out = proc.stdout + proc.stderr
-        rc = proc.returncode
-    except subprocess.TimeoutExpired as e:
-        timed_out = True
-        out = (e.stdout or b"").decode(errors="replace") + (e.stderr or b"").decode(errors="replace")
-        rc = None
+    out, rc, timed_out = run_qemu_streaming(qemu_cmd, log_out, float(args.timeout))
     elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
-
-    log_out.write_text(out)
     run_rc = None
     suite_json = None
     for line in out.splitlines():

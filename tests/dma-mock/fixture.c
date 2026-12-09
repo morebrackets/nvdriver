@@ -89,15 +89,19 @@ static void atomic_compare_exchange_contract(void)
 static void abandon_pci_on_quarantine(void)
 {
  struct nv_rs_dma_context *c=NULL;struct nv_rs_dma_backing b;struct nv_rs_dma_mapping m;
- unsigned int before=mock_live_allocations;
+ unsigned int before=mock_live_allocations,freed=99,dev_refs_before=device.dev.refs;
+ CHECK(nv_rs_dma_retained_context_count()==0&&nv_rs_dma_retained_bytes()==0);
  CHECK(nv_rs_dma_context_create(&device,32,&c)==0);
  CHECK(device.refs==2&&device.dma_users==1);
  CHECK(nv_rs_dma_allocate(c,4096,4096,&b)==0);
  CHECK(nv_rs_dma_map(c,&b,&m)==0);
+ /* Reclaiming a non-abandoned context must fail. */
+ CHECK(nv_rs_dma_context_reclaim_abandoned(c,true,&freed)==-EINVAL);
  /* If PCIe DMA quiescence fails, abandon_pci must fail closed and retain the PCI lease. */
  mock_quiesce_error=-ETIMEDOUT;
  CHECK(nv_rs_dma_context_abandon_pci(c)==-ETIMEDOUT);
  CHECK(device.refs==2&&device.dma_users==1&&c->pci==&device&&!c->pci_abandoned);
+ CHECK(device.dev.refs==dev_refs_before&&nv_rs_dma_retained_context_count()==0);
  CHECK(mock_live_allocations==before+1);
  device.removed=true;
  CHECK(nv_rs_dma_context_abandon_pci(c)==-ETIMEDOUT);
@@ -105,18 +109,73 @@ static void abandon_pci_on_quarantine(void)
  mock_quiesce_error=0;
  CHECK(nv_rs_dma_context_abandon_pci(c)==0);
  device.removed=false;
+ /* PCI lease released while struct device stays pinned for later verified reclamation (#1038). */
  CHECK(device.refs==1&&device.dma_users==0&&c->pci==NULL&&c->pci_abandoned);
+ CHECK(device.dev.refs==dev_refs_before+1&&c->device_ref_held);
+ CHECK(nv_rs_dma_retained_context_count()==1&&nv_rs_dma_retained_bytes()==4096);
  CHECK(mock_live_allocations==before+1);
- /* Idempotent second call must not underflow refs; abandonment is terminal for all DMA operations. */
+ /* Idempotent second call must not underflow refs or double-count retention. */
  CHECK(nv_rs_dma_context_abandon_pci(c)==0);
- CHECK(device.refs==1&&device.dma_users==0);
- { struct nv_rs_dma_backing b2; unsigned int freed=0;
+ CHECK(device.refs==1&&device.dma_users==0&&device.dev.refs==dev_refs_before+1);
+ CHECK(nv_rs_dma_retained_context_count()==1&&nv_rs_dma_retained_bytes()==4096);
+ { struct nv_rs_dma_backing b2;
    CHECK(nv_rs_dma_allocate(c,4096,4096,&b2)==-ENODEV);
    CHECK(nv_rs_dma_unmap(c,&b,&m)==-ENODEV);
    CHECK(nv_rs_dma_release(c,&b)==-ENODEV);
    CHECK(nv_rs_dma_context_force_close(c,&freed)==-ENODEV);
    CHECK(nv_rs_dma_context_close(c)==-EBUSY);
+   /* Without verified permanent isolation or confirmed Falcon stop, reclamation fails closed. */
+   CHECK(nv_rs_dma_context_reclaim_abandoned(c,false,&freed)==-EBUSY);
+   CHECK(mock_live_allocations==before+1&&device.dev.refs==dev_refs_before+1);
+   CHECK(nv_rs_dma_retained_context_count()==1&&nv_rs_dma_retained_bytes()==4096);
  }
- CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==before+1);
+ /* Verified reclamation frees coherent backing BEFORE releasing struct device reference. */
+ { unsigned int pinned_frees_before=mock_free_dev_refs_nonzero;
+   CHECK(nv_rs_dma_context_reclaim_abandoned(c,true,&freed)==0);
+   CHECK(freed==1&&mock_live_allocations==before);
+   CHECK(mock_free_dev_refs_nonzero==pinned_frees_before+1);
+   CHECK(device.dev.refs==dev_refs_before);
+   CHECK(nv_rs_dma_retained_context_count()==0&&nv_rs_dma_retained_bytes()==0);
+ }
+ CHECK(device.refs==1&&device.dma_users==0);
 }
-int main(void){atomic_compare_exchange_contract();init();lifecycle();failures();cross_context();cpu_copy();shared_words();forced_close();platform_device();CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==0);abandon_pci_on_quarantine();capacity_and_generation();CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==1);printf("DMA actual C adapter fixture: %u checks passed; allocations=%u frees=%u\n",assertions,mock_alloc_calls,mock_free_calls);return 0;}
+static void abandon_pci_retention_bounds(void)
+{
+ struct nv_rs_dma_context *ctxs[NV_RS_DMA_MAX_RETAINED_CONTEXTS+1]={0};
+ struct nv_rs_dma_backing b;
+ unsigned int i,freed=0,before=mock_live_allocations;
+ for(i=0;i<NV_RS_DMA_MAX_RETAINED_CONTEXTS;i++){
+   CHECK(nv_rs_dma_context_create(&device,32,&ctxs[i])==0);
+   CHECK(nv_rs_dma_allocate(ctxs[i],4096,4096,&b)==0);
+   CHECK(nv_rs_dma_context_abandon_pci(ctxs[i])==0);
+ }
+ CHECK(nv_rs_dma_retained_context_count()==NV_RS_DMA_MAX_RETAINED_CONTEXTS);
+ CHECK(nv_rs_dma_retained_bytes()==(u64)NV_RS_DMA_MAX_RETAINED_CONTEXTS*4096ULL);
+ /* One more context must fail closed with -ENOSPC and keep its PCI lease intact. */
+ CHECK(nv_rs_dma_context_create(&device,32,&ctxs[NV_RS_DMA_MAX_RETAINED_CONTEXTS])==0);
+ CHECK(nv_rs_dma_allocate(ctxs[NV_RS_DMA_MAX_RETAINED_CONTEXTS],4096,4096,&b)==0);
+ CHECK(nv_rs_dma_context_abandon_pci(ctxs[NV_RS_DMA_MAX_RETAINED_CONTEXTS])==-ENOSPC);
+ CHECK(device.refs==2&&device.dma_users==1&&!ctxs[NV_RS_DMA_MAX_RETAINED_CONTEXTS]->pci_abandoned);
+ /* Reclaiming one earlier abandoned context frees a retention slot so abandonment succeeds. */
+ CHECK(nv_rs_dma_context_reclaim_abandoned(ctxs[0],true,&freed)==0&&freed==1);
+ CHECK(nv_rs_dma_retained_context_count()==NV_RS_DMA_MAX_RETAINED_CONTEXTS-1);
+ CHECK(nv_rs_dma_context_abandon_pci(ctxs[NV_RS_DMA_MAX_RETAINED_CONTEXTS])==0);
+ CHECK(device.refs==1&&device.dma_users==0);
+ CHECK(nv_rs_dma_retained_context_count()==NV_RS_DMA_MAX_RETAINED_CONTEXTS);
+ /* Reclaim all remaining contexts and confirm clean zero state. */
+ for(i=1;i<=NV_RS_DMA_MAX_RETAINED_CONTEXTS;i++){
+   CHECK(nv_rs_dma_context_reclaim_abandoned(ctxs[i],true,&freed)==0&&freed==1);
+ }
+ CHECK(nv_rs_dma_retained_context_count()==0&&nv_rs_dma_retained_bytes()==0);
+ CHECK(mock_live_allocations==before&&device.dev.refs==0);
+ /* Byte ceiling enforcement: filling near NV_RS_DMA_MAX_RETAINED_BYTES rejects overflow with -ENOSPC. */
+ nv_rs_dma_retained_bytes_total=NV_RS_DMA_MAX_RETAINED_BYTES-4096;
+ CHECK(nv_rs_dma_context_create(&device,32,&ctxs[0])==0);
+ CHECK(nv_rs_dma_allocate(ctxs[0],8192,4096,&b)==0);
+ CHECK(nv_rs_dma_context_abandon_pci(ctxs[0])==-ENOSPC);
+ CHECK(device.refs==2&&device.dma_users==1&&!ctxs[0]->pci_abandoned);
+ CHECK(nv_rs_dma_context_force_close(ctxs[0],&freed)==0&&freed==1);
+ nv_rs_dma_retained_bytes_total=0;
+ CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==before);
+}
+int main(void){atomic_compare_exchange_contract();init();lifecycle();failures();cross_context();cpu_copy();shared_words();forced_close();platform_device();CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==0);abandon_pci_on_quarantine();abandon_pci_retention_bounds();capacity_and_generation();CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==0);printf("DMA actual C adapter fixture: %u checks passed; allocations=%u frees=%u\n",assertions,mock_alloc_calls,mock_free_calls);return 0;}

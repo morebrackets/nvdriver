@@ -36,10 +36,25 @@ unsigned int nv_rs_dma_context_live(struct nv_rs_dma_context *);
 /* Reports a context whose owner let go of it without closing it. Nothing is
  * freed: the memory may still be in use by the device. */
 void nv_rs_dma_context_leaked(struct nv_rs_dma_context *);
+/* Explicit upper bounds on coherent DMA retained across detached quarantined contexts (#1038). */
+#define NV_RS_DMA_MAX_RETAINED_CONTEXTS 8U
+#define NV_RS_DMA_MAX_RETAINED_BYTES (512UL * 1024 * 1024)
 /* Quarantines a PCI-owned DMA context whose allocations must remain pinned in
  * physical memory (e.g., after an unconfirmed falcon stop on GSP boot failure),
- * while releasing the PCI lease reference so unbind/rmmod can release BAR0 (#739). */
+ * while releasing the PCI lease reference so unbind/rmmod can release BAR0 (#739).
+ * Pins a `struct device` reference before dropping the PCI lease so a later
+ * verified reclamation can safely call `dma_free_coherent` (#1038). Returns
+ * -ENOSPC and keeps the PCI lease if the global retention budget is exhausted. */
 int nv_rs_dma_context_abandon_pci(struct nv_rs_dma_context *);
+/* Reclaims coherent allocations from an abandoned DMA context once permanent
+ * device isolation or a confirmed Falcon stop has been verified (#1038). Fails
+ * closed with -EBUSY if `isolation_verified` is false. Frees every coherent
+ * allocation before releasing the retained `struct device` reference. */
+int nv_rs_dma_context_reclaim_abandoned(struct nv_rs_dma_context *,
+                                        bool isolation_verified,
+                                        unsigned int *freed);
+unsigned int nv_rs_dma_retained_context_count(void);
+u64 nv_rs_dma_retained_bytes(void);
 int nv_rs_dma_allocate(struct nv_rs_dma_context *, u64 bytes, u64 alignment,
                        struct nv_rs_dma_backing *);
 int nv_rs_dma_map(struct nv_rs_dma_context *, const struct nv_rs_dma_backing *,

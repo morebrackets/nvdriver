@@ -2755,4 +2755,39 @@ mod tests {
         reset_slots_for_test();
         reset_native_quarantine_for_test();
     }
+
+    #[test]
+    fn ga10x_repeated_failed_stop_replacements_and_logical_replug_bounded() {
+        let _guard = test_quarantine_lock();
+        reset_native_quarantine_for_test();
+        reset_slots_for_test();
+
+        // Fill all MAX_GPUS runtime slots with distinguishable failed-stop devices (distinct gpu_id & DSN).
+        for i in 0..MAX_GPUS {
+            let gpu_id = 0x0004_0000u32 + (i as u32);
+            let dsn = 0x1000_0000_0000_0001u64 + (i as u64);
+            let slot = &SLOTS[i];
+            slot.gpu_id.store(gpu_id, Ordering::Relaxed);
+            slot.finish_teardown(0, dsn, true, 0);
+            assert_eq!(slot.state.load(Ordering::Acquire), QUARANTINED);
+            assert!(dma_quarantined(gpu_id));
+            assert_eq!(quarantine_state(gpu_id), PM_QUARANTINE_PERMANENT);
+            assert_eq!(end(gpu_id, true), Err(EIO));
+        }
+
+        // No free slots remain: a 9th distinguishable device is bounded by MAX_GPUS.
+        assert!(SLOTS.iter().all(|s| s.state.load(Ordering::Acquire) != FREE));
+
+        // Logical replug at an existing quarantined BDF with the same DSN remains quarantined
+        // and reports permanent quarantine; a different non-quarantined BDF without free slots
+        // still reports NONE for its own quarantine state.
+        let replug_gpu = 0x0004_0000u32;
+        assert!(SLOTS[0].same_device(0, 0x1000_0000_0000_0001u64));
+        assert!(!SLOTS[0].same_device(0, 0x2000_0000_0000_0001u64));
+        assert!(dma_quarantined(replug_gpu));
+        assert_eq!(quarantine_state(0x0004_00ffu32), PM_QUARANTINE_NONE);
+
+        reset_slots_for_test();
+        reset_native_quarantine_for_test();
+    }
 }

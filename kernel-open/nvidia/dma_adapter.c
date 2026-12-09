@@ -37,10 +37,15 @@ struct nv_rs_dma_context {
     struct device *device;
     struct nv_rs_pci *pci;
     bool pci_abandoned;
+    bool device_ref_held;
+    size_t retained_bytes;
     struct mutex lock;
     u64 mask;
     struct nv_rs_dma_slot slots[NV_RS_DMA_SLOTS];
 };
+static DEFINE_MUTEX(nv_rs_dma_quarantine_lock);
+static unsigned int nv_rs_dma_retained_contexts;
+static u64 nv_rs_dma_retained_bytes_total;
 static atomic64_t nv_rs_dma_next_token = ATOMIC64_INIT(1);
 static u64 allocate_token(void)
 {
@@ -108,12 +113,16 @@ fail:
 }
 static void context_destroy(struct nv_rs_dma_context *ctx)
 {
+    struct device *dev = ctx->device;
+    bool put_dev = ctx->pci_abandoned && ctx->device_ref_held;
 #ifndef NV_RS_DMA_HOST_FIXTURE
     mutex_destroy(&ctx->lock);
 #endif
     if (!ctx->pci_abandoned)
         context_release_owner(ctx->device, ctx->pci);
     kfree(ctx);
+    if (put_dev)
+        put_device(dev);
 }
 int nv_rs_dma_context_create(struct nv_rs_pci *pci, unsigned int bits,
                             struct nv_rs_dma_context **result)
@@ -194,11 +203,17 @@ int nv_rs_dma_context_abandon_pci(struct nv_rs_dma_context *ctx)
 {
     struct nv_rs_pci *pci;
     unsigned int i, live = 0;
+    size_t bytes = 0;
+    u64 next_bytes = 0;
     int quiesce_err;
     if (!ctx) return -EINVAL;
     mutex_lock(&ctx->lock);
-    for (i = 0; i < NV_RS_DMA_SLOTS; ++i)
-        if (ctx->slots[i].cpu) ++live;
+    for (i = 0; i < NV_RS_DMA_SLOTS; ++i) {
+        if (ctx->slots[i].cpu) {
+            ++live;
+            bytes += ctx->slots[i].allocated;
+        }
+    }
     pci = ctx->pci;
     if (!pci) {
         mutex_unlock(&ctx->lock);
@@ -216,6 +231,27 @@ int nv_rs_dma_context_abandon_pci(struct nv_rs_dma_context *ctx)
                  live);
         return quiesce_err;
     }
+    if (live > 0) {
+        mutex_lock(&nv_rs_dma_quarantine_lock);
+        if (nv_rs_dma_retained_contexts >= NV_RS_DMA_MAX_RETAINED_CONTEXTS ||
+            check_add_overflow(nv_rs_dma_retained_bytes_total, (u64)bytes, &next_bytes) ||
+            next_bytes > NV_RS_DMA_MAX_RETAINED_BYTES) {
+            mutex_unlock(&nv_rs_dma_quarantine_lock);
+            mutex_unlock(&ctx->lock);
+            dev_warn_ratelimited(ctx->device,
+                     "nvidia_rs: quarantined DMA retention cap reached (%u live allocations); keeping PCI lease\n",
+                     live);
+            return -ENOSPC;
+        }
+        /* Pin struct device BEFORE dropping the PCI lease so a later verified
+         * reclamation can safely call dma_free_coherent (#1038). */
+        get_device(ctx->device);
+        ctx->device_ref_held = true;
+        ctx->retained_bytes = bytes;
+        nv_rs_dma_retained_contexts++;
+        nv_rs_dma_retained_bytes_total = next_bytes;
+        mutex_unlock(&nv_rs_dma_quarantine_lock);
+    }
     ctx->pci = NULL;
     ctx->pci_abandoned = true;
     mutex_unlock(&ctx->lock);
@@ -225,6 +261,63 @@ int nv_rs_dma_context_abandon_pci(struct nv_rs_dma_context *ctx)
     nv_rs_pci_dma_release(pci);
     nv_rs_pci_put(pci);
     return 0;
+}
+int nv_rs_dma_context_reclaim_abandoned(struct nv_rs_dma_context *ctx,
+                                        bool isolation_verified,
+                                        unsigned int *freed)
+{
+    unsigned int i, count = 0;
+    size_t retained;
+    bool accounted;
+    if (!ctx) return -EINVAL;
+    if (!isolation_verified) return -EBUSY;
+    mutex_lock(&ctx->lock);
+    if (!ctx->pci_abandoned) {
+        mutex_unlock(&ctx->lock);
+        return -EINVAL;
+    }
+    for (i = 0; i < NV_RS_DMA_SLOTS; ++i) {
+        struct nv_rs_dma_slot *s = &ctx->slots[i];
+        if (!s->cpu) continue;
+        dma_free_coherent(ctx->device, s->allocated, s->cpu, s->dma);
+        memset(s, 0, sizeof(*s));
+        ++count;
+    }
+    accounted = ctx->device_ref_held;
+    retained = ctx->retained_bytes;
+    ctx->retained_bytes = 0;
+    mutex_unlock(&ctx->lock);
+    if (accounted) {
+        mutex_lock(&nv_rs_dma_quarantine_lock);
+        if (nv_rs_dma_retained_contexts > 0)
+            nv_rs_dma_retained_contexts--;
+        if (nv_rs_dma_retained_bytes_total >= retained)
+            nv_rs_dma_retained_bytes_total -= retained;
+        else
+            nv_rs_dma_retained_bytes_total = 0;
+        mutex_unlock(&nv_rs_dma_quarantine_lock);
+    }
+    if (freed) *freed = count;
+    /* context_destroy frees ctx and drops the retained struct device reference
+     * AFTER every dma_free_coherent call above has completed. */
+    context_destroy(ctx);
+    return 0;
+}
+unsigned int nv_rs_dma_retained_context_count(void)
+{
+    unsigned int count;
+    mutex_lock(&nv_rs_dma_quarantine_lock);
+    count = nv_rs_dma_retained_contexts;
+    mutex_unlock(&nv_rs_dma_quarantine_lock);
+    return count;
+}
+u64 nv_rs_dma_retained_bytes(void)
+{
+    u64 bytes;
+    mutex_lock(&nv_rs_dma_quarantine_lock);
+    bytes = nv_rs_dma_retained_bytes_total;
+    mutex_unlock(&nv_rs_dma_quarantine_lock);
+    return bytes;
 }
 static struct nv_rs_dma_slot *lookup(struct nv_rs_dma_context *ctx,
                                      const struct nv_rs_dma_backing *backing)

@@ -532,6 +532,56 @@ pub struct LiveEngine {
     pub last_throttle: ThermalThrottleLevel,
 }
 
+struct LiveScrubCeIo<'a> {
+    engine: &'a mut LiveEngine,
+    runlists: Option<&'a dyn RunlistOwner>,
+}
+
+impl nv_rs_core::gpu::gv100_ce_scrub::ScrubCeHw for LiveScrubCeIo<'_> {
+    fn rd32(&self, offset: u64) -> u32 {
+        self.engine.rd32(offset)
+    }
+    fn wr32(&mut self, offset: u64, value: u32) {
+        self.engine.wr32(offset, value);
+    }
+    fn busy_us(&mut self, us: u32) {
+        unsafe { nv_rs_os_busy_us(us) };
+    }
+    fn flush_bus(&mut self) {
+        self.engine.flush_bus();
+    }
+    fn disable_channel(&mut self) {
+        let gpu_id = self.engine.gpu_id;
+        let _ = self.engine.disable(gpu_id, u32::from(SCRUB_CHID));
+    }
+    fn preempt_tsg(&mut self) -> bool {
+        let gpu_id = self.engine.gpu_id;
+        self.engine
+            .preempt_group(gpu_id, u32::from(SCRUB_TSG), true, None)
+            == status::OK
+    }
+    fn submit_and_flush_runlist(&mut self) -> bool {
+        let Some(runlists) = self.runlists else {
+            return false;
+        };
+        let gpu_id = self.engine.gpu_id;
+        let st = runlists.submit_runlist(self.engine, gpu_id, SCRUB_RUNLIST);
+        self.engine.runlist_flush(gpu_id);
+        st == status::OK
+    }
+    fn channel_busy_or_loaded(&mut self) -> bool {
+        let gpu_id = self.engine.gpu_id;
+        let ch_flags = nv_rs_core::mmu::gv100_channel::channel_status_flags(
+            self.engine.channel_status(gpu_id, u32::from(SCRUB_CHID)),
+        );
+        (ch_flags & (2 | 4 | 8 | 64)) != 0
+    }
+    fn unbind_channel(&mut self) {
+        let gpu_id = self.engine.gpu_id;
+        let _ = self.engine.unbind(gpu_id, u32::from(SCRUB_CHID));
+    }
+}
+
 impl LiveEngine {
     pub const fn new() -> Self {
         Self {
@@ -2509,117 +2559,90 @@ impl LiveEngine {
         (u64::from(self.rd32(TIMER_HI_REG)) << 32) | u64::from(self.rd32(TIMER_LO_REG))
     }
 
+    /// Shared `ScrubCeHw` adapter over `LiveEngine` (with optional `RunlistOwner` for
+    /// full `stop_scrub_ce_with_rc` teardown; `None` for fault/CE reset-only recovery).
+    fn scrub_ce_io<'a>(
+        &'a mut self,
+        runlists: Option<&'a dyn RunlistOwner>,
+    ) -> LiveScrubCeIo<'a> {
+        LiveScrubCeIo {
+            engine: self,
+            runlists,
+        }
+    }
+
     /// Stops, preempts, removes from runlist, and unbinds the internal CE scrubber channel
     /// (`_nv028267rm` sequence) so no in-flight memset can complete late after a failure/timeout.
-    /// Rebuilds `SCRUB_RUNLIST` through the complete RM runlist owner (`runlists`) so any
-    /// scheduled RM CE3 channels and UVM entries on runlist 7 remain intact.
-    ///
-    /// Returns `true` only when both `TSG_PREEMPT` and `NV_PFIFO_ENG_RUNLIST(7)` `PENDING` bits
-    /// clear, the channel is no longer busy/loaded, and CCSR unbind completes. If any wait
-    /// times out with `PENDING` still set, skips CCSR unbind to avoid racing PFIFO runlist
-    /// parsing (`NV_PFIFO_INTR_0_BIND_ERROR`), leaves `scrub_ce.retire_pending = true` so
-    /// subsequent calls retry retirement and block PRAMIN fallback, and returns `false`.
+    /// On `TSG_PREEMPT` (`0x2634` bit 20), `NV_PFIFO_ENG_RUNLIST(7)` bit 20, or CCSR busy
+    /// timeout, runs bounded GV100 CE/PFIFO/MMU RC recovery (`#1069`, `#994`) so a dead/faulting
+    /// client cannot permanently wedge `scrub_ce.retire_pending` and fail every subsequent
+    /// `NV01_MEMORY_LOCAL_USER` (`0x40`) allocation with `NV_ERR_TIMEOUT` (`0x65`).
     #[inline(never)]
     fn stop_scrub_ce(&mut self, runlists: &dyn RunlistOwner) -> bool {
         self.scrub_ce.active = false;
         self.scrub_ce.retire_pending = true;
-        let gpu_id = self.gpu_id;
-        let _ = self.disable(gpu_id, u32::from(SCRUB_CHID));
-        if (self.rd32(TSG_PREEMPT_REG) & (1 << 20)) != 0 {
-            let mut cleared = false;
-            for _ in 0..50_000 {
-                let v = self.rd32(TSG_PREEMPT_REG);
-                if v == u32::MAX {
-                    break;
+        let pci = self.pci;
+        let outcome = {
+            let mut adapter = self.scrub_ce_io(Some(runlists));
+            nv_rs_core::gpu::gv100_ce_scrub::stop_scrub_ce_with_rc(
+                &mut adapter,
+                SCRUB_RUNLIST,
+                nv_rs_core::gpu::nvlink_gv100::PMC_ENABLE_ALL_CE,
+                50_000,
+            )
+        };
+        if outcome.retired {
+            if outcome.rc_recovered {
+                unsafe {
+                    nv_rs_bringup_note(
+                        pci,
+                        NOTE_SCRUB_CE,
+                        nv_rs_core::gpu::gv100_ce_scrub::NOTE_RC_RECOVERED,
+                    );
                 }
-                if (v & (1 << 20)) == 0 {
-                    cleared = true;
-                    break;
-                }
-                unsafe { nv_rs_os_busy_us(1) };
             }
-            if !cleared {
-                self.flush_bus();
-                unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 0xdead_0002) };
-                return false;
-            }
+            self.scrub_ce.retire_pending = false;
+            true
         } else {
-            let preempt_st = self.preempt_group(gpu_id, u32::from(SCRUB_TSG), true, None);
-            if preempt_st != status::OK || (self.rd32(TSG_PREEMPT_REG) & (1 << 20)) != 0 {
-                self.flush_bus();
-                unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 0xdead_0002) };
-                return false;
-            }
+            unsafe { nv_rs_bringup_note(pci, NOTE_SCRUB_CE, outcome.fail_code) };
+            false
         }
-        let eng_rl_reg = 0x2284u64 + 8 * u64::from(SCRUB_RUNLIST);
-        if (self.rd32(eng_rl_reg) & (1 << 20)) != 0 {
-            let mut cleared = false;
-            for _ in 0..50_000 {
-                let v = self.rd32(eng_rl_reg);
-                if v == u32::MAX {
-                    break;
-                }
-                if (v & (1 << 20)) == 0 {
-                    cleared = true;
-                    break;
-                }
-                unsafe { nv_rs_os_busy_us(1) };
-            }
-            if !cleared {
-                self.flush_bus();
-                unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 0xdead_0003) };
-                return false;
-            }
+    }
+
+    /// Bounded engine/PFIFO/MMU RC recovery when `preempt_group` times out during channel
+    /// teardown (`#1069`, `#994`), preventing an abnormally exited client from leaving
+    /// `TSG_PREEMPT` (`0x2634` bit 20) or a GR/CE runlist wedged.
+    #[inline(never)]
+    fn rc_recover_preempt_timeout_local(&mut self, runlist: u32) {
+        if self.pci.is_null() || self.arch_mode != EngineArchMode::VoltaGv100 {
+            return;
         }
-        let submit_st = runlists.submit_runlist(self, gpu_id, SCRUB_RUNLIST);
-        self.runlist_flush(gpu_id);
-        if submit_st != status::OK {
+        let pmc_mask = if runlist == 0 {
+            0
+        } else {
+            nv_rs_core::gpu::nvlink_gv100::PMC_ENABLE_ALL_CE
+        };
+        let cleared = {
+            let mut io = self.scrub_ce_io(None);
+            nv_rs_core::gpu::gv100_ce_scrub::reset_ce_and_clear_faults(
+                &mut io, runlist, pmc_mask, 50_000,
+            )
+        };
+        if runlist == 0
+            && (!cleared
+                || self.rd32(0x40_0700) != 0
+                || (self.rd32(0x40_9b00) & 0x8000_0000) != 0
+                || (self.rd32(TSG_PREEMPT_REG) & (1 << 20)) != 0)
+        {
+            let _ = unsafe { nv_rs_runtime_request_gr_reset(self.pci) };
+            let cur_ctx = self.rd32(0x40_9b00);
+            if cur_ctx != u32::MAX {
+                self.wr32(0x40_9b00, cur_ctx & 0x7fff_ffff);
+            }
+            self.rc_clear_pgraph_exceptions();
+            self.clear_pfifo_pbdma_intrs();
             self.flush_bus();
-            unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 0xdead_0003) };
-            return false;
         }
-        // Poll NV_PFIFO_ENG_RUNLIST(SCRUB_RUNLIST) PENDING bit (bit 20) after submit_runlist
-        // so PFIFO finishes latching the updated runlist before we inspect channel status.
-        if (self.rd32(eng_rl_reg) & (1 << 20)) != 0 {
-            let mut cleared = false;
-            for _ in 0..50_000 {
-                let v = self.rd32(eng_rl_reg);
-                if v == u32::MAX {
-                    break;
-                }
-                if (v & (1 << 20)) == 0 {
-                    cleared = true;
-                    break;
-                }
-                unsafe { nv_rs_os_busy_us(1) };
-            }
-            if !cleared {
-                self.flush_bus();
-                unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 0xdead_0003) };
-                return false;
-            }
-        }
-        // Poll CCSR until BUSY (bit 1) and PBDMA/engine loaded bits (2, 3, 6) clear.
-        let mut idle = false;
-        for _ in 0..50_000 {
-            let ch_flags = nv_rs_core::mmu::gv100_channel::channel_status_flags(
-                self.channel_status(gpu_id, u32::from(SCRUB_CHID)),
-            );
-            if (ch_flags & (2 | 4 | 8 | 64)) == 0 {
-                idle = true;
-                break;
-            }
-            unsafe { nv_rs_os_busy_us(1) };
-        }
-        if !idle {
-            self.flush_bus();
-            unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 0xdead_0004) };
-            return false;
-        }
-        let _ = self.unbind(gpu_id, u32::from(SCRUB_CHID));
-        self.flush_bus();
-        self.scrub_ce.retire_pending = false;
-        true
     }
 
     /// Submits `dwords` already encoded in `SCRUB_PB_SCRATCH` to the internal GV100 CE channel,
@@ -4936,6 +4959,10 @@ impl Engine for LiveEngine {
         status::OK
     }
 
+    fn rc_recover_preempt_timeout(&mut self, _gpu: u32, runlist: u32) {
+        self.rc_recover_preempt_timeout_local(runlist);
+    }
+
     fn video_notify_begin(&mut self, _gpu: u32, _address: u64, _size: u64) -> NvStatus {
         status::OK
     }
@@ -6395,6 +6422,12 @@ impl Engine for LiveEnginePool {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.preempt_group(gpu, group, wait, timeout_us),
             None => status::INVALID_STATE,
+        }
+    }
+
+    fn rc_recover_preempt_timeout(&mut self, gpu: u32, runlist: u32) {
+        if let Some(e) = self.by_gpu_mut(gpu) {
+            e.rc_recover_preempt_timeout_local(runlist);
         }
     }
 

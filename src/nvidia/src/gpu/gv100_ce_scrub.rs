@@ -770,8 +770,307 @@ impl Default for AsyncScrubTracker {
     }
 }
 
+/// Hardware register offsets used by GV100 Scrub-CE RC recovery (`#1069`, `#994`).
+pub const REG_PMC_INTR_0: u64 = 0x100;
+pub const REG_PMC_ENABLE: u64 = 0x200;
+pub const REG_PFIFO_INTR_0: u64 = 0x2100;
+pub const REG_PFIFO_ENG_RUNLIST_BASE: u64 = 0x2284;
+pub const REG_PFIFO_INTR_MMU_FAULT_ID: u64 = 0x259c;
+pub const REG_PFIFO_FB_IFACE_CLEAR: u64 = 0x262c;
+pub const REG_PFIFO_SCHED_DISABLE: u64 = 0x2630;
+pub const REG_PFIFO_PREEMPT: u64 = 0x2634;
+pub const REG_PFIFO_RUNLIST_EVENT: u64 = 0x2a00;
+pub const REG_PFIFO_ENG_FAULT_BASE: u64 = 0x2a30;
+pub const REG_PBDMA_INTR_0_BASE: u64 = 0x4_0108;
+pub const REG_PBDMA_INTR_1_BASE: u64 = 0x4_0148;
+pub const PBDMA_STRIDE: u64 = 0x2000;
+pub const PBDMA_COUNT: u64 = 14;
+pub const REG_MMU_CTRL: u64 = 0x10_0c80;
+pub const REG_MMU_INVALIDATE_PDB: u64 = 0x10_0cb8;
+pub const REG_MMU_INVALIDATE: u64 = 0x10_0cbc;
+pub const REG_MMU_INVALIDATE_UPPER: u64 = 0x10_0cec;
+pub const REG_MMU_FAULT_STATUS: u64 = 0x10_0e60;
+
+/// Diagnostic fail codes matching `NOTE_SCRUB_CE` (`0x5343_0001`).
+pub const FAIL_TSG_PREEMPT: u32 = 0xdead_0002;
+pub const FAIL_RUNLIST_PENDING: u32 = 0xdead_0003;
+pub const FAIL_CCSR_BUSY: u32 = 0xdead_0004;
+/// Diagnostic note value indicating bounded CE/PFIFO/MMU RC recovery succeeded.
+pub const NOTE_RC_RECOVERED: u32 = 0x5243_0001;
+
+/// Hardware abstraction for GV100 Scrub-CE retirement and bounded RC recovery.
+pub trait ScrubCeHw {
+    fn rd32(&self, offset: u64) -> u32;
+    fn wr32(&mut self, offset: u64, value: u32);
+    fn busy_us(&mut self, us: u32);
+    fn flush_bus(&mut self);
+    fn disable_channel(&mut self);
+    fn preempt_tsg(&mut self) -> bool;
+    fn submit_and_flush_runlist(&mut self) -> bool;
+    fn channel_busy_or_loaded(&mut self) -> bool;
+    fn unbind_channel(&mut self);
+}
+
+/// Result of [`stop_scrub_ce_with_rc`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StopOutcome {
+    /// `true` iff the scrub channel is cleanly retired and unbound (`retire_pending` can clear).
+    pub retired: bool,
+    /// `true` if bounded CE/PFIFO/MMU RC recovery ran to clear a wedged preempt/runlist/CCSR.
+    pub rc_recovered: bool,
+    /// Non-zero `0xdead_000x` diagnostic code when `retired == false`.
+    pub fail_code: u32,
+}
+
+fn poll_bit_clear<H: ScrubCeHw>(hw: &mut H, reg: u64, mask: u32, iters: u32) -> bool {
+    if (hw.rd32(reg) & mask) == 0 {
+        return true;
+    }
+    for _ in 0..iters {
+        let v = hw.rd32(reg);
+        if v == u32::MAX {
+            return false;
+        }
+        if (v & mask) == 0 {
+            return true;
+        }
+        hw.busy_us(1);
+    }
+    false
+}
+
+/// W1C-clears pending PBDMA (`0x40108`/`0x40148`), PFIFO (`0x2100`/`0x2a00`), and non-replayable
+/// HUB MMU fault (`0x100e60`/`0x259c`) status bits.
+pub fn clear_pfifo_pbdma_mmu_intrs<H: ScrubCeHw>(hw: &mut H) {
+    for p in 0..PBDMA_COUNT {
+        let i0 = hw.rd32(REG_PBDMA_INTR_0_BASE + p * PBDMA_STRIDE);
+        if i0 == u32::MAX {
+            return;
+        }
+        if i0 != 0 {
+            hw.wr32(REG_PBDMA_INTR_0_BASE + p * PBDMA_STRIDE, i0);
+        }
+        let i1 = hw.rd32(REG_PBDMA_INTR_1_BASE + p * PBDMA_STRIDE);
+        if i1 == u32::MAX {
+            return;
+        }
+        if i1 != 0 {
+            hw.wr32(REG_PBDMA_INTR_1_BASE + p * PBDMA_STRIDE, i1);
+        }
+    }
+    let intr = hw.rd32(REG_PFIFO_INTR_0);
+    if intr == u32::MAX {
+        return;
+    }
+    if intr != 0 {
+        hw.wr32(REG_PFIFO_INTR_0, intr);
+    }
+    let rl_evt = hw.rd32(REG_PFIFO_RUNLIST_EVENT);
+    if rl_evt != 0 && rl_evt != u32::MAX {
+        hw.wr32(REG_PFIFO_RUNLIST_EVENT, rl_evt);
+    }
+    let fstat = hw.rd32(REG_MMU_FAULT_STATUS);
+    if fstat != 0 && fstat != u32::MAX {
+        hw.wr32(REG_MMU_FAULT_STATUS, 0x8000_0000);
+    }
+    let fid = hw.rd32(REG_PFIFO_INTR_MMU_FAULT_ID);
+    if fid != 0 && fid != u32::MAX {
+        hw.wr32(REG_PFIFO_INTR_MMU_FAULT_ID, fid);
+    }
+}
+
+/// Bounded GV100 CE / PFIFO / MMU RC recovery sequence (`#1069`, `#994`):
+/// cancels stalled replayable MMU faults, disables scheduling on `runlist`, clears PBDMA/PFIFO/MMU
+/// faults, pulses `pmc_ce_mask` in `NV_PMC_ENABLE` (`0x200`), invalidates TLB + un-cancels
+/// replayable faults, re-enables scheduling, flushes bus, and verifies `TSG_PREEMPT` (`0x2634`
+/// bit 20) and `NV_PFIFO_ENG_RUNLIST(runlist)` bit 20 are clear.
+pub fn reset_ce_and_clear_faults<H: ScrubCeHw>(
+    hw: &mut H,
+    runlist: u32,
+    pmc_ce_mask: u32,
+    poll_iters: u32,
+) -> bool {
+    let pmc = hw.rd32(REG_PMC_ENABLE);
+    if pmc == u32::MAX {
+        return false;
+    }
+    let rl_bit = 1u32 << (runlist & 31);
+    let sched = hw.rd32(REG_PFIFO_SCHED_DISABLE);
+    if sched == u32::MAX {
+        return false;
+    }
+    hw.wr32(REG_PFIFO_SCHED_DISABLE, sched | rl_bit);
+
+    // 1. If a replayable MMU fault (NV_PMC_INTR_0 bit 9) is pending, cancel globally so
+    //    stalled CE/PBDMA/PFIFO pipelines can drain.
+    let pmc0 = hw.rd32(REG_PMC_INTR_0);
+    if pmc0 != u32::MAX && (pmc0 & 0x200) != 0 {
+        for _ in 0..poll_iters.min(10_000) {
+            let v = hw.rd32(REG_MMU_CTRL);
+            if v == u32::MAX || (v & 0x00ff_0000) != 0 {
+                break;
+            }
+            hw.busy_us(1);
+        }
+        hw.wr32(REG_MMU_INVALIDATE_PDB, 0);
+        hw.wr32(REG_MMU_INVALIDATE_UPPER, 0);
+        // TRIGGER | ALL_VA | ALL_PDB | REPLAY_CANCEL_GLOBAL (4<<3) | SYS_MEMBAR | ACK_GLOBALLY
+        hw.wr32(REG_MMU_INVALIDATE, 0x8000_00e3);
+        for _ in 0..poll_iters.min(10_000) {
+            let v = hw.rd32(REG_MMU_CTRL);
+            if v == u32::MAX || (v & 0x8000) != 0 {
+                break;
+            }
+            hw.busy_us(1);
+        }
+    }
+
+    // 2. Clear PBDMA, PFIFO, engine fault, and HUB MMU fault latches.
+    clear_pfifo_pbdma_mmu_intrs(hw);
+    let eng_reg = REG_PFIFO_ENG_FAULT_BASE + u64::from(runlist & 31) * 4;
+    hw.wr32(eng_reg, 0);
+    hw.wr32(REG_PFIFO_FB_IFACE_CLEAR, rl_bit);
+
+    // 3. Reset CE engine(s) via NV_PMC_ENABLE (0x200) + readback barrier.
+    if pmc_ce_mask != 0 {
+        hw.wr32(REG_PMC_ENABLE, pmc & !pmc_ce_mask);
+        let _ = hw.rd32(REG_PMC_ENABLE);
+        hw.busy_us(20);
+        hw.wr32(REG_PMC_ENABLE, pmc | pmc_ce_mask);
+        let _ = hw.rd32(REG_PMC_ENABLE);
+        hw.busy_us(20);
+    }
+
+    // 4. Global TLB invalidate + REPLAY_START_ACK_ALL so replayable faults resume cleanly.
+    hw.wr32(REG_MMU_INVALIDATE_PDB, 0);
+    hw.wr32(REG_MMU_INVALIDATE_UPPER, 0);
+    hw.wr32(REG_MMU_INVALIDATE, 0x8000_00d3);
+    let _ = poll_bit_clear(hw, REG_MMU_INVALIDATE, 0x8000_0000, poll_iters.min(10_000));
+    hw.wr32(REG_MMU_INVALIDATE, 0x8000_00c3);
+    let _ = poll_bit_clear(hw, REG_MMU_INVALIDATE, 0x8000_0000, poll_iters.min(10_000));
+
+    // 5. Clear any fault bits raised during reset, re-enable runlist scheduling, flush bus.
+    clear_pfifo_pbdma_mmu_intrs(hw);
+    hw.wr32(eng_reg, 0);
+    hw.wr32(REG_PFIFO_FB_IFACE_CLEAR, rl_bit);
+    let cur_sched = hw.rd32(REG_PFIFO_SCHED_DISABLE);
+    if cur_sched != u32::MAX {
+        hw.wr32(REG_PFIFO_SCHED_DISABLE, cur_sched & !rl_bit);
+    }
+    hw.flush_bus();
+
+    let eng_rl_reg = REG_PFIFO_ENG_RUNLIST_BASE + 8 * u64::from(runlist & 31);
+    poll_bit_clear(hw, REG_PFIFO_PREEMPT, 1 << 20, poll_iters)
+        && poll_bit_clear(hw, eng_rl_reg, 1 << 20, poll_iters)
+}
+
+/// Stops, preempts, removes from runlist, and unbinds the GV100 internal scrub CE channel
+/// (`_nv028267rm` sequence), with bounded CE/PFIFO/MMU RC recovery on `TSG_PREEMPT` (`0x2634`
+/// bit 20), `NV_PFIFO_ENG_RUNLIST(runlist)` bit 20, or CCSR busy timeout (`#1069`, `#994`).
+pub fn stop_scrub_ce_with_rc<H: ScrubCeHw>(
+    hw: &mut H,
+    runlist: u32,
+    pmc_ce_mask: u32,
+    poll_iters: u32,
+) -> StopOutcome {
+    hw.disable_channel();
+    let mut rc_recovered = false;
+
+    // 1. Wait or issue TSG_PREEMPT (0x2634 bit 20). On timeout, run bounded CE/FIFO RC recovery.
+    let preempt_ok = if (hw.rd32(REG_PFIFO_PREEMPT) & (1 << 20)) != 0 {
+        poll_bit_clear(hw, REG_PFIFO_PREEMPT, 1 << 20, poll_iters)
+    } else {
+        hw.preempt_tsg() && (hw.rd32(REG_PFIFO_PREEMPT) & (1 << 20)) == 0
+    };
+    if !preempt_ok {
+        if !reset_ce_and_clear_faults(hw, runlist, pmc_ce_mask, poll_iters) {
+            hw.flush_bus();
+            return StopOutcome {
+                retired: false,
+                rc_recovered: false,
+                fail_code: FAIL_TSG_PREEMPT,
+            };
+        }
+        rc_recovered = true;
+    }
+
+    // 2. Ensure ENG_RUNLIST(runlist) PENDING bit 20 is clear before submitting updated runlist.
+    let eng_rl_reg = REG_PFIFO_ENG_RUNLIST_BASE + 8 * u64::from(runlist & 31);
+    if !poll_bit_clear(hw, eng_rl_reg, 1 << 20, poll_iters) {
+        if rc_recovered || !reset_ce_and_clear_faults(hw, runlist, pmc_ce_mask, poll_iters) {
+            hw.flush_bus();
+            return StopOutcome {
+                retired: false,
+                rc_recovered,
+                fail_code: FAIL_RUNLIST_PENDING,
+            };
+        }
+        rc_recovered = true;
+    }
+
+    // 3. Submit updated runlist excluding the scrub channel and wait for PENDING bit 20 clear.
+    if !hw.submit_and_flush_runlist() || !poll_bit_clear(hw, eng_rl_reg, 1 << 20, poll_iters) {
+        if rc_recovered
+            || !reset_ce_and_clear_faults(hw, runlist, pmc_ce_mask, poll_iters)
+            || !hw.submit_and_flush_runlist()
+            || !poll_bit_clear(hw, eng_rl_reg, 1 << 20, poll_iters)
+        {
+            hw.flush_bus();
+            return StopOutcome {
+                retired: false,
+                rc_recovered,
+                fail_code: FAIL_RUNLIST_PENDING,
+            };
+        }
+        rc_recovered = true;
+    }
+
+    // 4. Verify CCSR BUSY and PBDMA/engine loaded bits clear before unbind.
+    let mut idle = false;
+    for _ in 0..poll_iters {
+        if !hw.channel_busy_or_loaded() {
+            idle = true;
+            break;
+        }
+        hw.busy_us(1);
+    }
+    if !idle {
+        if !rc_recovered
+            && reset_ce_and_clear_faults(hw, runlist, pmc_ce_mask, poll_iters)
+            && hw.submit_and_flush_runlist()
+            && poll_bit_clear(hw, eng_rl_reg, 1 << 20, poll_iters)
+        {
+            rc_recovered = true;
+            for _ in 0..poll_iters {
+                if !hw.channel_busy_or_loaded() {
+                    idle = true;
+                    break;
+                }
+                hw.busy_us(1);
+            }
+        }
+        if !idle {
+            hw.flush_bus();
+            return StopOutcome {
+                retired: false,
+                rc_recovered,
+                fail_code: FAIL_CCSR_BUSY,
+            };
+        }
+    }
+
+    hw.unbind_channel();
+    hw.flush_bus();
+    StopOutcome {
+        retired: true,
+        rc_recovered,
+        fail_code: 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
 
     #[test]
@@ -1018,5 +1317,185 @@ mod tests {
         assert!(scrub_seq_reached(0, u32::MAX));
         assert!(scrub_seq_reached(5, u32::MAX - 2));
         assert!(!scrub_seq_reached(u32::MAX - 2, 5));
+    }
+
+    struct MockCeHw {
+        regs: std::collections::BTreeMap<u64, u32>,
+        busy: bool,
+        preempt_ok: bool,
+        submit_ok: bool,
+        clear_on_pmc_reset: bool,
+        pmc_clears: u32,
+        pmc_restores: u32,
+        disable_calls: u32,
+        submit_calls: u32,
+        unbind_calls: u32,
+        bus_flushes: u32,
+        mmu_cancels: u32,
+    }
+
+    impl MockCeHw {
+        fn new() -> Self {
+            let mut regs = std::collections::BTreeMap::new();
+            regs.insert(REG_PMC_INTR_0, 0);
+            regs.insert(
+                REG_PMC_ENABLE,
+                0x1fec_dff1 | crate::gpu::nvlink_gv100::PMC_ENABLE_ALL_CE,
+            );
+            regs.insert(REG_PFIFO_INTR_0, 0);
+            regs.insert(REG_PFIFO_ENG_RUNLIST_BASE + 8 * 7, 0);
+            regs.insert(REG_PFIFO_INTR_MMU_FAULT_ID, 0);
+            regs.insert(REG_PFIFO_SCHED_DISABLE, 0);
+            regs.insert(REG_PFIFO_PREEMPT, 0);
+            regs.insert(REG_PFIFO_RUNLIST_EVENT, 0);
+            regs.insert(REG_MMU_CTRL, 0x0001_8000);
+            regs.insert(REG_MMU_FAULT_STATUS, 0);
+            Self {
+                regs,
+                busy: false,
+                preempt_ok: true,
+                submit_ok: true,
+                clear_on_pmc_reset: true,
+                pmc_clears: 0,
+                pmc_restores: 0,
+                disable_calls: 0,
+                submit_calls: 0,
+                unbind_calls: 0,
+                bus_flushes: 0,
+                mmu_cancels: 0,
+            }
+        }
+    }
+
+    impl ScrubCeHw for MockCeHw {
+        fn rd32(&self, offset: u64) -> u32 {
+            self.regs.get(&offset).copied().unwrap_or(0)
+        }
+        fn wr32(&mut self, offset: u64, value: u32) {
+            if offset == REG_PMC_ENABLE {
+                let prev = self.rd32(REG_PMC_ENABLE);
+                if (prev & crate::gpu::nvlink_gv100::PMC_ENABLE_ALL_CE) != 0
+                    && (value & crate::gpu::nvlink_gv100::PMC_ENABLE_ALL_CE) == 0
+                {
+                    self.pmc_clears += 1;
+                } else if (prev & crate::gpu::nvlink_gv100::PMC_ENABLE_ALL_CE) == 0
+                    && (value & crate::gpu::nvlink_gv100::PMC_ENABLE_ALL_CE) != 0
+                {
+                    self.pmc_restores += 1;
+                    if self.clear_on_pmc_reset {
+                        self.regs.insert(REG_PFIFO_PREEMPT, 0);
+                        self.regs.insert(REG_PFIFO_ENG_RUNLIST_BASE + 8 * 7, 0);
+                        self.busy = false;
+                    }
+                }
+            } else if offset == REG_MMU_INVALIDATE && value == 0x8000_00e3 {
+                self.mmu_cancels += 1;
+                self.regs.insert(REG_PMC_INTR_0, 0);
+            } else if offset == REG_MMU_FAULT_STATUS && (value & 0x8000_0000) != 0 {
+                self.regs.insert(REG_MMU_FAULT_STATUS, 0);
+                return;
+            }
+            self.regs.insert(offset, value);
+        }
+        fn busy_us(&mut self, _us: u32) {}
+        fn flush_bus(&mut self) {
+            self.bus_flushes += 1;
+        }
+        fn disable_channel(&mut self) {
+            self.disable_calls += 1;
+        }
+        fn preempt_tsg(&mut self) -> bool {
+            self.preempt_ok
+        }
+        fn submit_and_flush_runlist(&mut self) -> bool {
+            self.submit_calls += 1;
+            self.submit_ok
+        }
+        fn channel_busy_or_loaded(&mut self) -> bool {
+            self.busy
+        }
+        fn unbind_channel(&mut self) {
+            self.unbind_calls += 1;
+        }
+    }
+
+    #[test]
+    fn stop_scrub_ce_clean_path_skips_rc_reset() {
+        let mut hw = MockCeHw::new();
+        let out =
+            stop_scrub_ce_with_rc(&mut hw, 7, crate::gpu::nvlink_gv100::PMC_ENABLE_ALL_CE, 16);
+        assert_eq!(
+            out,
+            StopOutcome {
+                retired: true,
+                rc_recovered: false,
+                fail_code: 0,
+            }
+        );
+        assert_eq!(hw.pmc_clears, 0);
+        assert_eq!(hw.unbind_calls, 1);
+    }
+
+    #[test]
+    fn stop_scrub_ce_tsg_preempt_timeout_triggers_rc_reset_and_clears_retire_pending() {
+        let mut hw = MockCeHw::new();
+        // Simulate wedged TSG_PREEMPT (bit 20) + pending replayable & non-replayable MMU faults (#1069).
+        hw.regs.insert(REG_PFIFO_PREEMPT, 1 << 20);
+        hw.regs.insert(REG_PMC_INTR_0, 0x200);
+        hw.regs.insert(REG_MMU_FAULT_STATUS, 0x8000_0001);
+        hw.busy = true;
+        let out =
+            stop_scrub_ce_with_rc(&mut hw, 7, crate::gpu::nvlink_gv100::PMC_ENABLE_ALL_CE, 16);
+        assert_eq!(
+            out,
+            StopOutcome {
+                retired: true,
+                rc_recovered: true,
+                fail_code: 0,
+            }
+        );
+        assert_eq!(hw.mmu_cancels, 1);
+        assert_eq!(hw.pmc_clears, 1);
+        assert_eq!(hw.pmc_restores, 1);
+        assert_eq!(hw.rd32(REG_MMU_FAULT_STATUS), 0);
+        assert_eq!(hw.rd32(REG_PFIFO_PREEMPT) & (1 << 20), 0);
+        assert_eq!(hw.rd32(REG_PFIFO_SCHED_DISABLE), 0);
+        assert_eq!(hw.submit_calls, 1);
+        assert_eq!(hw.unbind_calls, 1);
+    }
+
+    #[test]
+    fn stop_scrub_ce_runlist_and_ccsr_timeouts_recover_via_rc_reset() {
+        // ENG_RUNLIST(7) bit 20 stuck -> RC reset clears it, rebuilds runlist, unbinds.
+        let mut hw = MockCeHw::new();
+        hw.regs.insert(REG_PFIFO_ENG_RUNLIST_BASE + 8 * 7, 1 << 20);
+        let out =
+            stop_scrub_ce_with_rc(&mut hw, 7, crate::gpu::nvlink_gv100::PMC_ENABLE_ALL_CE, 16);
+        assert!(out.retired && out.rc_recovered);
+        assert_eq!(hw.pmc_clears, 1);
+        assert_eq!(hw.unbind_calls, 1);
+
+        // CCSR stuck busy -> RC reset clears it, rebuilds runlist, unbinds.
+        let mut hw2 = MockCeHw::new();
+        hw2.busy = true;
+        let out2 =
+            stop_scrub_ce_with_rc(&mut hw2, 7, crate::gpu::nvlink_gv100::PMC_ENABLE_ALL_CE, 16);
+        assert!(out2.retired && out2.rc_recovered);
+        assert_eq!(hw2.pmc_clears, 1);
+        assert_eq!(hw2.unbind_calls, 1);
+    }
+
+    #[test]
+    fn stop_scrub_ce_fails_closed_when_bar0_reads_all_ones() {
+        let mut hw = MockCeHw::new();
+        hw.regs.insert(REG_PMC_ENABLE, u32::MAX);
+        hw.regs.insert(REG_PFIFO_PREEMPT, 1 << 20);
+        hw.clear_on_pmc_reset = false;
+        let out =
+            stop_scrub_ce_with_rc(&mut hw, 7, crate::gpu::nvlink_gv100::PMC_ENABLE_ALL_CE, 16);
+        assert!(!out.retired);
+        assert!(!out.rc_recovered);
+        assert_eq!(out.fail_code, FAIL_TSG_PREEMPT);
+        assert_eq!(hw.unbind_calls, 0);
     }
 }

@@ -492,6 +492,12 @@ pub trait Engine {
         status::OK
     }
 
+    /// Bounded engine/PFIFO/MMU RC recovery invoked during channel teardown when `preempt_group`
+    /// times out (for example, after an abnormal client exit / `SIGKILL` mid-GPU-work, `#1069`,
+    /// `#994`), so a stalled user channel cannot leave `TSG_PREEMPT` (`0x2634` bit 20) or a
+    /// GR/CE runlist wedged across subsequent allocations.
+    fn rc_recover_preempt_timeout(&mut self, _gpu: u32, _runlist: u32) {}
+
     /// `kgrobjConstruct_IMPL` `_nv041197rm` below `chandesConstruct`, in its call order
     /// (`rmapi-channel-slice-rea-notes.md` Q1.1): `kgrobjSetComputeMmio`,
     /// `kgraphicsInitializeDeferredStaticData`, the global buffers and the group's context
@@ -4362,7 +4368,9 @@ impl<A: RmAlloc> Table<A> {
                     let _ = engine.disable(gpu, member.id);
                 });
                 if let Some(group_id) = group_id {
-                    let _ = engine.preempt_group(gpu, group_id, true, None);
+                    if engine.preempt_group(gpu, group_id, true, None) != status::OK {
+                        engine.rc_recover_preempt_timeout(gpu, runlist);
+                    }
                     engine.bus_flush(gpu);
                 }
                 engine.channel_status(gpu, id);
@@ -4376,7 +4384,9 @@ impl<A: RmAlloc> Table<A> {
                 channel.enable_staged = false;
             }
             if let Some(group_id) = group_id {
-                let _ = engine.preempt_group(gpu, group_id, true, None);
+                if engine.preempt_group(gpu, group_id, true, None) != status::OK {
+                    engine.rc_recover_preempt_timeout(gpu, runlist);
+                }
                 engine.bus_flush(gpu);
             }
             if on_runlist {

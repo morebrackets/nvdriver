@@ -261,7 +261,9 @@ pub fn gv100<S: Services>(
             memsys_8c15: 0,
             memsys_13e8: 0,
             memsys_3f58: 0,
-            memsys_8cf1: 0,
+            // MemorySystem GV100 property binder (`_nv005807rm`) initializes +0x8cf1 = 1
+            // at construction time (`MemorySystem StateInitUnlocked` `_nv045883rm` later clears it).
+            memsys_8cf1: 1,
             memsys_8c48: 0,
             fan_14c: 0,
             fan_154: 0,

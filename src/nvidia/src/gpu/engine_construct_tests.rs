@@ -253,9 +253,12 @@ fn every_field_equals_the_object_the_original_constructs() {
         }
     }
     // Every field of the image was compared, except the three that live in
-    // other engines' objects (taken from the oracle as `Foreign`).
+    // other engines' objects (taken from the oracle as `Foreign`) and Therm's
+    // two relocated callback pointers (+0x7180, +0x7788) verified in Therm Load.
     for key in bytes.keys() {
-        let foreign = matches!(key.0, "Perf" | "MemorySystem" | "KernelGmmu");
+        let foreign = matches!(key.0, "Perf" | "MemorySystem" | "KernelGmmu")
+            || (key.0 == "Therm"
+                && ((0x7180..0x7188).contains(&key.1) || (0x7788..0x7790).contains(&key.1)));
         assert!(
             foreign || seen.contains(key),
             "{}+{:x} not in the oracle",

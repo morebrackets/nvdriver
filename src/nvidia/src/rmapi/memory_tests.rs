@@ -843,6 +843,48 @@ fn rusd_objects_share_the_gpus_read_only_buffer() {
         "{}",
         mapped[1]
     );
+    // Regular 0x3e system memory mapped read-only (flags=1) passes 1 to user_map and 3 to add_context
+    // per stock 580.178.04 rm_create_mmap_context (`_nv054155rm`: `MEMDESC_FLAGS_USER_READ_ONLY ? 1 : 3`).
+    let mut sys_params = [0u8; crate::rmapi::memory::PARAMS];
+    sys_params[0..4].copy_from_slice(&client.to_le_bytes());
+    sys_params[0x08..0x0c].copy_from_slice(&0xc001u32.to_le_bytes());
+    sys_params[0x18..0x1c].copy_from_slice(&0x3a00_0000u32.to_le_bytes());
+    sys_params[0x40..0x48].copy_from_slice(&0x5000u64.to_le_bytes());
+    let mut sys_req = [0u8; 48];
+    sys_req[0..4].copy_from_slice(&client.to_le_bytes());
+    sys_req[4..8].copy_from_slice(&device.to_le_bytes());
+    sys_req[8..12].copy_from_slice(&0x5500_003eu32.to_le_bytes());
+    sys_req[12..16].copy_from_slice(&crate::rmapi::memory::CLASS_SYSTEM.to_le_bytes());
+    sys_req[16..24].copy_from_slice(&1u64.to_le_bytes());
+    let (sys_rc, sys_top) = run(
+        &mut node,
+        &mut os,
+        &call(escape::RM_ALLOC),
+        &sys_req,
+        &mut sys_params.to_vec(),
+    );
+    assert_eq!((sys_rc, word(&sys_top, 40)), (0, 0));
+    let mut sys_map = [0u8; 0x38];
+    sys_map[0..4].copy_from_slice(&client.to_le_bytes());
+    sys_map[4..8].copy_from_slice(&device.to_le_bytes());
+    sys_map[8..12].copy_from_slice(&0x5500_003eu32.to_le_bytes());
+    sys_map[24..32].copy_from_slice(&0x5000u64.to_le_bytes());
+    sys_map[44..48].copy_from_slice(&1u32.to_le_bytes()); // NVOS33_FLAGS_ACCESS_READ_ONLY
+    sys_map[48..52].copy_from_slice(&10u32.to_le_bytes());
+    os.events.clear();
+    let (sm_rc, sm_top) = run(
+        &mut node,
+        &mut os,
+        &call(escape::RM_MAP_MEMORY),
+        &sys_map,
+        &mut Vec::new(),
+    );
+    assert_eq!((sm_rc, word(&sm_top, 40)), (0, 0));
+    assert!(os.events.iter().any(|e| e.contains(" 5000 1 =")));
+    assert!(os
+        .events
+        .iter()
+        .any(|e| e.starts_with("os context ctl a 3 ")));
     // the object with pages of its own maps read-only as well (every 0xde object, #702)
     map[8..12].copy_from_slice(&own.to_le_bytes());
     os.events.clear();

@@ -1416,9 +1416,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     os.user_unmap(pages, address);
                     return status::OBJECT_NOT_FOUND;
                 };
+                // rm_create_mmap_context (`_nv054155rm`): `nv_add_mapping_context_to_file` takes
+                // `NV_PROTECT_READABLE` (1) when `MEMDESC_FLAGS_USER_READ_ONLY` is set (RUSD 0xde),
+                // and `NV_PROTECT_READ_WRITE` (3) otherwise, independent of the caller's map flags.
+                let context_protection =
+                    if is_user_shared_data || self.classes.rusd.is_buffer(object.gpu, pages) {
+                        1
+                    } else {
+                        3
+                    };
                 let result = os.add_context(&MappingContext {
                     descriptor,
-                    protection,
+                    protection: context_protection,
                     pages,
                     page_index,
                     address,

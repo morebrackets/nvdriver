@@ -656,6 +656,8 @@ fn original_gpu_object_record() {
         if fields[0] == "case" {
             case = fields[1].into();
             *node = Node::new();
+            // Stock 580.178.04 uses a fixed version string (strict mode) for 0x101 size queries.
+            node.configure_version_for_test(true, false, &[]);
             (admin, access) = (false, 1);
             roles = [FileRole::default(); 6];
             // The RM's internal client: consume its handle index.
@@ -2149,6 +2151,65 @@ fn ce_all_caps_tracks_nvlink_active_mask() {
 
     assert_eq!(ce_all_caps(0x3f, &mut params), status::OK);
     assert_eq!(params[0x80], 0xff);
+    assert_eq!(u16::from_le_bytes([params[8], params[9]]), 0x01f2);
+    assert_eq!(u16::from_le_bytes([params[14], params[15]]), 0x03f0);
+}
+
+#[test]
+fn ce_all_caps_volta_derives_from_programmed_mapping() {
+    use crate::gpu::nvlink_gv100::{
+        GV100_PCE2LCE_TOPOLOGY_TABLE, GV100_TOPO_4GPU_NV2_IDX, GV100_TOPO_DEFAULT_NVLINK_IDX,
+    };
+
+    let to_mapping = |idx: usize| -> CeMapping {
+        let e = &GV100_PCE2LCE_TOPOLOGY_TABLE[idx];
+        CeMapping {
+            pce2lce: e.pce2lce,
+            grce: e.grce_config,
+        }
+    };
+
+    // 4-GPU NV2 mesh (stock entry 11): present=0x7f, LCE 4/5/6 unshared 2-PCE (0x03f0), LCE 7 stubbed.
+    let m4 = to_mapping(GV100_TOPO_4GPU_NV2_IDX);
+    let mut params = [0xa5u8; 136];
+    assert_eq!(
+        ce_all_caps_for_arch([0x140, 0, 0xa1], 0x3f, &m4, &mut params),
+        status::OK
+    );
+    assert_eq!(params[0x80], 0x7f);
+    assert_eq!(u16::from_le_bytes([params[0], params[1]]), 0x03e3);
+    assert_eq!(u16::from_le_bytes([params[2], params[3]]), 0x03e3);
+    assert_eq!(u16::from_le_bytes([params[4], params[5]]), 0x03e4);
+    assert_eq!(u16::from_le_bytes([params[6], params[7]]), 0x03e8);
+    assert_eq!(u16::from_le_bytes([params[8], params[9]]), 0x03f0);
+    assert_eq!(u16::from_le_bytes([params[10], params[11]]), 0x03f0);
+    assert_eq!(u16::from_le_bytes([params[12], params[13]]), 0x03f0);
+    assert_eq!(u16::from_le_bytes([params[14], params[15]]), 0x0000);
+    assert_eq!(m4.pce_mask_for_lce(4), 0x0c);
+    assert_eq!(m4.pce_mask_for_lce(5), 0x30);
+    assert_eq!(m4.pce_mask_for_lce(6), 0xc0);
+    assert_eq!(m4.pce_mask_for_lce(7), 0x00);
+
+    // Dual-V100 NV6 (stock entry 8): present=0x3f, LCE 6/7 stubbed (never advertised, #486).
+    let m_nv6 = to_mapping(8);
+    assert_eq!(
+        ce_all_caps_for_arch([0x140, 0, 0xa1], 0x3f, &m_nv6, &mut params),
+        status::OK
+    );
+    assert_eq!(params[0x80], 0x3f);
+    assert_eq!(u16::from_le_bytes([params[8], params[9]]), 0x03f0);
+    assert_eq!(u16::from_le_bytes([params[10], params[11]]), 0x01f2);
+    assert_eq!(u16::from_le_bytes([params[12], params[13]]), 0x0000);
+    assert_eq!(u16::from_le_bytes([params[14], params[15]]), 0x0000);
+
+    // 8-GPU DGX-1 cube (stock entry 13): present=0xff, GRCE0/1 share LCE 4/5 (0x01e3 / 0x01f2).
+    let m8 = to_mapping(GV100_TOPO_DEFAULT_NVLINK_IDX);
+    assert_eq!(
+        ce_all_caps_for_arch([0x140, 0, 0xa1], 0x3f, &m8, &mut params),
+        status::OK
+    );
+    assert_eq!(params[0x80], 0xff);
+    assert_eq!(u16::from_le_bytes([params[0], params[1]]), 0x01e3);
     assert_eq!(u16::from_le_bytes([params[8], params[9]]), 0x01f2);
     assert_eq!(u16::from_le_bytes([params[14], params[15]]), 0x03f0);
 }

@@ -1899,11 +1899,19 @@ pub(crate) unsafe fn activate_runtime(
         if nvlink_ready {
             let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
             engines.set_nvlink_ready_and_train(gpu_id, &node.classes.channels);
-            engines.for_each_nvlink_state(|gid, mask, links| {
+            engines.for_each_nvlink_state(|gid, mask, links, ce_words| {
                 if let Some(f) = node.gpus.facts_mut(gid) {
                     f.active_nvlink_mask = mask;
                     for (i, link) in links.iter().enumerate() {
                         f.nvlink_links[i] = *link;
+                    }
+                    if let Some(mapping) =
+                        nv_rs_core::rmapi::providers::kernel_ce::CeMapping::from_registers_for_arch(
+                            f.arch(),
+                            &ce_words,
+                        )
+                    {
+                        f.ce = nv_rs_core::rmapi::gpu::CeState::Loaded(mapping);
                     }
                 }
             });

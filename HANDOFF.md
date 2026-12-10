@@ -37,6 +37,20 @@ file is the current entry point; go to the history file for detail on any item.
      - GEMM throughput: **`gemm_8192_fp16 iters=3167 dt=32.12s tflops=108.40` (`rc=0`)** across the full 32 s run including the 185 W throttled window.
      - Clean teardown rollback from `862,500 uV` (`c=0xd2924`) back to boot rail, clean PMU detach (`504d0072=3`), `STAGE_COMPLETED` (`504d0001=0x00090000`).
 
+  7. **Default-on auto VBIOS V/F + P8 idle + 4-GPU NVLink 2.0 line-rate verification (2026-12-10 UTC, branch `gv100/v100-completion`, ZERO manual overrides — `driver_version=580.196.07` only):**
+     - **1-GPU VFIO (`0000:08:00.0`, `passed: true`, `rmmod_ok: true`, `clean_unload: true`):**
+       - Startup auto VBIOS V/F (`extract_vbios_vf_profile` from `BIT 'P'` `VPSTATE`/`PSTATE`/`VOLT_DEVICE`): `1530 MHz / 862.5 mV / 39.45 W / P0`.
+       - Auto P8 idle (after 5 s): **`300 MHz / 650 mV / 25.83 W / P8`** (down 29 W from earlier 54.5 W and 16 W below stock `580.196.07`'s `42 W` idle on this exact card!).
+       - Sustained FP16 Tensor Core GEMM (`< 1 s` wake): **`1530 MHz / 862 mV / 238–241 W / P0`**, **`110.83 TFLOPS`**.
+       - Return to P8 idle (`300 MHz / 650 mV / 28.75 W / P8`) + clean bidirectional teardown (`650 mV -> 718.75 mV` before `300 MHz -> 555 MHz`) + `rmmod_ok: true`.
+     - **4-GPU VFIO (`0000:04:00.0`, `0000:06:00.0`, `0000:07:00.0`, `0000:08:00.0`, 4× V100-SXM2-16GB NV2 mesh, zero overrides, `passed: true`, `rmmod_ok: true`, `clean_unload: true`):**
+       - **4/4 GPUs** auto-boosted to `1530 MHz / 862.5 mV` and cleanly idled to `300 MHz / 650 mV / P8`.
+       - **24/24 (100%) NVLink 2.0 links** trained `ACTIVE (3/3)` with live PCE2LCE topology programming (`#486`/`#735`): **`47.98–48.22 GB/s` unidirectional** across all 12 directed pairs and **`96.37–96.43 GB/s` bidirectional** across all 6 pairs (**100.2% of stock 580.178.04**, closing the `40.05 -> 48.22 GB/s` gap!).
+       - **`cuda-p2p-cyclic-read-stress`:** `passed: true`, `0` mismatches, `0` timeouts across all 4 GPUs.
+       - **`cuda-sigkill-alloc-stress` (`#1069`/`#994`):** `SIGKILL_ALLOC_STRESS_PASS rounds=6`.
+       - **Clean 3-phase V/F teardown from active P0 across all 4 GPUs:** 0 incomplete restore notes, `NV_RS_VFIO_RMMOD_OK` (`rmmod_ok: true`, `clean_unload: true`).
+       - **`install.sh` (`#994`):** auto-detects headless-only NVIDIA 3D controllers (`0x0302*` with zero `0x0300*` VGA controllers) and defaults `LOAD_DESKTOP_KMS=0`.
+
 ## 0-Y. Incident on `dellgpu`: `GHES: Fatal hardware error` from `--driver stock` + userspace BAR0 `PRAMIN` writes in VFIO (2026-12-09 UTC)
 
 - **Root cause (`journalctl -b -1` + console panic screenshot):** Booting `--driver stock` (`580.196.07`) on a single VFIO-passed V100-SXM2 (`0000:08:00.0`) and writing `NV_PBUS_BAR0_WINDOW` (`0x1700`) / reading `PRAMIN` (`0x700000..0x800000`) via userspace BAR0 mmap while `nvidia.ko` owned the GPU triggered an uncorrectable PCIe hardware error -> Dell BIOS firmware-first ACPI GHES NMI -> host kernel panic `GHES: Fatal hardware error`.

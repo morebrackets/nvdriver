@@ -77,14 +77,15 @@ Measured on the exact same physical Tesla V100-SXM2-32GB (`0000:b3:00.0`) inside
 |---|---:|---:|---:|---:|
 | **PyTorch STREAM Triad** (768 MiB) | `821.85 GB/s` | `831.78 GB/s` | **`1,040.75 GB/s`** | **+26.6% (>1 TB/s!)** |
 | **HBM2 D2D Copy** (512 MiB) | `819.01 GB/s` | `817.51 GB/s` | **`1,018.28 GB/s`** | **+24.3% (>1 TB/s!)** |
-| **FP16 Tensor Core GEMM** (8192³) | `97.69 TFLOPS` | `103.39 TFLOPS` | **`106.82 TFLOPS`** | **+9.3% faster** |
+| **FP16 Tensor Core GEMM** (8192³) | `97.69 TFLOPS` | `103.39 TFLOPS` | **`110.83 TFLOPS`** *(auto VBIOS `1530 MHz` V/F)* | **+13.5% faster** |
 | **Memory-Bound LayerNorm + GELU** | `2.612 ms` | `2.636 ms` | **`2.130 ms`** | **1.23× faster (-18.5%)** |
 | **`llama.cpp` Prompt Eval (`pp512`)** | `31,067 tok/s` | `32,886 tok/s` | **`35,162 tok/s`** | **+13.2% faster** |
 | **Transformer Layer Fwd + Bwd** | `13.245 ms` | `14.174 ms` | **`12.789 ms`** | **+3.6% faster** |
 | **FP32 GEMM** (8192³) | `14.45 TFLOPS` | `13.91 TFLOPS` | **`14.30 TFLOPS`** | **99.0% parity** |
 | **PCIe Pinned H2D / D2H** (256 MiB) | `12.39 / 13.16 GB/s` | `12.37 / 13.16 GB/s` | **`12.36 / 13.16 GB/s`** | **100% parity** |
 | **`llama.cpp` Token Gen (`tg128`, 135M)** | `516.84 tok/s` | `461.38 tok/s` | **`498.70 tok/s`** | **96.5% parity** *(+BAR1 WC `196b9e5`: eager `7.07 µs`, graph `80.20 µs`)* |
-| **2-GPU NVLink 2.0 NV2 P2P** (64 MiB) | `47.80 / 48.14 GB/s` | — | **`40.05 GB/s` unidir / `79.40 GB/s` bidir** | **+10.5% unidir / +10.0% bidir (`03a3e5d`, `INITPLL=0x20` + MINION eq + MIF credits)** |
+| **4-GPU NVLink 2.0 NV2 P2P** (64 MiB, 24/24 links) | `47.80 / 48.14 GB/s` | — | **`48.22 GB/s` unidir / `96.43 GB/s` bidir** | **100.2% stock parity** *(580.178.04 PCE2LCE table + `INITPLL=0x20` + MINION eq + MIF credits)* |
+| **Idle Power (1-GPU SXM2, Auto P8 V/F)** | `42.0 W` *(P8 `644 mV`)* | — | **`25.83 W`** *(P8 `300 MHz / 650 mV`)* | **-16.2 W lower (-38.5%)** |
 
 ---
 

@@ -703,9 +703,11 @@ for bdf in $GPU_BDF_LIST; do
     echo "$bdf" > /sys/bus/pci/drivers/nvidia_rs/unbind 2>/dev/null || true
 done
 if rmmod nvidia_rs; then
-    echo "NV_RS_VFIO_RMMOD_OK"
+    dmesg -n 1 2>/dev/null || true
+    printf '\\nNV_RS_VFIO_RMMOD_OK\\n'
 else
-    echo "NV_RS_VFIO_RMMOD_FAIL"
+    dmesg -n 1 2>/dev/null || true
+    printf '\\nNV_RS_VFIO_RMMOD_FAIL\\n'
 fi
 """
 

@@ -820,6 +820,51 @@ pub trait ScrubCeHw {
     fn pending_sched_restore_masks_mut(&mut self) -> Option<(&mut u32, &mut u32)> {
         None
     }
+    /// Returns `true` when external topology recovery owns keeping `runlist` disabled in
+    /// `NV_PFIFO_SCHED_DISABLE` (e.g., dirty CE topology on async CE runlists 6..=12), so
+    /// RC recovery must release its hold without re-enabling the runlist in hardware.
+    fn keep_sched_disabled(&self, _runlist: u32) -> bool {
+        false
+    }
+}
+
+#[inline]
+const fn is_invalid_pri_word(v: u32) -> bool {
+    v == u32::MAX || (v >> 20) == 0xbad
+}
+
+fn restore_or_release_sched_bit<H: ScrubCeHw>(
+    hw: &mut H,
+    runlist: u32,
+    orig_disabled: bool,
+) -> bool {
+    let rl_bit = 1u32 << (runlist & 31);
+    let cur_sched = hw.rd32(REG_PFIFO_SCHED_DISABLE);
+    if is_invalid_pri_word(cur_sched) {
+        return false;
+    }
+    let restored = if hw.keep_sched_disabled(runlist) {
+        (cur_sched & rl_bit) != 0
+    } else {
+        let want_sched = if orig_disabled {
+            cur_sched | rl_bit
+        } else {
+            cur_sched & !rl_bit
+        };
+        if hw.wr32_checked(REG_PFIFO_SCHED_DISABLE, want_sched) {
+            let after_sched = hw.rd32(REG_PFIFO_SCHED_DISABLE);
+            !is_invalid_pri_word(after_sched) && ((after_sched & rl_bit) != 0) == orig_disabled
+        } else {
+            false
+        }
+    };
+    if restored {
+        if let Some((pending_mask, orig_mask)) = hw.pending_sched_restore_masks_mut() {
+            *pending_mask &= !rl_bit;
+            *orig_mask &= !rl_bit;
+        }
+    }
+    restored
 }
 
 /// Result of [`stop_scrub_ce_with_rc`].
@@ -902,12 +947,12 @@ pub fn reset_ce_and_clear_faults<H: ScrubCeHw>(
     poll_iters: u32,
 ) -> bool {
     let pmc = hw.rd32(REG_PMC_ENABLE);
-    if pmc == u32::MAX {
+    if is_invalid_pri_word(pmc) {
         return false;
     }
     let rl_bit = 1u32 << (runlist & 31);
     let sched = hw.rd32(REG_PFIFO_SCHED_DISABLE);
-    if sched == u32::MAX {
+    if is_invalid_pri_word(sched) {
         return false;
     }
     let orig_disabled =
@@ -931,7 +976,7 @@ pub fn reset_ce_and_clear_faults<H: ScrubCeHw>(
         return false;
     }
     let disabled_sched = hw.rd32(REG_PFIFO_SCHED_DISABLE);
-    if disabled_sched == u32::MAX || (disabled_sched & rl_bit) == 0 {
+    if is_invalid_pri_word(disabled_sched) || (disabled_sched & rl_bit) == 0 {
         return false;
     }
 
@@ -993,32 +1038,12 @@ pub fn reset_ce_and_clear_faults<H: ScrubCeHw>(
         && poll_bit_clear(hw, REG_MMU_INVALIDATE, 0x8000_0000, poll_iters.min(10_000));
 
     // 5. Clear any fault bits raised during reset, restore `rl_bit` in `REG_PFIFO_SCHED_DISABLE`
-    //    to its entry state in `sched` while preserving every other bit's current value, and flush bus.
+    //    to its entry state in `sched` (unless dirty topology owns keeping it disabled) while
+    //    preserving every other bit's current value, and flush bus.
     clear_pfifo_pbdma_mmu_intrs(hw);
     hw.wr32(eng_reg, 0);
     hw.wr32(REG_PFIFO_FB_IFACE_CLEAR, rl_bit);
-    let cur_sched = hw.rd32(REG_PFIFO_SCHED_DISABLE);
-    let sched_restored = if cur_sched != u32::MAX {
-        let want_sched = if orig_disabled {
-            cur_sched | rl_bit
-        } else {
-            cur_sched & !rl_bit
-        };
-        if hw.wr32_checked(REG_PFIFO_SCHED_DISABLE, want_sched) {
-            let after_sched = hw.rd32(REG_PFIFO_SCHED_DISABLE);
-            after_sched != u32::MAX && ((after_sched & rl_bit) != 0) == orig_disabled
-        } else {
-            false
-        }
-    } else {
-        false
-    };
-    if sched_restored {
-        if let Some((pending_mask, orig_mask)) = hw.pending_sched_restore_masks_mut() {
-            *pending_mask &= !rl_bit;
-            *orig_mask &= !rl_bit;
-        }
-    }
+    let sched_restored = restore_or_release_sched_bit(hw, runlist, orig_disabled);
     let bus_ok = hw.flush_bus();
 
     let eng_rl_reg = REG_PFIFO_ENG_RUNLIST_BASE + 8 * u64::from(runlist & 31);
@@ -1146,28 +1171,7 @@ pub fn stop_scrub_ce_with_rc<H: ScrubCeHw>(
                 }
             });
     if let Some(orig_disabled) = pending_orig {
-        let cur_sched = hw.rd32(REG_PFIFO_SCHED_DISABLE);
-        let restored = if cur_sched != u32::MAX {
-            let want_sched = if orig_disabled {
-                cur_sched | rl_bit
-            } else {
-                cur_sched & !rl_bit
-            };
-            if hw.wr32_checked(REG_PFIFO_SCHED_DISABLE, want_sched) {
-                let after_sched = hw.rd32(REG_PFIFO_SCHED_DISABLE);
-                after_sched != u32::MAX && ((after_sched & rl_bit) != 0) == orig_disabled
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        if restored {
-            if let Some((pending_mask, orig_mask)) = hw.pending_sched_restore_masks_mut() {
-                *pending_mask &= !rl_bit;
-                *orig_mask &= !rl_bit;
-            }
-        } else {
+        if !restore_or_release_sched_bit(hw, runlist, orig_disabled) {
             return StopOutcome {
                 retired: false,
                 rc_recovered,
@@ -1449,6 +1453,9 @@ mod tests {
         unbind_calls: u32,
         bus_flushes: u32,
         mmu_cancels: u32,
+        pending_sched_restore_mask: u32,
+        pending_sched_orig_mask: u32,
+        keep_sched_disabled_mask: u32,
     }
 
     impl MockCeHw {
@@ -1483,6 +1490,9 @@ mod tests {
                 unbind_calls: 0,
                 bus_flushes: 0,
                 mmu_cancels: 0,
+                pending_sched_restore_mask: 0,
+                pending_sched_orig_mask: 0,
+                keep_sched_disabled_mask: 0,
             }
         }
     }
@@ -1544,6 +1554,15 @@ mod tests {
         fn unbind_channel(&mut self) -> bool {
             self.unbind_calls += 1;
             self.unbind_ok
+        }
+        fn pending_sched_restore_masks_mut(&mut self) -> Option<(&mut u32, &mut u32)> {
+            Some((
+                &mut self.pending_sched_restore_mask,
+                &mut self.pending_sched_orig_mask,
+            ))
+        }
+        fn keep_sched_disabled(&self, runlist: u32) -> bool {
+            (self.keep_sched_disabled_mask & (1u32 << (runlist & 31))) != 0
         }
     }
 
@@ -1657,5 +1676,17 @@ mod tests {
         let out_u = stop_scrub_ce_with_rc(&mut hw_unbind, 7, lce3_bit, 8);
         assert!(!out_u.retired);
         assert_eq!(out_u.fail_code, FAIL_UNBIND);
+
+        // 4. Dirty CE topology ownership must keep async CE scheduling disabled while releasing
+        //    an earlier RC hold whose saved original state was enabled.
+        let mut hw_dirty = MockCeHw::new();
+        hw_dirty.regs.insert(REG_PFIFO_SCHED_DISABLE, 1 << 7);
+        hw_dirty.pending_sched_restore_mask = 1 << 7;
+        hw_dirty.pending_sched_orig_mask = 0;
+        hw_dirty.keep_sched_disabled_mask = 1 << 7;
+        assert!(reset_ce_and_clear_faults(&mut hw_dirty, 7, 0, 16));
+        assert_eq!(hw_dirty.rd32(REG_PFIFO_SCHED_DISABLE) & (1 << 7), 1 << 7);
+        assert_eq!(hw_dirty.pending_sched_restore_mask, 0);
+        assert_eq!(hw_dirty.pending_sched_orig_mask, 0);
     }
 }

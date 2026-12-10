@@ -890,6 +890,9 @@ impl nv_rs_core::gpu::gv100_ce_scrub::ScrubCeHw for LiveScrubCeIo<'_> {
             &mut self.engine.scrub_ce.pending_sched_orig_mask,
         ))
     }
+    fn keep_sched_disabled(&self, runlist: u32) -> bool {
+        self.engine.ce_topo_hw_dirty && (6..=12).contains(&runlist)
+    }
     fn busy_us(&mut self, us: u32) {
         unsafe { nv_rs_os_busy_us(us) };
     }
@@ -9593,6 +9596,11 @@ impl LiveEnginePool {
                                     let active_to_preempt = user_ce_runlists | gr_active_bit;
                                     if active_to_preempt != 0 {
                                         preempt_ok = false;
+                                        // Record the resubmit obligation before issuing the
+                                        // preempt write so even a preempt timeout, bus-error
+                                        // write, or failed map switch resubmits any affected
+                                        // runlists once their scheduler bits are restored.
+                                        eng.ce_topo_deferred_resubmit_mask |= active_to_preempt;
                                         if eng
                                             .pci_write32_checked(
                                                 RUNLIST_PREEMPT_REG,
@@ -9698,13 +9706,15 @@ impl LiveEnginePool {
                                         }
                                         // Track all preempted client/UVM/GR runlists for
                                         // confirmed resubmission once their scheduler bit is
-                                        // restored (immediately or after RC hold release).
+                                        // restored (immediately or after RC hold release), and
+                                        // prune obsolete obligations now that the new map committed.
                                         let preempted = user_ce_runlists | gr_active_bit;
                                         let reenable_mask = confirmed_async
                                             | if gr0_restore == Some(false) { 1 } else { 0 };
-                                        eng.ce_topo_resubmit_mask |= (preempted
-                                            | eng.ce_topo_deferred_resubmit_mask)
-                                            & reenable_mask;
+                                        eng.ce_topo_resubmit_mask = (eng.ce_topo_resubmit_mask
+                                            & (exposed_async | 1))
+                                            | ((preempted | eng.ce_topo_deferred_resubmit_mask)
+                                                & reenable_mask);
                                         eng.ce_topo_deferred_resubmit_mask =
                                             (eng.ce_topo_deferred_resubmit_mask | preempted)
                                                 & deferred_mask;
@@ -9743,6 +9753,16 @@ impl LiveEnginePool {
                                     None
                                 };
                                 if let Some(after) = restore_after {
+                                    // Promote any preempted async CE runlists whose scheduler bits
+                                    // were confirmed restored to enabled, and drop any that were
+                                    // already disabled before this attempt.
+                                    let restored_async_enabled =
+                                        verify_mask & GV100_ASYNC_CE_RUNLIST_MASK & !sched0;
+                                    let promote =
+                                        eng.ce_topo_deferred_resubmit_mask & restored_async_enabled;
+                                    eng.ce_topo_deferred_resubmit_mask &=
+                                        !(promote | (verify_mask & GV100_ASYNC_CE_RUNLIST_MASK & sched0));
+                                    eng.ce_topo_resubmit_mask |= promote;
                                     if (rc_held & 1) == 0 {
                                         if let Some(orig_gr0_disabled) =
                                             eng.ce_topo_gr0_sched_restore
@@ -9766,18 +9786,18 @@ impl LiveEnginePool {
                 // Independently retry any unresolved GR0 or exposed-async-CE scheduler restore
                 // obligations (once not held by channel RC recovery), post-switch runlist
                 // resubmissions, and pending scrubber restarts without repeating the hardware
-                // topology switch.
+                // topology switch. GR0 is restored and resubmitted even while CE hardware is
+                // dirty so a failed CE reset does not leave graphics stalled.
                 if let Some(orig_gr0_disabled) = eng.ce_topo_gr0_sched_restore {
-                    if !eng.ce_topo_hw_dirty
-                        && (eng.scrub_ce.pending_sched_restore_mask & 1) == 0
+                    if (eng.scrub_ce.pending_sched_restore_mask & 1) == 0
                         && Self::restore_sched_disable_bit(eng, 1, orig_gr0_disabled)
                     {
                         Self::finish_gr0_sched_restore(eng, orig_gr0_disabled);
                     }
                 }
                 if !eng.ce_topo_hw_dirty && eng.ce_topo_async_sched_restore_mask != 0 {
-                    eng.ce_topo_async_sched_restore_mask &= exposed_async;
-                    eng.ce_topo_deferred_resubmit_mask &= exposed_async | 1;
+                    // Do not prune deferred masks against an uncommitted target topology:
+                    // obsolete obligations are discarded only when a new topology commits.
                     let rc_held = eng.scrub_ce.pending_sched_restore_mask;
                     let ready = eng.ce_topo_async_sched_restore_mask & !rc_held;
                     if ready != 0 {
@@ -9797,15 +9817,34 @@ impl LiveEnginePool {
                         }
                     }
                 }
-                if !eng.ce_topo_hw_dirty && eng.ce_topo_resubmit_mask != 0 {
+                if !eng.ce_topo_hw_dirty && eng.ce_topo_deferred_resubmit_mask != 0 {
+                    let rc_held = eng.scrub_ce.pending_sched_restore_mask;
+                    let gr0_mask = if eng.ce_topo_gr0_sched_restore.is_some() {
+                        !1u32
+                    } else {
+                        !0u32
+                    };
+                    let unblocked = eng.ce_topo_deferred_resubmit_mask
+                        & !rc_held
+                        & !eng.ce_topo_async_sched_restore_mask
+                        & gr0_mask;
+                    if unblocked != 0 {
+                        eng.ce_topo_deferred_resubmit_mask &= !unblocked;
+                        eng.ce_topo_resubmit_mask |= unblocked;
+                    }
+                }
+                if eng.ce_topo_resubmit_mask != 0 {
                     let rc_held = eng.scrub_ce.pending_sched_restore_mask;
                     let mut remaining = 0u32;
                     for rl in 0..13u32 {
                         let bit = 1u32 << rl;
-                        if (eng.ce_topo_resubmit_mask & bit) != 0
-                            && ((rc_held & bit) != 0
-                                || runlists.submit_runlist(eng, gid, rl) != status::OK)
-                        {
+                        if (eng.ce_topo_resubmit_mask & bit) == 0 {
+                            continue;
+                        }
+                        let blocked = (rc_held & bit) != 0
+                            || (rl != 0 && eng.ce_topo_hw_dirty)
+                            || (rl == 0 && eng.ce_topo_gr0_sched_restore.is_some());
+                        if blocked || runlists.submit_runlist(eng, gid, rl) != status::OK {
                             remaining |= bit;
                         }
                     }

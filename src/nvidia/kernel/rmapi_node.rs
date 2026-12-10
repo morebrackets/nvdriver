@@ -155,6 +155,35 @@ mod kernel_alloc {
 static EMPTY: Node = Node::new();
 #[cfg(not(nv_rs_edu_guest))]
 static mut LIVE_ENGINES: LiveEnginePool = LiveEnginePool::new();
+/// Set under the RMAPI mutex whenever a post-switch CE register snapshot fails and marks a GPU
+/// `CeState::Invalidated`, enabling zero-overhead on-demand recovery on subsequent RMAPI calls.
+static mut ANY_CE_INVALIDATED: bool = false;
+
+/// Attempts to refresh any GPU currently in `CeState::Invalidated` from live BAR0 CE registers
+/// (called under the RMAPI mutex). Copy-class admission and CE topology controls stay blocked
+/// until a verified `CeMapping` is read back; clears `ANY_CE_INVALIDATED` once none remain.
+#[inline(never)]
+unsafe fn refresh_invalidated_ce_states(node: &mut Node) {
+    let mut still_invalidated = false;
+    let engines = unsafe { &*ptr::addr_of!(LIVE_ENGINES) };
+    engines.for_each_nvlink_state(|gid, _, _, ce_words| {
+        if let Some(f) = node.gpus.facts_mut(gid) {
+            if f.ce == nv_rs_core::rmapi::gpu::CeState::Invalidated {
+                if let Some(mapping) = ce_words.and_then(|words| {
+                    nv_rs_core::rmapi::providers::kernel_ce::CeMapping::from_registers_for_arch(
+                        f.arch(),
+                        &words,
+                    )
+                }) {
+                    f.ce = nv_rs_core::rmapi::gpu::CeState::Loaded(mapping);
+                } else {
+                    still_invalidated = true;
+                }
+            }
+        }
+    });
+    unsafe { ANY_CE_INVALIDATED = still_invalidated };
+}
 
 /// Caller holds the RM API node lock and has no outstanding borrow of the live engines.
 #[cfg(not(nv_rs_edu_guest))]
@@ -1915,8 +1944,9 @@ pub(crate) unsafe fn activate_runtime(
                     } else {
                         // Post-switch snapshot failed: invalidate any stale pre-switch mapping
                         // and block topology-dependent CE queries / copy-class admission until
-                        // a subsequent refresh publishes a verified mapping.
+                        // a subsequent on-demand refresh publishes a verified mapping.
                         f.ce = nv_rs_core::rmapi::gpu::CeState::Invalidated;
+                        ANY_CE_INVALIDATED = true;
                     }
                 }
             });
@@ -4179,6 +4209,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             return EINVAL;
         }
         ptr::write(write_count, 0);
+        if ANY_CE_INVALIDATED {
+            refresh_invalidated_ce_states(&mut *node);
+        }
         ptr::write(build_major, 0);
         let top = block(top, top_length);
         #[cfg(not(nv_rs_edu_guest))]

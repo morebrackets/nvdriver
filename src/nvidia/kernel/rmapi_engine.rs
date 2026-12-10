@@ -5947,9 +5947,38 @@ impl LiveEnginePool {
         mask
     }
 
+    /// Reads the 11 GV100 CE mapping registers (`PCE2LCE(0..8)` + `GRCE(0..1)`) with a bounded
+    /// 3-attempt retry so a single transient BAR0 read hiccup does not invalidate the mapping.
+    fn read_ce_snapshot_words(eng: &LiveEngine) -> Option<[u32; 11]> {
+        if eng.pci.is_null() {
+            return None;
+        }
+        let ce_regs = nv_rs_core::rmapi::providers::kernel_ce::REGISTERS;
+        for attempt in 0..3u32 {
+            let mut ce_words = [0u32; 11];
+            let mut ce_valid = true;
+            for (i, &reg) in ce_regs.iter().enumerate() {
+                match eng.pci_read32_checked(u64::from(reg)) {
+                    Ok(v) if v != u32::MAX => ce_words[i] = v,
+                    _ => {
+                        ce_valid = false;
+                        break;
+                    }
+                }
+            }
+            if ce_valid {
+                return Some(ce_words);
+            }
+            if attempt < 2 {
+                unsafe { nv_rs_os_busy_us(10) };
+            }
+        }
+        None
+    }
+
     /// Iterates over all active engines with their `(gpu_id, active_mask, links, ce_words)`.
-    /// `ce_words` is `None` whenever any CE register read fails or returns `u32::MAX` (bus loss)
-    /// so callers never publish an unreadable snapshot as `CeState::Loaded`.
+    /// `ce_words` is `None` whenever bounded CE register snapshot reads fail or return
+    /// `u32::MAX` (bus loss) so callers never publish an unreadable snapshot as `CeState::Loaded`.
     pub fn for_each_nvlink_state(
         &self,
         mut f: impl FnMut(
@@ -5959,7 +5988,6 @@ impl LiveEnginePool {
             Option<[u32; 11]>,
         ),
     ) {
-        let ce_regs = nv_rs_core::rmapi::providers::kernel_ce::REGISTERS;
         for eng in self.engines.iter() {
             if !eng.active {
                 continue;
@@ -5970,25 +5998,8 @@ impl LiveEnginePool {
                     mask |= 1u32 << idx;
                 }
             }
-            let mut ce_words = [0u32; 11];
-            let mut ce_valid = !eng.pci.is_null();
-            if ce_valid {
-                for (i, &reg) in ce_regs.iter().enumerate() {
-                    match eng.pci_read32_checked(u64::from(reg)) {
-                        Ok(v) if v != u32::MAX => ce_words[i] = v,
-                        _ => {
-                            ce_valid = false;
-                            break;
-                        }
-                    }
-                }
-            }
-            f(
-                eng.gpu_id,
-                mask,
-                eng.nvlink_links,
-                ce_valid.then_some(ce_words),
-            );
+            let ce_words = Self::read_ce_snapshot_words(eng);
+            f(eng.gpu_id, mask, eng.nvlink_links, ce_words);
         }
     }
 

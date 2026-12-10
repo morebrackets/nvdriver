@@ -3449,25 +3449,30 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                                 };
                                                 let mut volt_up_ok = true;
                                                 if pl_gpc > prev_gpc {
-                                                    if let (Some(cur_v), Some(dst_v)) =
-                                                        (live_volt_uv, desired_volt_uv)
-                                                    {
-                                                        if dst_v > cur_v {
+                                                    if let Some(dst_v) = desired_volt_uv {
+                                                        if live_volt_uv
+                                                            .is_none_or(|cur_v| dst_v > cur_v)
+                                                        {
                                                             #[cfg(not(nv_rs_edu_guest))]
                                                             {
                                                                 let mut pio = PmuIo {
                                                                     registers: &mut *regs,
                                                                     parts: unsafe { &mut *parts_ptr },
                                                                 };
-                                                                let new_v = runtime_pmu_volt_step_live(
-                                                                    &mut pio, cur_v, dst_v,
-                                                                );
-                                                                live_volt_uv = Some(new_v);
-                                                                if let Some(ref mut pv) = pending_pmu_volt {
+                                                                live_volt_uv =
+                                                                    runtime_pmu_volt_step_live(
+                                                                        &mut pio,
+                                                                        live_volt_uv,
+                                                                        dst_v,
+                                                                    );
+                                                                if let (Some(new_v), Some(pv)) =
+                                                                    (live_volt_uv, pending_pmu_volt.as_mut())
+                                                                {
                                                                     pv.cur_uv = pv.cur_uv.max(new_v);
                                                                     regs.retain_gv100_pmu_volt(*pv);
                                                                 }
-                                                                volt_up_ok = new_v >= dst_v;
+                                                                volt_up_ok = live_volt_uv
+                                                                    .is_some_and(|v| v >= dst_v);
                                                             }
                                                         }
                                                     }
@@ -3496,10 +3501,12 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                                                             registers: &mut *regs,
                                                                             parts: unsafe { &mut *parts_ptr },
                                                                         };
-                                                                        let new_v = runtime_pmu_volt_step_live(
-                                                                            &mut pio, cur_v, dst_v,
-                                                                        );
-                                                                        live_volt_uv = Some(new_v);
+                                                                        live_volt_uv =
+                                                                            runtime_pmu_volt_step_live(
+                                                                                &mut pio,
+                                                                                Some(cur_v),
+                                                                                dst_v,
+                                                                            );
                                                                     }
                                                                 }
                                                             }
@@ -5059,12 +5066,49 @@ fn runtime_pmu_volt_rail_status(
     (0, Some(status))
 }
 
+/// Queries the live LOGIC rail voltage via `VOLT_RAIL_GET_VOLTAGE` RPC (`unit=0x0e, func=4`)
+/// and returns `Some(uv)` when the reading is within `[500 mV, 1200 mV]`.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn runtime_pmu_volt_step_live(io: &mut PmuIo<'_, '_>, mut cur_uv: u32, target_uv: u32) -> u32 {
+fn runtime_pmu_volt_get_live_uv(io: &mut PmuIo<'_, '_>) -> Option<u32> {
+    let mut get_rpc = pmu_volt::build_volt_rail_get_voltage_rpc(0);
+    if {
+        let transport = field!(io, transport);
+        matches!(transport.execute(io, &mut get_rpc), Ok(NvStatus::OK))
+    } {
+        let uv = pmu_volt::parse_volt_rail_get_voltage_reply(&get_rpc);
+        (500_000..=1_200_000).contains(&uv).then_some(uv)
+    } else {
+        None
+    }
+}
+
+/// Steps the live LOGIC rail voltage toward `target_uv` in `<= 25 mV` increments.
+///
+/// If `cur_uv` is `None` (from an earlier ambiguous reply), reconciles the actual rail first
+/// via `VOLT_RAIL_GET_VOLTAGE`. If any `VOLT_SET_VOLTAGE` reply fails/is ambiguous, reconciles
+/// the live rail via `VOLT_RAIL_GET_VOLTAGE` and returns `None` if reconciliation fails so
+/// callers never authorize an upward clock step against a stale higher voltage estimate.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_pmu_volt_step_live(
+    io: &mut PmuIo<'_, '_>,
+    cur_uv: Option<u32>,
+    target_uv: u32,
+) -> Option<u32> {
     let clamped = pmu_volt::clamp_safe_volt_uv(target_uv);
     let saved_budget = *field!(io, budget);
     *field!(io, budget) = None;
+    let mut cur_uv = match cur_uv {
+        Some(v) => v,
+        None => match runtime_pmu_volt_get_live_uv(io) {
+            Some(v) => v,
+            None => {
+                *field!(io, budget) = saved_budget;
+                return None;
+            }
+        },
+    };
     if clamped > cur_uv {
         let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
         let (_, rail_status) = runtime_pmu_volt_rail_status(io, gpu_id);
@@ -5074,10 +5118,11 @@ fn runtime_pmu_volt_step_live(io: &mut PmuIo<'_, '_>, mut cur_uv: u32, target_uv
         );
         if !limit_ok {
             *field!(io, budget) = saved_budget;
-            return cur_uv;
+            return Some(cur_uv);
         }
     }
     let mut steps = 0u32;
+    let mut result = Some(cur_uv);
     while cur_uv != clamped && steps < 16 {
         let next_uv = pmu_volt::next_volt_step_uv(cur_uv, clamped);
         if next_uv == cur_uv {
@@ -5095,14 +5140,18 @@ fn runtime_pmu_volt_step_live(io: &mut PmuIo<'_, '_>, mut cur_uv: u32, target_uv
             matches!(transport.execute(io, rpc), Ok(NvStatus::OK))
         };
         if !ok {
+            // Reconcile the live rail after an ambiguous SET reply so a downward SET that
+            // executed without a reply cannot leave a stale higher voltage estimate.
+            result = runtime_pmu_volt_get_live_uv(io);
             break;
         }
         cur_uv = next_uv;
+        result = Some(cur_uv);
         unsafe { nv_rs_os_busy_us(2_000) };
         steps += 1;
     }
     *field!(io, budget) = saved_budget;
-    cur_uv
+    result
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -5408,16 +5457,7 @@ fn runtime_pmu_volt_restore_to(
     }
     // Always start the downward ramp from a verified live PMU rail reading rather than a
     // stale retained estimate; if unavailable, keep rollback pending and issue no SETs.
-    let mut get_rpc = pmu_volt::build_volt_rail_get_voltage_rpc(0);
-    let live_uv = if {
-        let transport = field!(io, transport);
-        matches!(transport.execute(io, &mut get_rpc), Ok(NvStatus::OK))
-    } {
-        let uv = pmu_volt::parse_volt_rail_get_voltage_reply(&get_rpc);
-        (500_000..=1_200_000).contains(&uv).then_some(uv)
-    } else {
-        None
-    };
+    let live_uv = runtime_pmu_volt_get_live_uv(io);
     let Some(mut cur_uv) = live_uv else {
         *field!(io, budget) = saved_budget;
         return Err(pending_cur_uv);
@@ -5476,16 +5516,7 @@ fn runtime_pmu_volt_restore_to(
     // `target_uv` in BOTH directions; never raise the rail automatically during rollback.
     let verified = if step_ok && cur_uv <= target_uv.saturating_add(6_250) {
         let final_uv = if steps > 0 {
-            let mut verify_rpc = pmu_volt::build_volt_rail_get_voltage_rpc(0);
-            if {
-                let transport = field!(io, transport);
-                matches!(transport.execute(io, &mut verify_rpc), Ok(NvStatus::OK))
-            } {
-                let uv = pmu_volt::parse_volt_rail_get_voltage_reply(&verify_rpc);
-                (500_000..=1_200_000).contains(&uv).then_some(uv)
-            } else {
-                None
-            }
+            runtime_pmu_volt_get_live_uv(io)
         } else {
             Some(cur_uv)
         };

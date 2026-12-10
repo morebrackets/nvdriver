@@ -1166,12 +1166,9 @@ fn write_gv100_ce_map_words<R: RegisterIo>(regs: &mut R, entry: &Gv100PceLceTopo
     wr(regs, CE_GRCE_CONFIG_1, entry.grce_config[1]);
 }
 
-/// Programs GV100 CE PCE2LCE / GRCE registers for the selected topology entry and returns
-/// the `expose_ce_mask`.
-pub fn configure_gv100_ce_pce2lce_for_topology<R: RegisterIo>(
-    regs: &mut R,
-    entry: &Gv100PceLceTopoEntry,
-) -> u32 {
+/// Writes GV100 copy-engine prod and pipelined option registers (`0x104204=0x40`,
+/// `0x104200=0xc242`, `0x104414+pce*0x80=0xa`) without touching PCE2LCE/GRCE maps.
+fn write_gv100_ce_opt_regs<R: RegisterIo>(regs: &mut R) {
     wr(regs, CE_PCE_OPT, 0x0000_0040);
     wr(regs, CE_LCE_OPT, 0x0000_c242);
     for pce in 0u32..9u32 {
@@ -1181,6 +1178,15 @@ pub fn configure_gv100_ce_pce2lce_for_topology<R: RegisterIo>(
             0x0000_000a,
         );
     }
+}
+
+/// Programs GV100 CE PCE2LCE / GRCE registers for the selected topology entry and returns
+/// the `expose_ce_mask`.
+pub fn configure_gv100_ce_pce2lce_for_topology<R: RegisterIo>(
+    regs: &mut R,
+    entry: &Gv100PceLceTopoEntry,
+) -> u32 {
+    write_gv100_ce_opt_regs(regs);
     write_gv100_ce_map_words(regs, entry);
     entry.expose_ce_mask
 }
@@ -1305,7 +1311,10 @@ pub fn reset_and_configure_gv100_ce_pce2lce<R: RegisterIo, D: FnMut(u32)>(
         }
         delay_us(20);
     }
-    Ok(configure_gv100_ce_pce2lce_for_topology(regs, entry))
+    // Option/prod registers land on running engines; never rewrite the already-verified
+    // PCE2LCE/GRCE map after releasing CE reset.
+    write_gv100_ce_opt_regs(regs);
+    Ok(entry.expose_ce_mask)
 }
 
 /// Programs GV100 `NV_CE_PCE2LCE_CONFIG(0..8)`, `NV_CE_GRCE_CONFIG(0..1)`, and CE prod/pipelined
@@ -1497,8 +1506,7 @@ mod tests {
         assert_eq!(regs.grce, GV100_NVLINK_GRCE);
         assert_eq!(regs.pmc, 0x1fec_dff1 | PMC_ENABLE_ALL_CE);
         assert_eq!(delays, 2);
-        // The first full map is written with the CEs in reset, the second (prod sequence)
-        // with them running again.
+        // The full map is written ONLY while CEs are held in reset (never rewritten after release).
         let mut ce_bits = [0u32; 32];
         let mut writes = 0;
         for &(off, _, pmc) in &regs.log[..regs.n] {
@@ -1507,9 +1515,8 @@ mod tests {
                 writes += 1;
             }
         }
-        assert_eq!(writes, 18);
+        assert_eq!(writes, 9);
         assert_eq!(ce_bits[..9], [0; 9]);
-        assert_eq!(ce_bits[9..18], [PMC_ENABLE_ALL_CE; 9]);
     }
 
     #[test]

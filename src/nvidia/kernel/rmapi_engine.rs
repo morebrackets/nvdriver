@@ -501,6 +501,9 @@ pub struct LiveEngine {
     pub scrub_ce: ScrubCeState,
     /// Packed key of the last GV100 `NV_CE_PCE2LCE_CONFIG(0..8)` map programmed after NVLink training.
     pub ce_pce2lce_key: u64,
+    /// `true` when an attempted GV100 PCE2LCE topology switch did not confirm and must be retried
+    /// on subsequent training passes even if no new NVLink peer is discovered.
+    pub ce_topo_switch_pending: bool,
     /// BAR1 PDE1 VRAM address & extended directory range `[4..bar1_ext_dir_end)` for cleanup.
     pub bar1_ext_pde1: u64,
     pub bar1_ext_dir_end: u32,
@@ -547,8 +550,8 @@ impl nv_rs_core::gpu::gv100_ce_scrub::ScrubCeHw for LiveScrubCeIo<'_> {
     fn busy_us(&mut self, us: u32) {
         unsafe { nv_rs_os_busy_us(us) };
     }
-    fn flush_bus(&mut self) {
-        self.engine.flush_bus();
+    fn flush_bus(&mut self) -> bool {
+        self.engine.flush_bus_checked().is_ok()
     }
     fn disable_channel(&mut self) {
         let gpu_id = self.engine.gpu_id;
@@ -576,9 +579,10 @@ impl nv_rs_core::gpu::gv100_ce_scrub::ScrubCeHw for LiveScrubCeIo<'_> {
         );
         (ch_flags & (2 | 4 | 8 | 64)) != 0
     }
-    fn unbind_channel(&mut self) {
+    fn unbind_channel(&mut self) -> bool {
         let gpu_id = self.engine.gpu_id;
-        let _ = self.engine.unbind(gpu_id, u32::from(SCRUB_CHID));
+        self.engine.unbind(gpu_id, u32::from(SCRUB_CHID)) == status::OK
+            && self.engine.flush_bus_checked().is_ok()
     }
 }
 
@@ -627,6 +631,7 @@ impl LiveEngine {
             bound_irq_gen: 0,
             scrub_ce: ScrubCeState::empty(),
             ce_pce2lce_key: u64::MAX,
+            ce_topo_switch_pending: false,
             bar1_ext_pde1: 0,
             bar1_ext_dir_end: 0,
             bar1_ext_bytes: 0,
@@ -2149,6 +2154,7 @@ impl LiveEngine {
             hw_pce_key |= u64::from(self.rd32(0x10_4040 + i * 4) & 0xf) << (i * 4);
         }
         self.ce_pce2lce_key = hw_pce_key;
+        self.ce_topo_switch_pending = false;
         self.reset_mig_and_pmu_defaults(false);
         self.bar1_identity_base = bar1_base;
         self.bar1_identity_bytes = bar1_bytes;
@@ -2587,7 +2593,7 @@ impl LiveEngine {
             nv_rs_core::gpu::gv100_ce_scrub::stop_scrub_ce_with_rc(
                 &mut adapter,
                 SCRUB_RUNLIST,
-                nv_rs_core::gpu::nvlink_gv100::PMC_ENABLE_ALL_CE,
+                nv_rs_core::gpu::nvlink_gv100::gv100_ce_pmc_enable_bit_for_runlist(SCRUB_RUNLIST),
                 50_000,
             )
         };
@@ -2609,19 +2615,15 @@ impl LiveEngine {
         }
     }
 
-    /// Bounded engine/PFIFO/MMU RC recovery when `preempt_group` times out during channel
-    /// teardown (`#1069`, `#994`), preventing an abnormally exited client from leaving
-    /// `TSG_PREEMPT` (`0x2634` bit 20) or a GR/CE runlist wedged.
+    /// Bounded single-runlist engine/PFIFO/MMU RC recovery when `preempt_group` times out during
+    /// channel teardown (`#1069`, `#994`), resetting only the LCE owned by `runlist` (never
+    /// unrelated copy engines) and returning `true` only when hardware confirms preempt/runlist clear.
     #[inline(never)]
-    fn rc_recover_preempt_timeout_local(&mut self, runlist: u32) {
+    fn rc_recover_preempt_timeout_local(&mut self, runlist: u32) -> bool {
         if self.pci.is_null() || self.arch_mode != EngineArchMode::VoltaGv100 {
-            return;
+            return false;
         }
-        let pmc_mask = if runlist == 0 {
-            0
-        } else {
-            nv_rs_core::gpu::nvlink_gv100::PMC_ENABLE_ALL_CE
-        };
+        let pmc_mask = nv_rs_core::gpu::nvlink_gv100::gv100_ce_pmc_enable_bit_for_runlist(runlist);
         let cleared = {
             let mut io = self.scrub_ce_io(None);
             nv_rs_core::gpu::gv100_ce_scrub::reset_ce_and_clear_faults(
@@ -2641,8 +2643,16 @@ impl LiveEngine {
             }
             self.rc_clear_pgraph_exceptions();
             self.clear_pfifo_pbdma_intrs();
-            self.flush_bus();
+            let bus_ok = self.flush_bus_checked().is_ok();
+            let preempt = self.rd32(TSG_PREEMPT_REG);
+            let eng_rl = self.rd32(0x2284);
+            return bus_ok
+                && preempt != u32::MAX
+                && (preempt & (1 << 20)) == 0
+                && eng_rl != u32::MAX
+                && (eng_rl & (1 << 20)) == 0;
         }
+        cleared
     }
 
     /// Submits `dwords` already encoded in `SCRUB_PB_SCRATCH` to the internal GV100 CE channel,
@@ -4658,11 +4668,21 @@ impl Engine for LiveEngine {
     fn unbind(&mut self, _gpu: u32, channel: u32) -> NvStatus {
         if self.arch_mode.is_legacy_8b_runlist() {
             self.exec_legacy_mmio(legacy_fifo::ccsr_unbind_mmio(channel));
-        } else {
-            self.wr32(CCSR_BASE + 8 * u64::from(channel), 0);
+        } else if self
+            .pci_write32_checked(CCSR_BASE + 8 * u64::from(channel), 0)
+            .is_err()
+        {
+            return status::INVALID_STATE;
         }
-        if self.rd32(0x2100) != 0 {
+        let intr = match self.pci_read32_checked(0x2100) {
+            Ok(v) if v != u32::MAX => v,
+            _ => return status::INVALID_STATE,
+        };
+        if intr != 0 {
             self.clear_pfifo_pbdma_intrs();
+        }
+        if self.flush_bus_checked().is_err() {
+            return status::INVALID_STATE;
         }
         status::OK
     }
@@ -4956,8 +4976,8 @@ impl Engine for LiveEngine {
         status::OK
     }
 
-    fn rc_recover_preempt_timeout(&mut self, _gpu: u32, runlist: u32) {
-        self.rc_recover_preempt_timeout_local(runlist);
+    fn rc_recover_preempt_timeout(&mut self, _gpu: u32, runlist: u32) -> bool {
+        self.rc_recover_preempt_timeout_local(runlist)
     }
 
     fn video_notify_begin(&mut self, _gpu: u32, _address: u64, _size: u64) -> NvStatus {
@@ -5597,31 +5617,15 @@ impl LiveEnginePool {
                 }
             }
         }
-        if !newly_discovered {
-            return;
-        }
-
-        // 3b. Run GV100 MINION link negotiation & equalization (`_nv038499rm` modes
-        //     0x13/0x14/0x16 -> DLCMD 0x0d INITNEGOTIATE, 0x0e INITOPTIMIZE, 0x0f POST_INITOPTIMIZE)
-        //     simultaneously across both ends of all newly discovered links before SAFE -> HS.
-        for &dlcmd in &[
-            nvl::DLCMD_INITNEGOTIATE,
-            nvl::DLCMD_INITOPTIMIZE,
-            nvl::DLCMD_POST_INITOPTIMIZE,
-        ] {
-            for eng in self.engines.iter_mut() {
-                if !(eng.active && eng.nvlink_ready) {
-                    continue;
-                }
-                for link in 0..6u8 {
-                    let info = eng.nvlink_links[link as usize];
-                    if !info.active && info.remote_gpu_id != 0 {
-                        nvl::start_dlcmd(eng, link, dlcmd);
-                    }
-                }
-            }
-            for _ in 0..500u32 {
-                let mut all_ready = true;
+        if newly_discovered {
+            // 3b. Run GV100 MINION link negotiation & equalization (`_nv038499rm` modes
+            //     0x13/0x14/0x16 -> DLCMD 0x0d INITNEGOTIATE, 0x0e INITOPTIMIZE, 0x0f POST_INITOPTIMIZE)
+            //     simultaneously across both ends of all newly discovered links before SAFE -> HS.
+            for &dlcmd in &[
+                nvl::DLCMD_INITNEGOTIATE,
+                nvl::DLCMD_INITOPTIMIZE,
+                nvl::DLCMD_POST_INITOPTIMIZE,
+            ] {
                 for eng in self.engines.iter_mut() {
                     if !(eng.active && eng.nvlink_ready) {
                         continue;
@@ -5629,35 +5633,67 @@ impl LiveEnginePool {
                     for link in 0..6u8 {
                         let info = eng.nvlink_links[link as usize];
                         if !info.active && info.remote_gpu_id != 0 {
-                            if !nvl::dlcmd_is_ready(eng, link) {
-                                all_ready = false;
+                            nvl::start_dlcmd(eng, link, dlcmd);
+                        }
+                    }
+                }
+                for _ in 0..500u32 {
+                    let mut all_ready = true;
+                    for eng in self.engines.iter_mut() {
+                        if !(eng.active && eng.nvlink_ready) {
+                            continue;
+                        }
+                        for link in 0..6u8 {
+                            let info = eng.nvlink_links[link as usize];
+                            if !info.active && info.remote_gpu_id != 0 {
+                                if !nvl::dlcmd_is_ready(eng, link) {
+                                    all_ready = false;
+                                }
+                            }
+                        }
+                    }
+                    if all_ready {
+                        break;
+                    }
+                    unsafe { nv_rs_os_busy_us(1000) };
+                }
+            }
+
+            // 4a. Issue NON-BLOCKING sublink SAFE -> HS (0x04) simultaneously on all discovered links.
+            for eng in self.engines.iter_mut() {
+                if !(eng.active && eng.nvlink_ready) {
+                    continue;
+                }
+                for link in 0..6u8 {
+                    let info = eng.nvlink_links[link as usize];
+                    if !info.active && info.remote_gpu_id != 0 {
+                        nvl::start_sublink_hs(eng, link);
+                    }
+                }
+            }
+            // Poll SUBLINK_CHANGE status (bits 1:0 == 0 -> DONE, 1 -> BUSY, 2 -> FAULT, `_nv038539rm`)
+            // up to 500 ms before SAFE -> ACTIVE.
+            for _ in 0..500u32 {
+                let mut all_hs = true;
+                for eng in self.engines.iter_mut() {
+                    if !(eng.active && eng.nvlink_ready) {
+                        continue;
+                    }
+                    for link in 0..6u8 {
+                        let info = eng.nvlink_links[link as usize];
+                        if !info.active && info.remote_gpu_id != 0 {
+                            if (nvl::sublink_change_status(eng, link) & 0x3) == 1 {
+                                all_hs = false;
                             }
                         }
                     }
                 }
-                if all_ready {
+                if all_hs {
                     break;
                 }
                 unsafe { nv_rs_os_busy_us(1000) };
             }
-        }
-
-        // 4a. Issue NON-BLOCKING sublink SAFE -> HS (0x04) simultaneously on all discovered links.
-        for eng in self.engines.iter_mut() {
-            if !(eng.active && eng.nvlink_ready) {
-                continue;
-            }
-            for link in 0..6u8 {
-                let info = eng.nvlink_links[link as usize];
-                if !info.active && info.remote_gpu_id != 0 {
-                    nvl::start_sublink_hs(eng, link);
-                }
-            }
-        }
-        // Poll SUBLINK_CHANGE status (bits 1:0 == 0 -> DONE, 1 -> BUSY, 2 -> FAULT, `_nv038539rm`)
-        // up to 500 ms before SAFE -> ACTIVE.
-        for _ in 0..500u32 {
-            let mut all_hs = true;
+            // 4b. Issue NON-BLOCKING link SAFE -> ACTIVE (0xf0034) simultaneously on all discovered links.
             for eng in self.engines.iter_mut() {
                 if !(eng.active && eng.nvlink_ready) {
                     continue;
@@ -5665,81 +5701,71 @@ impl LiveEnginePool {
                 for link in 0..6u8 {
                     let info = eng.nvlink_links[link as usize];
                     if !info.active && info.remote_gpu_id != 0 {
-                        if (nvl::sublink_change_status(eng, link) & 0x3) == 1 {
-                            all_hs = false;
-                        }
+                        nvl::request_active_state(eng, link);
                     }
                 }
             }
-            if all_hs {
-                break;
-            }
-            unsafe { nv_rs_os_busy_us(1000) };
-        }
-        // 4b. Issue NON-BLOCKING link SAFE -> ACTIVE (0xf0034) simultaneously on all discovered links.
-        for eng in self.engines.iter_mut() {
-            if !(eng.active && eng.nvlink_ready) {
-                continue;
-            }
-            for link in 0..6u8 {
-                let info = eng.nvlink_links[link as usize];
-                if !info.active && info.remote_gpu_id != 0 {
-                    nvl::request_active_state(eng, link);
-                }
-            }
-        }
 
-        // 5. Poll up to 500 ms until discovered links reach ACTIVE (state == 3).
-        for _ in 0..500u32 {
-            let mut all_up = true;
+            // 5. Poll up to 500 ms until discovered links reach ACTIVE (state == 3).
+            for _ in 0..500u32 {
+                let mut all_up = true;
+                for eng in self.engines.iter_mut() {
+                    if !(eng.active && eng.nvlink_ready) {
+                        continue;
+                    }
+                    for link in 0..6u8 {
+                        let info = eng.nvlink_links[link as usize];
+                        if !info.active && info.remote_gpu_id != 0 {
+                            if nvl::link_state(eng, link) != nvl::LINK_STATE_ACTIVE {
+                                all_up = false;
+                            }
+                        }
+                    }
+                }
+                if all_up {
+                    break;
+                }
+                unsafe { nv_rs_os_busy_us(1000) };
+            }
+
+            // 6. Finalize active flags and log every newly trained link.
             for eng in self.engines.iter_mut() {
                 if !(eng.active && eng.nvlink_ready) {
                     continue;
                 }
+                let gid = eng.gpu_id;
                 for link in 0..6u8 {
                     let info = eng.nvlink_links[link as usize];
                     if !info.active && info.remote_gpu_id != 0 {
-                        if nvl::link_state(eng, link) != nvl::LINK_STATE_ACTIVE {
-                            all_up = false;
+                        let st = nvl::link_state(eng, link);
+                        if st == nvl::LINK_STATE_ACTIVE {
+                            eng.nvlink_links[link as usize].active = true;
+                        } else {
+                            eng.nvlink_links[link as usize].remote_gpu_id = 0;
+                            eng.nvlink_links[link as usize].remote_link = 0;
+                        }
+                        unsafe {
+                            nv_rs_nvlink_link_log(
+                                gid,
+                                u32::from(link),
+                                info.remote_gpu_id,
+                                u32::from(info.remote_link),
+                                u32::from(st),
+                                u32::from(nvl::LINK_STATE_ACTIVE),
+                            );
                         }
                     }
                 }
             }
-            if all_up {
-                break;
-            }
-            unsafe { nv_rs_os_busy_us(1000) };
         }
 
-        // 6. Finalize active flags and log every newly trained link.
+        // 7. Reprogram GV100 CE PCE2LCE topology for the actual discovered peer count,
+        //    including retrying any previously unconfirmed switch independently of new discovery.
         for eng in self.engines.iter_mut() {
             if !(eng.active && eng.nvlink_ready) {
                 continue;
             }
             let gid = eng.gpu_id;
-            for link in 0..6u8 {
-                let info = eng.nvlink_links[link as usize];
-                if !info.active && info.remote_gpu_id != 0 {
-                    let st = nvl::link_state(eng, link);
-                    if st == nvl::LINK_STATE_ACTIVE {
-                        eng.nvlink_links[link as usize].active = true;
-                    } else {
-                        eng.nvlink_links[link as usize].remote_gpu_id = 0;
-                        eng.nvlink_links[link as usize].remote_link = 0;
-                    }
-                    unsafe {
-                        nv_rs_nvlink_link_log(
-                            gid,
-                            u32::from(link),
-                            info.remote_gpu_id,
-                            u32::from(info.remote_link),
-                            u32::from(st),
-                            u32::from(nvl::LINK_STATE_ACTIVE),
-                        );
-                    }
-                }
-            }
-            // Reprogram GV100 CE PCE2LCE topology for the actual discovered peer count.
             let mut peer_ids = [0u32; 6];
             let mut peer_counts = [0u32; 6];
             let mut num_peers = 0usize;
@@ -5775,20 +5801,38 @@ impl LiveEnginePool {
                 for i in 0..9usize {
                     topo_key |= u64::from(topo.pce2lce[i] & 0xf) << (i * 4);
                 }
-                if eng.ce_pce2lce_key != topo_key || !nvl::gv100_pce2lce_matches(eng, topo) {
+                if eng.ce_topo_switch_pending
+                    || eng.ce_pce2lce_key != topo_key
+                    || !nvl::gv100_pce2lce_matches(eng, topo)
+                {
                     // Async LCEs 2..=8 map to GV100 runlists 6..=12 (`rl = 4 + lce`).
+                    // Exclude runlist 7 only when it holds solely the internal scrubber
+                    // (never when a client owns a live channel on runlist 7).
                     const GV100_ASYNC_CE_RUNLIST_MASK: u32 = 0x7fu32 << 6;
-                    let scrub_rl_bit: u32 = if eng.scrub_ce.active { 1 << 7 } else { 0 };
+                    let scrub_only_bit: u32 = if eng.scrub_ce.active
+                        && !runlists.has_client_entries(gid, SCRUB_RUNLIST)
+                    {
+                        1 << 7
+                    } else {
+                        0
+                    };
                     let user_ce_runlists =
-                        eng.used_runlists & GV100_ASYNC_CE_RUNLIST_MASK & !scrub_rl_bit;
+                        eng.used_runlists & GV100_ASYNC_CE_RUNLIST_MASK & !scrub_only_bit;
                     let removed_lces = (!topo.expose_ce_mask) & 0xff;
                     let removed_runlists = (removed_lces >> 2) << 6;
+                    eng.ce_topo_switch_pending = true;
                     // Never shrink PCE2LCE out from under a client that already owns a live
                     // channel on a soon-to-be-stubbed LCE (#735).
                     if (user_ce_runlists & removed_runlists) == 0 {
                         let had_scrub = eng.scrub_ce.active;
                         let quiesced = !had_scrub || eng.stop_scrub_ce(runlists);
                         if quiesced {
+                            let user_ce_after_scrub = if runlists.has_client_entries(gid, SCRUB_RUNLIST)
+                            {
+                                user_ce_runlists | (1 << 7)
+                            } else {
+                                user_ce_runlists
+                            };
                             let gr_active_bit: u32 = if (eng.used_runlists & 1) != 0 { 1 } else { 0 };
                             let disable_mask = GV100_ASYNC_CE_RUNLIST_MASK | gr_active_bit;
                             let sched0 = eng.rd32(SCHED_DISABLE_REG);
@@ -5797,7 +5841,7 @@ impl LiveEnginePool {
                                 eng.wr32(SCHED_DISABLE_REG, sched0 | disable_mask);
                                 let _ = eng.rd32(SCHED_DISABLE_REG);
                                 let active_to_preempt =
-                                    eng.used_runlists & (user_ce_runlists | gr_active_bit);
+                                    eng.used_runlists & (user_ce_after_scrub | gr_active_bit);
                                 if active_to_preempt != 0 {
                                     eng.wr32(RUNLIST_PREEMPT_REG, active_to_preempt);
                                     preempt_ok = false;
@@ -5825,6 +5869,7 @@ impl LiveEnginePool {
                                 .is_ok();
                                 if switched {
                                     eng.ce_pce2lce_key = topo_key;
+                                    eng.ce_topo_switch_pending = false;
                                     let confirmed_async =
                                         ((topo.expose_ce_mask & 0xfc) >> 2) << 6;
                                     let reenable_mask = confirmed_async | gr_active_bit;
@@ -5835,7 +5880,7 @@ impl LiveEnginePool {
                                     }
                                     // Re-submit any preempted user CE/GR runlists on confirmed LCEs.
                                     let resubmit =
-                                        (user_ce_runlists | gr_active_bit) & reenable_mask;
+                                        (user_ce_after_scrub | gr_active_bit) & reenable_mask;
                                     for rl in 0..13u32 {
                                         if (resubmit & (1u32 << rl)) != 0 {
                                             let _ = runlists.submit_runlist(eng, gid, rl);
@@ -5845,8 +5890,8 @@ impl LiveEnginePool {
                                         eng.init_scrub_ce(runlists);
                                     }
                                 } else {
-                                    // Unconfirmed reset: leave CE runlists stopped; restore GR0
-                                    // only if we disabled it.
+                                    // Unconfirmed reset: keep ce_topo_switch_pending set and leave
+                                    // CE runlists stopped; restore GR0 only if we disabled it.
                                     if gr_active_bit != 0 {
                                         let sched_now = eng.rd32(SCHED_DISABLE_REG);
                                         if sched_now != u32::MAX {
@@ -5884,9 +5929,16 @@ impl LiveEnginePool {
     }
 
     /// Iterates over all active engines with their `(gpu_id, active_mask, links, ce_words)`.
+    /// `ce_words` is `None` whenever any CE register read fails or returns `u32::MAX` (bus loss)
+    /// so callers never publish an unreadable snapshot as `CeState::Loaded`.
     pub fn for_each_nvlink_state(
         &self,
-        mut f: impl FnMut(u32, u32, [nv_rs_core::gpu::nvlink::NvlinkLiveLinkInfo; 6], [u32; 11]),
+        mut f: impl FnMut(
+            u32,
+            u32,
+            [nv_rs_core::gpu::nvlink::NvlinkLiveLinkInfo; 6],
+            Option<[u32; 11]>,
+        ),
     ) {
         let ce_regs = nv_rs_core::rmapi::providers::kernel_ce::REGISTERS;
         for eng in self.engines.iter() {
@@ -5900,10 +5952,24 @@ impl LiveEnginePool {
                 }
             }
             let mut ce_words = [0u32; 11];
-            for (i, &reg) in ce_regs.iter().enumerate() {
-                ce_words[i] = eng.rd32(u64::from(reg));
+            let mut ce_valid = !eng.pci.is_null();
+            if ce_valid {
+                for (i, &reg) in ce_regs.iter().enumerate() {
+                    match eng.pci_read32_checked(u64::from(reg)) {
+                        Ok(v) if v != u32::MAX => ce_words[i] = v,
+                        _ => {
+                            ce_valid = false;
+                            break;
+                        }
+                    }
+                }
             }
-            f(eng.gpu_id, mask, eng.nvlink_links, ce_words);
+            f(
+                eng.gpu_id,
+                mask,
+                eng.nvlink_links,
+                ce_valid.then_some(ce_words),
+            );
         }
     }
 
@@ -6486,9 +6552,10 @@ impl Engine for LiveEnginePool {
         }
     }
 
-    fn rc_recover_preempt_timeout(&mut self, gpu: u32, runlist: u32) {
-        if let Some(e) = self.by_gpu_mut(gpu) {
-            e.rc_recover_preempt_timeout_local(runlist);
+    fn rc_recover_preempt_timeout(&mut self, gpu: u32, runlist: u32) -> bool {
+        match self.by_gpu_mut(gpu) {
+            Some(e) => e.rc_recover_preempt_timeout_local(runlist),
+            None => false,
         }
     }
 

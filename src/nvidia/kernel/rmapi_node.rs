@@ -1905,13 +1905,15 @@ pub(crate) unsafe fn activate_runtime(
                     for (i, link) in links.iter().enumerate() {
                         f.nvlink_links[i] = *link;
                     }
-                    if let Some(mapping) =
-                        nv_rs_core::rmapi::providers::kernel_ce::CeMapping::from_registers_for_arch(
-                            f.arch(),
-                            &ce_words,
-                        )
-                    {
-                        f.ce = nv_rs_core::rmapi::gpu::CeState::Loaded(mapping);
+                    if let Some(words) = ce_words {
+                        if let Some(mapping) =
+                            nv_rs_core::rmapi::providers::kernel_ce::CeMapping::from_registers_for_arch(
+                                f.arch(),
+                                &words,
+                            )
+                        {
+                            f.ce = nv_rs_core::rmapi::gpu::CeState::Loaded(mapping);
+                        }
                     }
                 }
             });

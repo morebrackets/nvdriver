@@ -1198,19 +1198,40 @@ pub const PMC_ENABLE_ALL_CE: u32 = (1 << 6)
     | (1 << 23)
     | (1 << 24);
 
+/// GV100 `NV_PMC_ENABLE` (`0x200`) reset bit for a single async CE runlist (`6..=12`, LCE2..LCE8),
+/// decoded directly from GV100 `NV_PTOP_DEVICE_INFO` (`0x22700`, physical `0000:b3:00.0`).
+/// Returns `0` for GR0 (`0`) and any non-CE runlist so single-runlist RC recovery never resets
+/// unrelated copy engines.
+pub const fn gv100_ce_pmc_enable_bit_for_runlist(runlist: u32) -> u32 {
+    match runlist {
+        6 => 1 << 21,  // LCE2
+        7 => 1 << 22,  // LCE3 (Scrub-CE)
+        8 => 1 << 23,  // LCE4
+        9 => 1 << 24,  // LCE5
+        10 => 1 << 9,  // LCE6
+        11 => 1 << 10, // LCE7
+        12 => 1 << 11, // LCE8
+        _ => 0,
+    }
+}
+
 /// Returns `true` when `NV_CE_PCE2LCE_CONFIG(0..8)` and `NV_CE_GRCE_CONFIG(0..1)` already
-/// hold `entry`.
+/// hold `entry` and none of the register reads return the `u32::MAX` bus-loss sentinel.
 pub fn gv100_pce2lce_matches<R: RegisterIo>(regs: &mut R, entry: &Gv100PceLceTopoEntry) -> bool {
-    let pce_ok =
-        entry.pce2lce.iter().enumerate().all(|(pce, &lce)| {
-            rd(regs, CE_PCE2LCE_CONFIG_BASE + (pce as u32) * 4) & 0xf == lce & 0xf
-        });
+    let pce_ok = entry.pce2lce.iter().enumerate().all(|(pce, &lce)| {
+        let raw = rd(regs, CE_PCE2LCE_CONFIG_BASE + (pce as u32) * 4);
+        raw != u32::MAX && (raw & 0xf) == (lce & 0xf)
+    });
     if !pce_ok {
         return false;
     }
     let grce_mask = CE_GRCE_SHARED | 0xf;
-    (rd(regs, CE_GRCE_CONFIG_0) & grce_mask) == (entry.grce_config[0] & grce_mask)
-        && (rd(regs, CE_GRCE_CONFIG_1) & grce_mask) == (entry.grce_config[1] & grce_mask)
+    let g0 = rd(regs, CE_GRCE_CONFIG_0);
+    let g1 = rd(regs, CE_GRCE_CONFIG_1);
+    g0 != u32::MAX
+        && g1 != u32::MAX
+        && (g0 & grce_mask) == (entry.grce_config[0] & grce_mask)
+        && (g1 & grce_mask) == (entry.grce_config[1] & grce_mask)
 }
 
 /// GV100 `NV_PMC_BOOT_0`.
@@ -1269,12 +1290,14 @@ pub fn reset_and_configure_gv100_ce_pce2lce<R: RegisterIo, D: FnMut(u32)>(
         delay_us(20);
         write_gv100_ce_map_words(regs, entry);
         let verified = gv100_pce2lce_matches(regs, entry);
+        if !verified {
+            // Keep CE0..CE8 held in reset when map readback verification fails so engines
+            // never come out of reset with an unconfirmed PCE-to-LCE mapping.
+            return Err(crate::rmapi::status::INVALID_STATE);
+        }
         regs.write32(PMC_ENABLE, pmc | PMC_ENABLE_ALL_CE)?;
         let _ = regs.read32(PMC_ENABLE)?;
         delay_us(20);
-        if !verified {
-            return Err(crate::rmapi::status::INVALID_STATE);
-        }
     }
     Ok(configure_gv100_ce_pce2lce_for_topology(regs, entry))
 }

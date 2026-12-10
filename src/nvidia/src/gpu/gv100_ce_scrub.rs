@@ -795,6 +795,7 @@ pub const REG_MMU_FAULT_STATUS: u64 = 0x10_0e60;
 pub const FAIL_TSG_PREEMPT: u32 = 0xdead_0002;
 pub const FAIL_RUNLIST_PENDING: u32 = 0xdead_0003;
 pub const FAIL_CCSR_BUSY: u32 = 0xdead_0004;
+pub const FAIL_UNBIND: u32 = 0xdead_0005;
 /// Diagnostic note value indicating bounded CE/PFIFO/MMU RC recovery succeeded.
 pub const NOTE_RC_RECOVERED: u32 = 0x5243_0001;
 
@@ -803,12 +804,12 @@ pub trait ScrubCeHw {
     fn rd32(&self, offset: u64) -> u32;
     fn wr32(&mut self, offset: u64, value: u32);
     fn busy_us(&mut self, us: u32);
-    fn flush_bus(&mut self);
+    fn flush_bus(&mut self) -> bool;
     fn disable_channel(&mut self);
     fn preempt_tsg(&mut self) -> bool;
     fn submit_and_flush_runlist(&mut self) -> bool;
     fn channel_busy_or_loaded(&mut self) -> bool;
-    fn unbind_channel(&mut self);
+    fn unbind_channel(&mut self) -> bool;
 }
 
 /// Result of [`stop_scrub_ce_with_rc`].
@@ -945,22 +946,33 @@ pub fn reset_ce_and_clear_faults<H: ScrubCeHw>(
     hw.wr32(REG_MMU_INVALIDATE_PDB, 0);
     hw.wr32(REG_MMU_INVALIDATE_UPPER, 0);
     hw.wr32(REG_MMU_INVALIDATE, 0x8000_00d3);
-    let _ = poll_bit_clear(hw, REG_MMU_INVALIDATE, 0x8000_0000, poll_iters.min(10_000));
+    let mmu_inv_ok = poll_bit_clear(hw, REG_MMU_INVALIDATE, 0x8000_0000, poll_iters.min(10_000));
     hw.wr32(REG_MMU_INVALIDATE, 0x8000_00c3);
-    let _ = poll_bit_clear(hw, REG_MMU_INVALIDATE, 0x8000_0000, poll_iters.min(10_000));
+    let mmu_replay_ok = poll_bit_clear(hw, REG_MMU_INVALIDATE, 0x8000_0000, poll_iters.min(10_000));
 
-    // 5. Clear any fault bits raised during reset, re-enable runlist scheduling, flush bus.
+    // 5. Clear any fault bits raised during reset, restore `rl_bit` in `REG_PFIFO_SCHED_DISABLE`
+    //    to its entry state in `sched` while preserving every other bit's current value, and flush bus.
     clear_pfifo_pbdma_mmu_intrs(hw);
     hw.wr32(eng_reg, 0);
     hw.wr32(REG_PFIFO_FB_IFACE_CLEAR, rl_bit);
     let cur_sched = hw.rd32(REG_PFIFO_SCHED_DISABLE);
-    if cur_sched != u32::MAX {
-        hw.wr32(REG_PFIFO_SCHED_DISABLE, cur_sched & !rl_bit);
-    }
-    hw.flush_bus();
+    let sched_restored = if cur_sched != u32::MAX {
+        hw.wr32(
+            REG_PFIFO_SCHED_DISABLE,
+            (cur_sched & !rl_bit) | (sched & rl_bit),
+        );
+        true
+    } else {
+        false
+    };
+    let bus_ok = hw.flush_bus();
 
     let eng_rl_reg = REG_PFIFO_ENG_RUNLIST_BASE + 8 * u64::from(runlist & 31);
-    poll_bit_clear(hw, REG_PFIFO_PREEMPT, 1 << 20, poll_iters)
+    mmu_inv_ok
+        && mmu_replay_ok
+        && sched_restored
+        && bus_ok
+        && poll_bit_clear(hw, REG_PFIFO_PREEMPT, 1 << 20, poll_iters)
         && poll_bit_clear(hw, eng_rl_reg, 1 << 20, poll_iters)
 }
 
@@ -1059,8 +1071,13 @@ pub fn stop_scrub_ce_with_rc<H: ScrubCeHw>(
         }
     }
 
-    hw.unbind_channel();
-    hw.flush_bus();
+    if !hw.unbind_channel() || !hw.flush_bus() {
+        return StopOutcome {
+            retired: false,
+            rc_recovered,
+            fail_code: FAIL_UNBIND,
+        };
+    }
     StopOutcome {
         retired: true,
         rc_recovered,
@@ -1324,6 +1341,9 @@ mod tests {
         busy: bool,
         preempt_ok: bool,
         submit_ok: bool,
+        unbind_ok: bool,
+        flush_ok: bool,
+        stall_mmu_invalidate: bool,
         clear_on_pmc_reset: bool,
         pmc_clears: u32,
         pmc_restores: u32,
@@ -1355,6 +1375,9 @@ mod tests {
                 busy: false,
                 preempt_ok: true,
                 submit_ok: true,
+                unbind_ok: true,
+                flush_ok: true,
+                stall_mmu_invalidate: false,
                 clear_on_pmc_reset: true,
                 pmc_clears: 0,
                 pmc_restores: 0,
@@ -1374,13 +1397,10 @@ mod tests {
         fn wr32(&mut self, offset: u64, value: u32) {
             if offset == REG_PMC_ENABLE {
                 let prev = self.rd32(REG_PMC_ENABLE);
-                if (prev & crate::gpu::nvlink_gv100::PMC_ENABLE_ALL_CE) != 0
-                    && (value & crate::gpu::nvlink_gv100::PMC_ENABLE_ALL_CE) == 0
-                {
+                let lce3_bit = crate::gpu::nvlink_gv100::gv100_ce_pmc_enable_bit_for_runlist(7);
+                if (prev & lce3_bit) != 0 && (value & lce3_bit) == 0 {
                     self.pmc_clears += 1;
-                } else if (prev & crate::gpu::nvlink_gv100::PMC_ENABLE_ALL_CE) == 0
-                    && (value & crate::gpu::nvlink_gv100::PMC_ENABLE_ALL_CE) != 0
-                {
+                } else if (prev & lce3_bit) == 0 && (value & lce3_bit) != 0 {
                     self.pmc_restores += 1;
                     if self.clear_on_pmc_reset {
                         self.regs.insert(REG_PFIFO_PREEMPT, 0);
@@ -1388,9 +1408,18 @@ mod tests {
                         self.busy = false;
                     }
                 }
-            } else if offset == REG_MMU_INVALIDATE && value == 0x8000_00e3 {
-                self.mmu_cancels += 1;
-                self.regs.insert(REG_PMC_INTR_0, 0);
+            } else if offset == REG_MMU_INVALIDATE {
+                if value == 0x8000_00e3 {
+                    self.mmu_cancels += 1;
+                    self.regs.insert(REG_PMC_INTR_0, 0);
+                }
+                let stored = if self.stall_mmu_invalidate {
+                    value
+                } else {
+                    value & !0x8000_0000
+                };
+                self.regs.insert(offset, stored);
+                return;
             } else if offset == REG_MMU_FAULT_STATUS && (value & 0x8000_0000) != 0 {
                 self.regs.insert(REG_MMU_FAULT_STATUS, 0);
                 return;
@@ -1398,8 +1427,9 @@ mod tests {
             self.regs.insert(offset, value);
         }
         fn busy_us(&mut self, _us: u32) {}
-        fn flush_bus(&mut self) {
+        fn flush_bus(&mut self) -> bool {
             self.bus_flushes += 1;
+            self.flush_ok
         }
         fn disable_channel(&mut self) {
             self.disable_calls += 1;
@@ -1414,8 +1444,9 @@ mod tests {
         fn channel_busy_or_loaded(&mut self) -> bool {
             self.busy
         }
-        fn unbind_channel(&mut self) {
+        fn unbind_channel(&mut self) -> bool {
             self.unbind_calls += 1;
+            self.unbind_ok
         }
     }
 
@@ -1491,11 +1522,43 @@ mod tests {
         hw.regs.insert(REG_PMC_ENABLE, u32::MAX);
         hw.regs.insert(REG_PFIFO_PREEMPT, 1 << 20);
         hw.clear_on_pmc_reset = false;
-        let out =
-            stop_scrub_ce_with_rc(&mut hw, 7, crate::gpu::nvlink_gv100::PMC_ENABLE_ALL_CE, 16);
+        let out = stop_scrub_ce_with_rc(
+            &mut hw,
+            7,
+            crate::gpu::nvlink_gv100::gv100_ce_pmc_enable_bit_for_runlist(7),
+            16,
+        );
         assert!(!out.retired);
         assert!(!out.rc_recovered);
         assert_eq!(out.fail_code, FAIL_TSG_PREEMPT);
         assert_eq!(hw.unbind_calls, 0);
+    }
+
+    #[test]
+    fn rc_recovery_fails_closed_on_mmu_stall_or_unbind_error_and_preserves_sched_disable() {
+        let lce3_bit = crate::gpu::nvlink_gv100::gv100_ce_pmc_enable_bit_for_runlist(7);
+        // 1. Pre-existing disable on runlist 7 (and another runlist bit 0x1) must be preserved.
+        let mut hw = MockCeHw::new();
+        hw.regs.insert(REG_PFIFO_SCHED_DISABLE, (1 << 7) | 1);
+        hw.regs.insert(REG_PFIFO_PREEMPT, 1 << 20);
+        assert!(reset_ce_and_clear_faults(&mut hw, 7, lce3_bit, 16));
+        assert_eq!(hw.rd32(REG_PFIFO_SCHED_DISABLE), (1 << 7) | 1);
+
+        // 2. Stalled MMU invalidate must fail recovery even if PMC reset cleared preempt bits.
+        let mut hw_stall = MockCeHw::new();
+        hw_stall.regs.insert(REG_PFIFO_PREEMPT, 1 << 20);
+        hw_stall.stall_mmu_invalidate = true;
+        let out = stop_scrub_ce_with_rc(&mut hw_stall, 7, lce3_bit, 8);
+        assert!(!out.retired);
+        assert!(!out.rc_recovered);
+        assert_eq!(out.fail_code, FAIL_TSG_PREEMPT);
+        assert_eq!(hw_stall.unbind_calls, 0);
+
+        // 3. Unbind failure must fail closed with FAIL_UNBIND and keep retired == false.
+        let mut hw_unbind = MockCeHw::new();
+        hw_unbind.unbind_ok = false;
+        let out_u = stop_scrub_ce_with_rc(&mut hw_unbind, 7, lce3_bit, 8);
+        assert!(!out_u.retired);
+        assert_eq!(out_u.fail_code, FAIL_UNBIND);
     }
 }

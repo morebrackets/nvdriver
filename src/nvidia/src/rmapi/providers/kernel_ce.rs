@@ -314,6 +314,9 @@ impl CeMapping {
         } else {
             lce
         };
+        if target >= LCE_COUNT {
+            return 0;
+        }
         let mut mask = 0u32;
         let mut pce = 0usize;
         while pce < PCE_COUNT {

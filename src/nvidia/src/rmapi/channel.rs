@@ -495,8 +495,11 @@ pub trait Engine {
     /// Bounded engine/PFIFO/MMU RC recovery invoked during channel teardown when `preempt_group`
     /// times out (for example, after an abnormal client exit / `SIGKILL` mid-GPU-work, `#1069`,
     /// `#994`), so a stalled user channel cannot leave `TSG_PREEMPT` (`0x2634` bit 20) or a
-    /// GR/CE runlist wedged across subsequent allocations.
-    fn rc_recover_preempt_timeout(&mut self, _gpu: u32, _runlist: u32) {}
+    /// GR/CE runlist wedged across subsequent allocations. Returns `true` only when recovery
+    /// confirms the engine/runlist fault state cleared and preemption can be retried.
+    fn rc_recover_preempt_timeout(&mut self, _gpu: u32, _runlist: u32) -> bool {
+        false
+    }
 
     /// `kgrobjConstruct_IMPL` `_nv041197rm` below `chandesConstruct`, in its call order
     /// (`rmapi-channel-slice-rea-notes.md` Q1.1): `kgrobjSetComputeMmio`,
@@ -886,6 +889,11 @@ pub trait Engine {
 /// runlist preserves all RM channels and keeps `on_runlist` / `group.in_use` consistent.
 pub trait RunlistOwner {
     fn submit_runlist(&self, engine: &mut dyn Engine, gpu: u32, runlist: u32) -> NvStatus;
+    /// Returns `true` when any client-owned channel is currently bound or scheduled on `runlist`
+    /// for `gpu` (independent of any internal engine-private channel such as Scrub-CE).
+    fn has_client_entries(&self, _gpu: u32, _runlist: u32) -> bool {
+        false
+    }
 }
 
 /// No FIFO side: what the kernel node passes. Every channel-class constructor answers
@@ -4369,7 +4377,7 @@ impl<A: RmAlloc> Table<A> {
                 });
                 if let Some(group_id) = group_id {
                     if engine.preempt_group(gpu, group_id, true, None) != status::OK {
-                        engine.rc_recover_preempt_timeout(gpu, runlist);
+                        let _ = engine.rc_recover_preempt_timeout(gpu, runlist);
                     }
                     engine.bus_flush(gpu);
                 }
@@ -4383,13 +4391,17 @@ impl<A: RmAlloc> Table<A> {
                 channel.enabled = false;
                 channel.enable_staged = false;
             }
+            let mut preempt_confirmed = true;
             if let Some(group_id) = group_id {
                 if engine.preempt_group(gpu, group_id, true, None) != status::OK {
-                    engine.rc_recover_preempt_timeout(gpu, runlist);
+                    preempt_confirmed = engine.rc_recover_preempt_timeout(gpu, runlist)
+                        && engine.preempt_group(gpu, group_id, true, None) == status::OK;
                 }
                 engine.bus_flush(gpu);
             }
-            if on_runlist {
+            if !preempt_confirmed {
+                removal_confirmed = false;
+            } else if on_runlist {
                 if engine.runlist_wait(gpu, runlist) == status::OK {
                     if let Some(channel) = self.channels[index].as_mut() {
                         channel.on_runlist = false;
@@ -4775,6 +4787,12 @@ fn ramfc(parameters: &RamfcParameters, sink: &mut dyn FnMut(Op) -> NvStatus) -> 
 impl<A: RmAlloc> RunlistOwner for Table<A> {
     fn submit_runlist(&self, engine: &mut dyn Engine, gpu: u32, runlist: u32) -> NvStatus {
         Table::submit_runlist(self, engine, gpu, runlist)
+    }
+    fn has_client_entries(&self, gpu: u32, runlist: u32) -> bool {
+        self.channels
+            .iter()
+            .flatten()
+            .any(|ch| ch.gpu == gpu && ch.runlist == runlist && (ch.on_runlist || ch.bound))
     }
 }
 

@@ -9,6 +9,24 @@ from run_desktop_drm_guest import read_smoke_result
 
 
 class DesktopSmokeResultTests(unittest.TestCase):
+    def test_printk_can_interrupt_the_result_prefix_or_payload(self):
+        serial = (
+            'NV_RS_DESK[    0.901338]     TERM=linux\n'
+            'TOP_JSON {"passed":tr[    1.153489] fb0: switching to drm\nue}\n'
+        )
+        errors = []
+        self.assertEqual(read_smoke_result(serial, errors), {"passed": True})
+        self.assertEqual(errors, [])
+        for invalid in (
+            serial.replace("ue}", "e}"),
+            'NV_RS_DESKTOP_JSON {"passed":false}\n' + serial,
+            '[    1.153489] driver: NV_RS_DESKTOP_JSON {"passed":true}\n',
+        ):
+            with self.subTest(invalid=invalid):
+                errors = []
+                self.assertIsNone(read_smoke_result(invalid, errors))
+                self.assertTrue(errors)
+
     def test_requires_one_object_with_a_boolean_passed_field(self):
         for payload in ('{"passed":"false"}', '{"passed":1}', '{}', '[1]', 'null',
                         'invalid', '{"passed":false}\nNV_RS_DESKTOP_JSON {"passed":true}'):

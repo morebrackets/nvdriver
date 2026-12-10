@@ -44,7 +44,50 @@ def _read_optional_text(path, default):
         return default
 
 
-def expected_default_version():
+def _firmware_suffixes():
+    # Compressed forms the kernel's firmware loader reads, as in nv_rs_firmware_installed
+    # (kernel-open/nvidia/ga10x_adapter.c). Returns (supported, unknown): without a readable
+    # kernel config, whether .zst/.xz load is unknown rather than assumed either way.
+    release = os.uname().release
+    config = ''
+    try:
+        import gzip
+        config = gzip.open('/proc/config.gz', 'rt').read()
+    except OSError:
+        config = _read_optional_text(pathlib.Path(f'/boot/config-{release}'), '')
+    if not config:
+        return [''], ['.zst', '.xz']
+    major, minor = (int(x) for x in release.split('.')[:2])
+    suffixes = ['']
+    if 'CONFIG_FW_LOADER_COMPRESS_ZSTD=y' in config:
+        suffixes.append('.zst')
+    if 'CONFIG_FW_LOADER_COMPRESS_XZ=y' in config or (
+            'CONFIG_FW_LOADER_COMPRESS=y' in config and (major, minor) < (5, 19)):
+        suffixes.append('.xz')
+    return suffixes, []
+
+
+def _gsp_firmware_installed(version):
+    # Same directories and order as nv_rs_firmware_installed: firmware_class.path when set, then
+    # /lib/firmware/updates/<release>, /lib/firmware/updates, /lib/firmware/<release>, /lib/firmware.
+    # True or False when known; None when only images of unknown loader support are present.
+    release = os.uname().release
+    custom = _read_optional_text(pathlib.Path('/sys/module/firmware_class/parameters/path'), '').rstrip('\n/')
+    roots = ([custom] if custom else []) + [f'/lib/firmware/updates/{release}', '/lib/firmware/updates',
+                                            f'/lib/firmware/{release}', '/lib/firmware']
+    names = [f'{ns}/{version}/gsp_{chip}.bin' for ns in ('nvidia', 'nvdriver') for chip in ('ga10x', 'tu10x')]
+    supported, unknown = _firmware_suffixes()
+
+    def present(suffixes):
+        return any(os.path.isfile(f'{root}/{name}{suffix}') for name in names for root in roots for suffix in suffixes)
+
+    if present(supported):
+        return True
+    return None if present(unknown) else False
+
+
+def expected_default_versions():
+    """Versions the driver may answer; more than one only when firmware loader support is unknown."""
     p = pathlib.Path('/sys/module/nvidia_rs/parameters')
     dv = _read_optional_text(p / 'driver_version', '580.178.04')
     if not dv or dv == 'auto':
@@ -52,8 +95,21 @@ def expected_default_version():
         # enabled (the default) GA10x GSP-RM always boots an R580 image, so auto is 580.
         ga10x_gsp = _read_optional_text(p / 'ga10x_gsp', 'Y').lower() in ('y', '1', 'true')
         abi = _read_optional_text(p / 'gsp_abi', '620')
-        return b'580.178.04' if ga10x_gsp or abi == '580' else b'620.73.04'
-    return dv.encode()
+        fallback = b'580.178.04' if ga10x_gsp or abi == '580' else b'620.73.04'
+        if not ga10x_gsp:
+            return (fallback,)
+        # Mirror auto_default_version_for_abi in kernel/rmapi_node.rs: with ga10x_gsp enabled and
+        # no 580.178.04 GSP-RM image installed, a host carrying 580.196.07 images answers 580.196.07.
+        has_178 = _gsp_firmware_installed('580.178.04')
+        if has_178 is True:
+            return (fallback,)
+        has_196 = _gsp_firmware_installed('580.196.07')
+        if has_196 is False:
+            return (fallback,)
+        if has_178 is False and has_196 is True:
+            return (b'580.196.07',)
+        return (b'580.196.07', fallback)
+    return (dv.encode(),)
 
 
 def is_strict_mode():
@@ -63,7 +119,7 @@ def is_strict_mode():
 
 def main():
     checks = []
-    exp_ver = expected_default_version()
+    exp_vers = expected_default_versions()
     fd = None
     other = None
     try:
@@ -72,7 +128,8 @@ def main():
         b = bytearray(72)
         struct.pack_into('<I', b, 0, ord('2'))
         call(fd, 210, b)
-        check(checks, 'version query', bytes(b[8:]).split(b'\0')[0] == exp_ver)
+        exp_ver = bytes(b[8:]).split(b'\0')[0]
+        check(checks, 'version query', exp_ver in exp_vers)
         bad = bytearray(72)
         bad[8:12] = b'bad\0'
         expect_errno(checks, 'mismatched version EINVAL', lambda: call(fd, 210, bad), errno.EINVAL)

@@ -18,11 +18,16 @@ u32 nv_rs_bringup_level(void);
 bool nv_rs_bringup_bar1(void);
 void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value);
 void nv_rs_gsp_falcon_stop_error(struct nv_rs_pci *pci, u32 status);
+void nv_rs_legacy_fw_log(struct nv_rs_pci *pci, const char *what, int err);
 void nv_rs_hardware_inventory_log(struct nv_rs_pci *pci, u32 offset, u32 value);
 void nv_rs_hardware_inventory_firmware(struct nv_rs_pci *pci, int error, u32 records, u32 bytes);
 int nv_rs_firmware_request(struct nv_rs_pci *pci, const char *name, const u8 **data,
                            size_t *size, void **handle);
 void nv_rs_firmware_release(void *handle);
+u64 nv_rs_provenance_begin(struct nv_rs_pci *pci, u64 generation);
+void nv_rs_provenance_staged(struct nv_rs_pci *pci, u64 attempt, u32 role,
+                            const void *handle, const u8 *version, u32 version_len);
+
 void nv_rs_rm_api_lock(void);
 void nv_rs_rm_api_unlock(void);
 /* Dedicated native GSP session-pool mutex, strictly below nv_rs_rmapi_lock

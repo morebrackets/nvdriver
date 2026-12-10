@@ -29,6 +29,7 @@
 #include <linux/overflow.h>
 #include <linux/pci.h>
 #include <linux/platform_device.h>
+#include <linux/refcount.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
 #include <linux/slab.h>
@@ -441,6 +442,10 @@ struct nv_rs_gem_object {
 	u64 fence_ctx_id;
 	u64 fence_sem_index;
 	atomic64_t fence_seqno;
+	spinlock_t fence_signal_lock;
+	struct list_head fence_signal_list;
+	struct mutex fence_signal_mutex;
+	atomic_t fence_signal_err;
 };
 
 struct nv_rs_semsurf_fence {
@@ -463,7 +468,9 @@ static LIST_HEAD(nv_rs_active_fences);
 
 struct nv_rs_semsurf_wait_cb {
 	struct dma_fence_cb cb;
-	struct work_struct cleanup_work;
+	struct list_head node;
+	struct work_struct signal_work;
+	refcount_t refs;
 	struct nv_rs_kms_semsurf *semsurf;
 	struct nv_rs_gem_object *ctx_gem;
 	u64 index;
@@ -574,9 +581,12 @@ static void nv_rs_gem_free_object(struct drm_gem_object *obj)
 		}
 		drm_prime_gem_destroy(obj, nv_gem->import_sgt);
 		nv_gem->import_sgt = NULL;
-	} else if (nv_gem->kind == NV_RS_GEM_FENCE_CTX && nv_gem->semsurf && nv_dev->kms_dev) {
-		nv_kms.semsurf_destroy(nv_dev->kms_dev, nv_gem->semsurf);
-		nv_gem->semsurf = NULL;
+	} else if (nv_gem->kind == NV_RS_GEM_FENCE_CTX) {
+		mutex_destroy(&nv_gem->fence_signal_mutex);
+		if (nv_gem->semsurf && nv_dev->kms_dev) {
+			nv_kms.semsurf_destroy(nv_dev->kms_dev, nv_gem->semsurf);
+			nv_gem->semsurf = NULL;
+		}
 	} else if (nv_gem->kind == NV_RS_GEM_PRIME_FENCE_CTX && nv_gem->kms_mem &&
 		   nv_dev->kms_dev) {
 		nv_kms.free_memory(nv_dev->kms_dev, nv_gem->kms_mem);
@@ -1090,11 +1100,37 @@ static struct dma_fence *nv_rs_create_semsurf_fence(struct nv_rs_gem_object *ctx
 		return ERR_PTR(rc);
 	}
 
+	if (atomic_read(&ctx_gem->fence_signal_err) < 0) {
+		int sig_err = atomic_xchg(&ctx_gem->fence_signal_err, 0);
+
+		if (sig_err < 0) {
+			struct nv_rs_kms_semsurf_waiter *w;
+
+			spin_lock_irqsave(&nf->lock, flags);
+			w = nf->waiter;
+			nf->done = true;
+			nf->waiter = NULL;
+			spin_unlock_irqrestore(&nf->lock, flags);
+			if (w && nv_kms.semsurf_cancel_waiter &&
+			    nv_kms.semsurf_cancel_waiter(nf->semsurf, w))
+				dma_fence_put(&nf->base); /* waiter ref */
+			dma_fence_put(&nf->base); /* timeout_work ref */
+			dma_fence_put(&nf->base); /* caller ref */
+			return ERR_PTR(sig_err);
+		}
+	}
+
 	if (timeout_ms == 0 || timeout_ms > NV_RS_SEMSURF_FENCE_MAX_TIMEOUT_MS)
 		timeout_ms = NV_RS_SEMSURF_FENCE_MAX_TIMEOUT_MS;
-	spin_lock_irqsave(&nv_rs_active_fences_lock, flags);
+	spin_lock_irqsave(&nf->lock, flags);
+	if (nf->done) {
+		spin_unlock_irqrestore(&nf->lock, flags);
+		dma_fence_put(&nf->base); /* Completed before arming timeout; drop timeout_work ref. */
+		return &nf->base;
+	}
+	spin_lock(&nv_rs_active_fences_lock);
 	list_add_tail(&nf->active_link, &nv_rs_active_fences);
-	spin_unlock_irqrestore(&nv_rs_active_fences_lock, flags);
+	spin_unlock(&nv_rs_active_fences_lock);
 
 	if (nv_rs_fence_wq)
 		queue_delayed_work(nv_rs_fence_wq, &nf->timeout_work,
@@ -1102,17 +1138,73 @@ static struct dma_fence *nv_rs_create_semsurf_fence(struct nv_rs_gem_object *ctx
 	else
 		schedule_delayed_work(&nf->timeout_work,
 				      msecs_to_jiffies(timeout_ms));
+	spin_unlock_irqrestore(&nf->lock, flags);
 	return &nf->base;
 }
 
-static void nv_rs_semsurf_wait_cb_cleanup_work(struct work_struct *work)
+static void nv_rs_semsurf_put_wcb(struct nv_rs_semsurf_wait_cb *wcb)
+{
+	if (refcount_dec_and_test(&wcb->refs)) {
+		drm_gem_object_put(&wcb->ctx_gem->base);
+		kfree(wcb);
+		module_put(THIS_MODULE);
+	}
+}
+
+static int nv_rs_semsurf_signal_retry(struct nv_rs_kms_semsurf *semsurf,
+				      u64 index, u64 value)
+{
+	int attempt, rc = -EINVAL;
+
+	if (!semsurf || !nv_kms.semsurf_signal)
+		return -EINVAL;
+	for (attempt = 0; attempt < 20; attempt++) {
+		rc = nv_kms.semsurf_signal(semsurf, index, value);
+		if (rc != -EAGAIN)
+			return rc;
+		usleep_range(100, 300);
+	}
+	return rc;
+}
+
+static void nv_rs_semsurf_drain_pending(struct nv_rs_gem_object *ctx_gem)
+{
+	lockdep_assert_held(&ctx_gem->fence_signal_mutex);
+	for (;;) {
+		struct nv_rs_semsurf_wait_cb *wcb = NULL;
+		unsigned long flags;
+		int rc;
+
+		spin_lock_irqsave(&ctx_gem->fence_signal_lock, flags);
+		if (!list_empty(&ctx_gem->fence_signal_list)) {
+			wcb = list_first_entry(&ctx_gem->fence_signal_list,
+					       struct nv_rs_semsurf_wait_cb, node);
+			list_del_init(&wcb->node);
+		}
+		spin_unlock_irqrestore(&ctx_gem->fence_signal_lock, flags);
+		if (!wcb)
+			break;
+		rc = nv_rs_semsurf_signal_retry(wcb->semsurf, wcb->index,
+						wcb->post_wait_value);
+		if (rc < 0) {
+			pr_err_ratelimited("nvidia_rs_drm: deferred semsurf_signal failed (rc=%d, index=%llu, val=%llu)\n",
+					   rc, wcb->index, wcb->post_wait_value);
+			atomic_cmpxchg(&ctx_gem->fence_signal_err, 0, rc);
+		}
+		nv_rs_semsurf_put_wcb(wcb);
+	}
+}
+
+static void nv_rs_semsurf_wait_cb_work(struct work_struct *work)
 {
 	struct nv_rs_semsurf_wait_cb *wcb =
-		container_of(work, struct nv_rs_semsurf_wait_cb, cleanup_work);
+		container_of(work, struct nv_rs_semsurf_wait_cb, signal_work);
+	struct nv_rs_gem_object *ctx_gem = wcb->ctx_gem;
 
-	drm_gem_object_put(&wcb->ctx_gem->base);
-	kfree(wcb);
-	module_put(THIS_MODULE);
+	mutex_lock(&ctx_gem->fence_signal_mutex);
+	nv_rs_semsurf_drain_pending(ctx_gem);
+	mutex_unlock(&ctx_gem->fence_signal_mutex);
+	nv_rs_semsurf_put_wcb(wcb);
 }
 
 static void nv_rs_semsurf_wait_cb_fn(struct dma_fence *fence,
@@ -1120,13 +1212,21 @@ static void nv_rs_semsurf_wait_cb_fn(struct dma_fence *fence,
 {
 	struct nv_rs_semsurf_wait_cb *wcb =
 		container_of(cb, struct nv_rs_semsurf_wait_cb, cb);
+	struct nv_rs_gem_object *ctx_gem = wcb->ctx_gem;
+	unsigned long flags;
 
 	(void)fence;
-	nv_kms.semsurf_signal(wcb->semsurf, wcb->index, wcb->post_wait_value);
-	if (nv_rs_fence_wq)
-		queue_work(nv_rs_fence_wq, &wcb->cleanup_work);
-	else
-		nv_rs_semsurf_wait_cb_cleanup_work(&wcb->cleanup_work);
+	/* Never call nv_kms.semsurf_signal or drm_gem_object_put inside a
+	 * dma_fence callback (runs with fence->lock held / IRQ context);
+	 * enqueue onto the context FIFO before scheduling nv_rs_fence_wq so
+	 * neither concurrent workers nor an inline -ENOENT wait can reorder signals. */
+	if (nv_rs_fence_wq) {
+		spin_lock_irqsave(&ctx_gem->fence_signal_lock, flags);
+		refcount_inc(&wcb->refs);
+		list_add_tail(&wcb->node, &ctx_gem->fence_signal_list);
+		spin_unlock_irqrestore(&ctx_gem->fence_signal_lock, flags);
+		queue_work(nv_rs_fence_wq, &wcb->signal_work);
+	}
 }
 
 /* =========================================================================
@@ -1757,6 +1857,10 @@ static int nv_rs_ioctl_prime_fence_ctx_create(struct drm_device *dev, void *data
 	nv_gem->fence_ctx_id = dma_fence_context_alloc(1);
 	nv_gem->fence_sem_index = p->index;
 	atomic64_set(&nv_gem->fence_seqno, 0);
+	spin_lock_init(&nv_gem->fence_signal_lock);
+	INIT_LIST_HEAD(&nv_gem->fence_signal_list);
+	mutex_init(&nv_gem->fence_signal_mutex);
+	atomic_set(&nv_gem->fence_signal_err, 0);
 	nv_gem->base.funcs = &nv_rs_gem_object_funcs;
 
 	ret = drm_gem_object_init(dev, &nv_gem->base, PAGE_SIZE);
@@ -1862,6 +1966,10 @@ static int nv_rs_ioctl_semsurf_fence_ctx_create(struct drm_device *dev,
 	nv_gem->fence_ctx_id = dma_fence_context_alloc(1);
 	nv_gem->fence_sem_index = p->index;
 	atomic64_set(&nv_gem->fence_seqno, 0);
+	spin_lock_init(&nv_gem->fence_signal_lock);
+	INIT_LIST_HEAD(&nv_gem->fence_signal_list);
+	mutex_init(&nv_gem->fence_signal_mutex);
+	atomic_set(&nv_gem->fence_signal_err, 0);
 	nv_gem->base.funcs = &nv_rs_gem_object_funcs;
 
 	ret = drm_gem_object_init(dev, &nv_gem->base, PAGE_SIZE);
@@ -1954,6 +2062,12 @@ static int nv_rs_ioctl_semsurf_fence_wait(struct drm_device *dev, void *data,
 		goto out_put;
 	}
 
+	if (!nv_rs_fence_wq || nv_rs_drm_exiting) {
+		dma_fence_put(in_fence);
+		ret = -ENODEV;
+		goto out_put;
+	}
+
 	if (!try_module_get(THIS_MODULE)) {
 		dma_fence_put(in_fence);
 		ret = -ENODEV;
@@ -1967,7 +2081,9 @@ static int nv_rs_ioctl_semsurf_fence_wait(struct drm_device *dev, void *data,
 		ret = -ENOMEM;
 		goto out_put;
 	}
-	INIT_WORK(&wcb->cleanup_work, nv_rs_semsurf_wait_cb_cleanup_work);
+	INIT_LIST_HEAD(&wcb->node);
+	INIT_WORK(&wcb->signal_work, nv_rs_semsurf_wait_cb_work);
+	refcount_set(&wcb->refs, 1);
 	wcb->semsurf = ctx_gem->semsurf;
 	wcb->ctx_gem = ctx_gem;
 	wcb->index = ctx_gem->fence_sem_index;
@@ -1976,17 +2092,22 @@ static int nv_rs_ioctl_semsurf_fence_wait(struct drm_device *dev, void *data,
 	drm_gem_object_get(ctx_obj);
 	ret = dma_fence_add_callback(in_fence, &wcb->cb, nv_rs_semsurf_wait_cb_fn);
 	if (ret == -ENOENT) {
-		/* Input fence is already signaled; signal semaphore immediately. */
-		nv_kms.semsurf_signal(ctx_gem->semsurf, ctx_gem->fence_sem_index,
-				      p->post_wait_value);
-		drm_gem_object_put(ctx_obj);
-		kfree(wcb);
-		module_put(THIS_MODULE);
-		ret = 0;
+		int sig_err;
+
+		/* Input fence is already signaled; flush any older queued
+		 * signals for this context first so inline completion stays ordered. */
+		mutex_lock(&ctx_gem->fence_signal_mutex);
+		nv_rs_semsurf_drain_pending(ctx_gem);
+		ret = nv_rs_semsurf_signal_retry(ctx_gem->semsurf,
+						 ctx_gem->fence_sem_index,
+						 p->post_wait_value);
+		sig_err = atomic_xchg(&ctx_gem->fence_signal_err, 0);
+		if (ret == 0 && sig_err < 0)
+			ret = sig_err;
+		mutex_unlock(&ctx_gem->fence_signal_mutex);
+		nv_rs_semsurf_put_wcb(wcb);
 	} else if (ret < 0) {
-		drm_gem_object_put(ctx_obj);
-		kfree(wcb);
-		module_put(THIS_MODULE);
+		nv_rs_semsurf_put_wcb(wcb);
 	}
 	dma_fence_put(in_fence);
 out_put:

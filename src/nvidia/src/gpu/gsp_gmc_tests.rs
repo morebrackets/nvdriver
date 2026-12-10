@@ -195,9 +195,69 @@ fn replay_drain(
     log.push(format!("-> {r}"));
 }
 
-/// The event and drain steps of every profile's `vectors/gmcapi.rs`, replayed under that profile (its GMCAPI table
-/// and NVKV keys). The request steps are replayed for 615.71.09 only (`gmcapi_matches_reference_trace`): 620.85.02
-/// changed `gpuSendGmcRpc_KERNEL` (`GMCAPI_CONTEXT`, the large-RPC limit), an open item of its report until ported.
+/// One `GmcStep::Request` replayed against `stage_gmc_request` and `finish_gmc_response`.
+/// `ctx_shape` matches `tools/oracle_gmc_gmcapi.py`: 615 passes `GMCAPI_HEADER` directly (4-field
+/// result line `-> <ret> <hdr.status> <hdr.size> <hdr.seq>`); 620+ passes `GMCAPI_CONTEXT` and
+/// clears the message buffer first (5-field line `-> <ret> <outParamSize> <hdr.status> <hdr.size> <hdr.seq>`).
+#[allow(clippy::too_many_arguments)]
+fn replay_request(
+    log: &mut Vec<String>,
+    data: &[u8],
+    buf: &mut [u8],
+    ctx_shape: bool,
+    command: u32,
+    sequence: u32,
+    size: u32,
+    max_response: u32,
+    status: u32,
+    answer_size: u32,
+) {
+    log.push(format!("request {command:#x} {sequence} {size}"));
+    if ctx_shape {
+        buf[..GMCAPI_HEADER_BYTES].fill(0);
+    }
+    let n = (size as usize).min(buf.len() - GMCAPI_HEADER_BYTES);
+    buf[GMCAPI_HEADER_BYTES..GMCAPI_HEADER_BYTES + n].copy_from_slice(&data[..n]);
+    match stage_gmc_request(buf, command, sequence, size, max_response) {
+        Err(s) => {
+            log.push(String::from("ASSERT"));
+            if ctx_shape {
+                log.push(format!("-> {s} 0 0 0 0"));
+            } else {
+                log.push(format!("-> {s} {max_response} {size} 0"));
+            }
+        }
+        Ok(len) => {
+            log.push(format!("SEND 38 {len} 1 {}", fnv(&buf[..len as usize])));
+            // GSP-RM's answer, as the fake kgspSendRpc writes it
+            GmcApiHeader::response(command, answer_size, u64::from(sequence), status)
+                .encode(buf)
+                .unwrap();
+            match finish_gmc_response(buf, max_response) {
+                Err(s) => {
+                    log.push(String::from("ASSERT"));
+                    if ctx_shape {
+                        log.push(format!("-> {s} 0 {status} {answer_size} {sequence}"));
+                    } else {
+                        log.push(format!("-> {s} {max_response} {size} {sequence}"));
+                    }
+                }
+                Ok((st, sz)) => {
+                    assert_eq!(st, status);
+                    assert_eq!(sz, if status == 0 { answer_size } else { 0 });
+                    if ctx_shape {
+                        log.push(format!("-> {st} {sz} {status} {answer_size} {sequence}"));
+                    } else {
+                        log.push(format!("-> 0 {st} {answer_size} {sequence}"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Every step (`Event`, `Request`, and `Drain`) of every profile's `vectors/gmcapi.rs`, replayed
+/// under that profile (its GMCAPI table, NVKV keys, and 615 vs 620+ `gpuSendGmcRpc_KERNEL` shape).
 #[test]
 fn gmcapi_events_and_drains_match_every_profile() {
     macro_rules! gmcapi_vectors {
@@ -218,6 +278,8 @@ fn gmcapi_events_and_drains_match_every_profile() {
     let mut buf = std::vec![0u8; 0x10000];
     for &(profile, script, trace) in GMCAPI_PROFILES {
         crate::profile::set_thread_override(Some(Some(profile)));
+        // 615 uses the 4-field GMCAPI_HEADER request log; 620+ uses the 5-field GMCAPI_CONTEXT log.
+        let ctx_shape = !profile.version.starts_with("615.");
         // the trace split per step: each step's lines start with its own "event" / "request" / "drain" line
         let mut segments: Vec<Vec<&str>> = Vec::new();
         for &line in trace {
@@ -237,6 +299,25 @@ fn gmcapi_events_and_drains_match_every_profile() {
             let mut log: Vec<String> = Vec::new();
             match *step {
                 GmcStep::Event { command, size } => replay_event(&mut log, &data, command, size),
+                GmcStep::Request {
+                    command,
+                    sequence,
+                    size,
+                    max_response,
+                    status,
+                    answer_size,
+                } => replay_request(
+                    &mut log,
+                    &data,
+                    &mut buf,
+                    ctx_shape,
+                    command,
+                    sequence,
+                    size,
+                    max_response,
+                    status,
+                    answer_size,
+                ),
                 GmcStep::Drain {
                     nvdm_type,
                     word,
@@ -252,12 +333,175 @@ fn gmcapi_events_and_drains_match_every_profile() {
                     expected_func,
                     expected_sequence,
                 ),
-                GmcStep::Request { .. } => continue,
             }
             assert_eq!(log, *want, "{}: step {i}", profile.version);
         }
     }
     crate::profile::set_thread_override(None);
+}
+
+#[test]
+fn gmcapi_620_commands_dispatch_and_codecs() {
+    use crate::gpu::gsp_rpc::gmcapi_cmd;
+
+    // 615.71.09 does not have the 4 new 620 commands, and its gpuSendGmcRpc_KERNEL does NOT
+    // reject max_response_size above max_payload (0xffc0).
+    crate::profile::set_thread_override(Some(Some(&crate::profile::v615_71_09::PROFILE)));
+    for cmd in [
+        gmcapi_cmd::SCHED_RC_DONE,
+        gmcapi_cmd::SCHED_RC_RECOVER_RUNLIST,
+        gmcapi_cmd::GR_GET_GOLDEN_CTX_IMAGE_INFO,
+        gmcapi_cmd::GR_COPY_GOLDEN_CTX_IMAGE,
+    ] {
+        assert_eq!(
+            check_gmc_request(cmd, 4, 24),
+            Err(gmc::err_invalid_command_id())
+        );
+    }
+    let max_pay_615 = gmc::max_rpc_size() - GMCAPI_HEADER_BYTES as u32;
+    let mut buf_615 = std::vec![0u8; 0x100];
+    assert_eq!(
+        stage_gmc_request(&mut buf_615, gmcapi_cmd::GSP_INIT, 1, 64, max_pay_615 + 1),
+        Ok(64 + GMCAPI_HEADER_BYTES as u32)
+    );
+    assert!(check_gmc_request(gmcapi_cmd::GSP_INIT, 64, max_pay_615 + 1).is_ok());
+
+    // 620.85.02 and 621.73.03 include all 4 GMCAPI_PHYSICAL commands with exact sizes.
+    for profile in [
+        &crate::profile::v620_85_02::PROFILE,
+        &crate::profile::v621_73_03::PROFILE,
+    ] {
+        crate::profile::set_thread_override(Some(Some(profile)));
+        let max_pay = gmc::max_rpc_size() - GMCAPI_HEADER_BYTES as u32;
+
+        // 0x30002 SCHED_RC_DONE and 0x30003 SCHED_RC_RECOVER_RUNLIST: 4 B request, 0 B response.
+        for cmd in [
+            gmcapi_cmd::SCHED_RC_DONE,
+            gmcapi_cmd::SCHED_RC_RECOVER_RUNLIST,
+        ] {
+            assert_eq!(
+                check_gmc_request(cmd, 3, 0),
+                Err(gmc::err_request_size_too_small())
+            );
+            let e = check_gmc_request(cmd, 4, 0).unwrap();
+            assert!(!e.kernel);
+            assert_eq!(e.request_size, 4);
+            assert_eq!(e.response_size, 0);
+            assert_eq!(e.flags, 0);
+            assert_eq!(
+                check_gmc_request(cmd, max_pay + 1, 0),
+                Err(gmc::err_request_size_too_large())
+            );
+        }
+
+        // 0x50001 GR_GET_GOLDEN_CTX_IMAGE_INFO: 0 B request, 24 B response.
+        assert_eq!(
+            check_gmc_request(gmcapi_cmd::GR_GET_GOLDEN_CTX_IMAGE_INFO, 0, 23),
+            Err(gmc::err_max_response_size_too_small())
+        );
+        let e = check_gmc_request(gmcapi_cmd::GR_GET_GOLDEN_CTX_IMAGE_INFO, 0, 24).unwrap();
+        assert!(!e.kernel);
+        assert_eq!(e.request_size, 0);
+        assert_eq!(e.response_size, 24);
+        assert_eq!(
+            check_gmc_request(gmcapi_cmd::GR_GET_GOLDEN_CTX_IMAGE_INFO, 0, max_pay + 1),
+            Err(gmc::err_request_size_too_large())
+        );
+
+        // 0x50002 GR_COPY_GOLDEN_CTX_IMAGE: DYNAMIC request, 0 B response.
+        let e = check_gmc_request(gmcapi_cmd::GR_COPY_GOLDEN_CTX_IMAGE, 0, 0).unwrap();
+        assert!(!e.kernel);
+        assert_eq!(e.request_size, crate::profile::gmc_keys::gmcapi::DYNAMIC);
+        assert_eq!(e.response_size, 0);
+        assert!(check_gmc_request(gmcapi_cmd::GR_COPY_GOLDEN_CTX_IMAGE, max_pay, 0).is_ok());
+        assert_eq!(
+            check_gmc_request(gmcapi_cmd::GR_COPY_GOLDEN_CTX_IMAGE, max_pay + 1, 0),
+            Err(gmc::err_request_size_too_large())
+        );
+
+        // stage_gmc_request enforces max_response_size <= max_payload (620 gpuSendGmcRpc_KERNEL).
+        let mut buf = std::vec![0u8; 0x100];
+        assert!(stage_gmc_request(&mut buf, gmcapi_cmd::GSP_INIT, 1, 64, max_pay).is_ok());
+        assert_eq!(
+            stage_gmc_request(&mut buf, gmcapi_cmd::GSP_INIT, 1, 64, max_pay + 1),
+            Err(gmc::err_request_size_too_large())
+        );
+    }
+    crate::profile::set_thread_override(None);
+
+    // Typed wire codecs for the 4 commands.
+    let rc = SchedRcParams { runlist_id: 7 };
+    let mut raw4 = [0u8; 4];
+    assert_eq!(rc.encode(&mut raw4), Some(4));
+    assert_eq!(SchedRcParams::decode(&raw4), Some(rc));
+    assert_eq!(SchedRcParams::decode(&raw4[..3]), None);
+
+    let info = GrGoldenCtxImageInfo {
+        image_size: 0x19_6000,
+        page_size: 0x1000,
+        flags: 0,
+        image_count: 2,
+        reserved: [0, 0],
+    };
+    let mut raw24 = [0u8; 24];
+    assert_eq!(info.encode(&mut raw24), Some(24));
+    assert_eq!(GrGoldenCtxImageInfo::decode(&raw24), Some(info));
+    assert_eq!(GrGoldenCtxImageInfo::decode(&raw24[..23]), None);
+
+    let pages = [0x1000_0000u64, 0x1000_1000, 0x2000_0000];
+    let copy_req = GrCopyGoldenCtxParams {
+        dst_aperture: gr_copy_keys::DST_APERTURE_FBMEM,
+        page_size: 0x1000,
+        flags: gr_copy_keys::FLAGS_NONE,
+        image_index: 1,
+        page_addresses: &pages,
+    };
+    // 4 imm32 items (4 * 8 B) + 1 array64 of 3 addresses (8 B hdr + 3 * 8 B) = 64 bytes exact.
+    // Must return 64 (words written * 8), never buffer capacity, even with non-zero trailing bytes.
+    let mut exact_buf = [0xaau8; 64];
+    assert_eq!(
+        encode_gr_copy_golden_ctx_image(&copy_req, &mut exact_buf),
+        Some(64)
+    );
+    assert_eq!(
+        encode_gr_copy_golden_ctx_image(&copy_req, &mut exact_buf[..63]),
+        None
+    );
+    let mut kv_buf = std::vec![0xaau8; 256];
+    let bytes = encode_gr_copy_golden_ctx_image(&copy_req, &mut kv_buf).unwrap();
+    assert_eq!(bytes, 64);
+    assert_eq!(&kv_buf[..64], &exact_buf[..]);
+    let mut seen_aperture = 0u32;
+    let mut seen_page_size = 0u32;
+    let mut seen_image_index = 0u32;
+    let mut seen_pages = Vec::new();
+    crate::gpu::nvkv::decode(&kv_buf[..bytes], (bytes / 8) as u64, |it| {
+        match (it.key, it.value) {
+            (gr_copy_keys::DST_APERTURE, crate::gpu::nvkv::Value::U32(v)) => seen_aperture = v,
+            (gr_copy_keys::PAGE_SIZE, crate::gpu::nvkv::Value::U32(v)) => seen_page_size = v,
+            (gr_copy_keys::IMAGE_INDEX, crate::gpu::nvkv::Value::U32(v)) => seen_image_index = v,
+            (gr_copy_keys::PAGE_ADDRESSES, crate::gpu::nvkv::Value::Array64(raw)) => {
+                for &chunk in raw.as_chunks::<8>().0 {
+                    seen_pages.push(u64::from_le_bytes(chunk));
+                }
+            }
+            _ => {}
+        }
+        true
+    })
+    .unwrap();
+    assert_eq!(seen_aperture, gr_copy_keys::DST_APERTURE_FBMEM);
+    assert_eq!(seen_page_size, 0x1000);
+    assert_eq!(seen_image_index, 1);
+    assert_eq!(seen_pages, pages);
+
+    // Oversized page list (> PAGE_ADDRESSES_MAX_COUNT) is rejected cleanly.
+    let too_many = std::vec![0u64; gr_copy_keys::PAGE_ADDRESSES_MAX_COUNT + 1];
+    let bad = GrCopyGoldenCtxParams {
+        page_addresses: &too_many,
+        ..copy_req
+    };
+    assert_eq!(encode_gr_copy_golden_ctx_image(&bad, &mut kv_buf), None);
 }
 
 #[test]
@@ -597,12 +841,20 @@ fn static_info_for_ga10x_matches_the_580_parser() {
     assert_ne!(want.pma_total, 0);
     assert_eq!(static_info_for_ga10x(&s), Some(want));
     assert_eq!(want.heap_base, 0x2_0000_0000);
+    // the 580 layout: bIsMobile 0x674 (kgspInitRm reads +0x674 into PDB_PROP_GPU_IS_MOBILE)
+    assert!(!want.is_mobile);
+    wr8(&mut b, IS_MOBILE, 1).unwrap();
+    assert!(parse_static_info(&b).unwrap().is_mobile);
     // the Tesla branding (BRANDING bit 4) sets the RUSD default poll interval
     s.branding[4] = true;
     assert!(static_info_for_ga10x(&s).unwrap().is_tesla);
     s.branding = [true; 9];
     s.branding[4] = false;
     assert!(!static_info_for_ga10x(&s).unwrap().is_tesla);
+    // BRANDING bit 6 (`bIsMobile`) is the MOBILE bit of the GPU id info; all-true but bit 6 clear is not mobile
+    assert!(static_info_for_ga10x(&s).unwrap().is_mobile);
+    s.branding[6] = false;
+    assert!(!static_info_for_ga10x(&s).unwrap().is_mobile);
     // all-zero GID: no UUID; no usable region: refused, as the 580 parser does
     s.gid.fill(0);
     assert_eq!(static_info_for_ga10x(&s).unwrap().uuid, None);
@@ -637,9 +889,12 @@ fn channel_alloc_layouts() {
     }
     // NVA06F_DMA_SUBDEVICE_MASK 15:4, one-hot
     assert!(sub_device_id_valid(0));
+    assert!(sub_device_id_valid(0x1));
     assert!(sub_device_id_valid(0x10));
-    assert!(sub_device_id_valid(0x8000));
-    assert!(!sub_device_id_valid(0x1));
+    assert!(sub_device_id_valid(0x800));
+    assert!(!sub_device_id_valid(0x1000));
+    assert!(!sub_device_id_valid(0x8000));
+    assert!(!sub_device_id_valid(0x3));
     assert!(!sub_device_id_valid(0x30));
     assert!(!sub_device_id_valid(0x1_0000));
 }

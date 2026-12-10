@@ -5,6 +5,10 @@ use super::RuntimeVariant;
 use core::num::NonZeroU64;
 use nv_rs_abi::NvStatus;
 pub const GPU_BYTES: usize = 0x6e70;
+/// Highest byte any fixed-offset PF image reader touches: the timer link at
+/// `0x1f60..0x1f68`, the simulation/emulation flags at `0x4de2`, the
+/// adapter-start reader at `0x6d29`, and the PMU policy field at `0x6d59`.
+pub const REQUIRED_IMAGE_BYTES: usize = 0x6d5a;
 #[derive(Clone, Copy)]
 enum Value {
     Gpu(u64),
@@ -342,5 +346,15 @@ mod tests {
             linux_is_virtfn: false
         })
         .is_err());
+    }
+    #[test]
+    fn required_image_covers_every_fixed_offset() {
+        let required = REQUIRED_IMAGE_BYTES;
+        let image = GPU_BYTES;
+        assert!(required > 0x1f60 + 8);
+        assert!(required > 0x4de2);
+        assert!(required > 0x6d29);
+        assert!(required > 0x6d59);
+        assert!(required <= image);
     }
 }

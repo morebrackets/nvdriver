@@ -13,6 +13,7 @@
 #ifdef CONFIG_COMPAT
 #include <linux/compat.h>
 #endif
+#include "dma_adapter.h"
 #include "ioctl_policy.h"
 #include "pci_driver.h"
 #include "gpu_owner.h"
@@ -272,6 +273,14 @@ static void __exit nvidia_rs_exit(void)
     nv_rs_file_cleanup_queue_destroy(&nv_rs_file_cleanup_queue);
     drain_software_manager();
     kfree(nv_rs_device_state);
+    /* Read after teardown: healthy contexts have closed and returned their
+     * tokens, so a non-zero count is exactly what no longer has an owner. */
+    {
+        unsigned int retained = nv_rs_dma_retained_count();
+        if (retained)
+            pr_warn("nvidia_rs: unloading leaves %u retained DMA token(s); their allocations are not reclaimed\n",
+                    retained);
+    }
 }
 module_init(nvidia_rs_init);
 module_exit(nvidia_rs_exit);

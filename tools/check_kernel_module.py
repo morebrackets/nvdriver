@@ -50,22 +50,37 @@ for i,(n,f,inf) in enumerate(sections):
 for n,c in name_map.items():
  if len(c)>1:duplicate_names.add(n);unattributable.update(c)
 cur=None;entry=False;machine=run('readelf','-h',str(obj));x86_64='X86-64' in machine;aarch64='AArch64' in machine;naked_ret_fns=set();unhardened_sls_ret=set();prev_was_ret=False;has_arm64_neon_fp=False
+_re_sec=re.compile(r'^Disassembly of section (\S+):')
+_re_fn=re.compile(r'^([0-9a-f]+) <(.+)>:$')
+_re_ins=re.compile(r'^\s+([0-9a-f]+):\t')
+_re_sub=re.compile(r'\bsub\s+\$0x([0-9a-f]+),%rsp')
+_re_push=re.compile(r'\bpush\s')
+_re_a64_ins=re.compile(r'^\s*([0-9a-f]+):\s+(?:(?:[0-9a-f]{2}\s+){4}|[0-9a-f]{8}\s+)(.+)$')
+_re_a64_strip=re.compile(r'\b[0-9a-f]+\s+<[^>]+>|<[^>]+>|//.*')
+_re_a64_branch=re.compile(r'^(?:b(?:\.[a-z]+)?|bl|cbn?z|tbn?z|adrp?)$')
+_re_a64_reg=re.compile(r'\b[vqdsbh](?:[0-9]|[12][0-9]|3[01])\b')
+_re_a64_sub=re.compile(r'\bsub\s+sp,\s*sp,\s*#0x([0-9a-f]+)')
 for line in assembly.splitlines():
- m=re.match(r'^Disassembly of section (\S+):',line)
- if m:
-  if prev_was_ret:unhardened_sls_ret.add(fn);prev_was_ret=False
-  n=m[1];c=name_map.get(n,[])
-  if len(c)==1:cur=c[0]
-  elif len(c)>1:cur=None
-  else:
-   p=[i for i,(nn,_,_) in enumerate(sections) if nn[:256]==n]
-   if len(p)>1:ambiguous.add(n);unattributable.update(p);cur=None
-   elif len(p)==1:cur=p[0]
- m=re.search(r'^([0-9a-f]+) <(.+)>:$',line)
- if m:
-  if prev_was_ret:unhardened_sls_ret.add(fn);prev_was_ret=False
-  fn=m[2];entry=True
- m=re.match(r'^\s+([0-9a-f]+):\t',line)
+ if not line:continue
+ if line.startswith('Disassembly of section '):
+  m=_re_sec.match(line)
+  if m:
+   if prev_was_ret:unhardened_sls_ret.add(fn);prev_was_ret=False
+   n=m[1];c=name_map.get(n,[])
+   if len(c)==1:cur=c[0]
+   elif len(c)>1:cur=None
+   else:
+    p=[i for i,(nn,_,_) in enumerate(sections) if nn[:256]==n]
+    if len(p)>1:ambiguous.add(n);unattributable.update(p);cur=None
+    elif len(p)==1:cur=p[0]
+   continue
+ if line[-1]==':':
+  m=_re_fn.match(line)
+  if m:
+   if prev_was_ret:unhardened_sls_ret.add(fn);prev_was_ret=False
+   fn=m[2];entry=True
+   continue
+ m=_re_ins.match(line)
  if m:
   instr=line.split('\t')[-1].strip().split()[0]
   if cur is not None:instr_at[(cur,int(m[1],16))]=instr
@@ -74,17 +89,18 @@ for line in assembly.splitlines():
   prev_was_ret=instr in ('ret','retq')
   if prev_was_ret:naked_ret_fns.add(fn)
  if aarch64:
-  ma=re.match(r'^\s*([0-9a-f]+):\s+(?:(?:[0-9a-f]{2}\s+){4}|[0-9a-f]{8}\s+)(.+)$',line)
+  ma=_re_a64_ins.match(line)
   if ma:
-   ins=re.sub(r'\b[0-9a-f]+\s+<[^>]+>|<[^>]+>|//.*','',ma[2]).strip()
+   ins=_re_a64_strip.sub('',ma[2]).strip()
    ip=ins.split(None,1)
-   if len(ip)==2 and not re.match(r'^(?:b(?:\.[a-z]+)?|bl|cbn?z|tbn?z|adrp?)$',ip[0]) and re.search(r'\b[vqdsbh](?:[0-9]|[12][0-9]|3[01])\b',ip[1]):has_arm64_neon_fp=True
- m=re.search(r'\bsub\s+\$0x([0-9a-f]+),%rsp',line)
- if m:frames[fn]=frames.get(fn,0)+int(m[1],16)
- if re.search(r'\bpush\s',line):frames[fn]=frames.get(fn,0)+8
- if aarch64:
-  m=re.search(r'\bsub\s+sp,\s*sp,\s*#0x([0-9a-f]+)',line)
+   if len(ip)==2 and not _re_a64_branch.match(ip[0]) and _re_a64_reg.search(ip[1]):has_arm64_neon_fp=True
+ if 'sub' in line:
+  m=_re_sub.search(line)
   if m:frames[fn]=frames.get(fn,0)+int(m[1],16)
+  if aarch64:
+   m=_re_a64_sub.search(line)
+   if m:frames[fn]=frames.get(fn,0)+int(m[1],16)
+ if 'push' in line and _re_push.search(line):frames[fn]=frames.get(fn,0)+8
 if prev_was_ret:unhardened_sls_ret.add(fn)
 data_relocs=[];unresolved=[];ambiguous_targets=[]
 for sec,sym,off,addend in elf_relocs:

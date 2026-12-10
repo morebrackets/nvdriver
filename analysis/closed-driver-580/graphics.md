@@ -243,6 +243,50 @@ Method table bytes at 0x5e06128: `10 00 00 00 16 00 00 00 25 00 00 00 00 00 00 0
 
 Global buffer sizes (bundle CB, global pagepool, attribute CB, RTV CB global, priv access maps, FECS event) are returned by `NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO`; the closed handler was not located. Transcript-derived values for this board (register meaning [I]): bundle CB 0x3000 (`0x408008 = 0x80000030`), attribute CB 0x982c00 (`0x419e04 = 0x80013058`, size >> 7), pagepool word `0x408010 = 0x8007d800`. A CUDA client read total `NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_SIZE` = 0xea7000 for a compute channel [E] `cuda-compute-exact-allocation-ioctl-payloads.jsonl` line 746.
 
+#### Global buffer sizes (Graphics+d20)
+
+The handler is `_nv058191rm` (0x20800a32), which forwards to `_nv057935rm` (0x20800a33). That fills 26 {size, alignment} pairs from `_nv032909rm` [A]. Ids 0x11..0x18 go to `_nv032931rm(index 0..7)`, which skips a buffer unless `_nv041187rm(index, Graphics+160c)` admits it (without 3D only indexes 6..9), and then calls Graphics+d20 [A].
+
+| Chip (HAL index) | Graphics+d20 | Graphics+d88 (attribute CB) | Graphics+d80 (clamp) | Graphics+1158 (patch) | GPU+420 |
+|---|---|---|---|---|---|
+| GV100 (0x23) | `_nv031654rm`: 4 GFXP pool, 5 GFXP control, 6 FECS event 0x10000; else `_nv031653rm` | `_nv031652rm` | `_nv033724rm` | `_nv031649rm` | `_nv030624rm` |
+| GM107, GM108 (0x18, 0x19) | `_nv031653rm` | `_nv031651rm` | `_nv033723rm` | `_nv031648rm` = 0x1000 | `_nv030619rm`, table 0x05d7d600 |
+
+The chip HAL index comes from `_nv006052rm(architecture, implementation)`: 0x11/7 gives 0x18, 0x11/8 gives 0x19 [E]. The bindings are the binders of `tools/gpu_engine_hal_bindings.py` run with those selectors [E].
+
+`_nv031653rm` by index [A]:
+
+- 0: bundle CB = GRinfo+34 << 8, alignment 0x100.
+- 1: global page pool = GRinfo+40 << 8 (0x1000 with GPU+52fc), alignment 0x100.
+- 2: attribute CB = Graphics+d88, alignment 0x1000.
+- 3..6: status 0x1f, not present.
+- 7, 8: priv access maps = GPU+4110 (GPU+878 `_nv030768rm` = 0x80000 on all three chips, rounded up to four), alignment 0x1000.
+
+Graphics+d88 caches its result at GRinfo+8. Its TPC count is Graphics+c90 (`_nv033010rm`): GRinfo+550 once InitLocked sets GRinfo+530, before that GPU+420 id 0x14 × id 0x17.
+
+- `_nv031651rm` (Maxwell 1): `(m·GRinfo+c + n·GRinfo+18) · 0x20`, where m = n unless Graphics+15c0 raises it to GPCs × id 0x1e × id 0x1c.
+- `_nv031652rm` (GV100): the same terms with m = max(n, GPCs × id 0x1e × id 0x1c) under +15c0, and GRinfo+20 for the beta word under +15c1. It adds 0x10000 when KernelGraphics+1a8 is set and rounds up to 0x80.
+
+On GV100 this reproduces the transcript's 0x982c00 with n = 42 (the product before InitLocked) [E: `_nv031652rm` executed with GRinfo+530 clear]. After InitLocked, with 40 measured TPCs, it gives 0x952c00 [E]. The cached value therefore predates InitLocked.
+
+The GRinfo words Graphics construction leaves with chip HAL 0x18 and 0x19 [E] are identical for GM107 and GM108:
+
+- GRinfo+c = 0xff0, +14 = 0xaa0, +18 = 0x1800, +1c = 0x1000;
+- GRinfo+20, +28, +2c = 0;
+- GRinfo+34 = 0x30, +40 = 0x80;
+- Graphics+15c0 = 0.
+
+GM10x litter values: id 0x14 = 1, 0x17 = 5, 0x1c = 2, 0x1e = 3, 0x25 = 2.
+
+A stock GM107 (EVGA GTX 750 Ti, `10de:1380`) VFIO trace agrees [T]:
+
+- `0x408008 = 0x80000030`;
+- `0x405830 = 0x0aa01000`;
+- per-PPC `+0xc0/+0xf4/+0xf8` = 0x1fe0/0/0x4fb0 and 0x1540/0x2fd0/0x97b0, i.e. 5 TPCs as 3 + 2 with beta maximum 0xff0 and alpha maximum 0x1800;
+- FECS image sizes main 0x1a900, zcull 0x102c0, PM 0x1600.
+
+Implemented in `gpu/gr_global_buffers.rs`.
+
 ### 3.6 Golden context creation (lines 169469-177784)
 
 It is **not** done at PostLoad on a non-GSP build: `_kgraphicsPostSchedulingEnableHandler` returns early unless GSP client or the bug-4208224 workaround [S]. It runs on the first GR object allocation, in the allocating client's own channel: the FECS operand `0x807fdb90` is the instance block that PFIFO channel 2 is bound to immediately afterwards (`0x800010 = 0x807fdb90`) [T]. A 7.2 s BAR0-silent gap precedes it (other GPUs of the workload).
@@ -434,7 +478,7 @@ Preconditions outside this subsystem: PMC enable with GR, BAR2, FB/GMMU state, W
 
 | # | Question | How to settle |
 |---|---|---|
-| 1 | Closed handler of `NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO` and the formulas for the global buffer sizes/alignments (bundle CB, global pagepool, attribute CB, RTV global, priv access map); decomposition of the observed 0xea7000 total | find the Subdevice export entry with method id 0x20800a32 in `.rodata` (NVOC export table) and read its function; cross-check with `GRinfo` fields |
+| 1 | Decomposition of the observed 0xea7000 total. The handler and the global buffer size rules are in 3.5 "Global buffer sizes". Still open: which buffers a compute channel lists, their page sizes (the alignment `0x20801218` adds follows the page size, which for video memory depends on the physical address of each allocation), and the GV100 patch and GFXP sizes | find the Subdevice export entry with method id 0x20800a32 in `.rodata` (NVOC export table) and read its function; cross-check with `GRinfo` fields |
 | 2 | Bodies of slot +0x168 (global buffer commit, register and patch modes), +0xd48 `_nv031689rm`, +0xa48 `_nv033196rm`, +0x1148 `_nv033228rm`, +0x1008 `_nv031591rm`, +0xbb0 `_nv033574rm` | read each at [A]; the transcript 170373-170702 and 177352-177357 is the oracle |
 | 3 | `_nv033190rm` (context from golden): which header words and per-context fixups are written after the copy; patch buffer entry format | read `_nv033190rm`, `_nv033819rm`, `_nv033809rm`, `_nv031767rm`; a BAR2 capture of a second channel allocation would be the physical oracle (BAR2 `rep movsb` payloads are not in the current trace) |
 | 4 | Instance block GR fields written by `_nv040021rm`/`_nv040013rm`/`_nv019334rm` (engine WFI pointer, VEID, subcontext PDB slots) | FIFO dossier; PRAMIN/BAR2 writes around line 177785 in the full trace |

@@ -226,6 +226,59 @@ fn legacy_device_capability_tables_match_the_inline_controls() {
 }
 
 #[test]
+fn vulkan_bus_capability_list_uses_the_gpu_va_width_in_both_layouts() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let owner = root(&mut node, &who);
+    let (rc, device) = alloc(&mut node, &who, owner, CLASS_DEVICE, &device_block(owner));
+    assert_eq!(rc, 0);
+    let (rc, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(rc, 0);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let indices: [u32; 6] = [2, 0xb, 0xd, 0x32, 0xc, 0];
+    for (boot0, low, high) in [
+        (0x1200_00a1, 0x10_0000, 0),
+        (0x1400_00a1, 0x2000_0000, 0),
+        (0x1720_00a1, 0x2000_0000, 0),
+        (0x1800_00a1, 0, 0x20),
+    ] {
+        node.gpus.facts_mut(0xb300).unwrap().boot0 = boot0;
+        let mut inline = [0; 420];
+        inline[..4].copy_from_slice(&6u32.to_le_bytes());
+        for (i, index) in indices.iter().enumerate() {
+            inline[4 + 8 * i..8 + 8 * i].copy_from_slice(&index.to_le_bytes());
+        }
+        let mut entries = inline[4..52].to_vec();
+        let control = |node: &mut Node, cmd, params: &mut [u8], nested: &mut [u8]| {
+            capability_control(
+                node,
+                &mut super::channel::NoEngine,
+                &call,
+                [owner, subdevice],
+                cmd,
+                params,
+                nested,
+            )
+        };
+        assert_eq!(control(&mut node, CMD_BUS_INFO_V2, &mut inline, &mut []), 0);
+        let mut top = [0; 16];
+        top[..4].copy_from_slice(&6u32.to_le_bytes());
+        top[8..].copy_from_slice(&0x2000u64.to_le_bytes());
+        assert_eq!(control(&mut node, CMD_BUS_INFO, &mut top, &mut entries), 0);
+        assert_eq!(entries, inline[4..52]);
+        for (i, value) in [0, 5, low, high, 5, 3].into_iter().enumerate() {
+            assert_eq!(word(&inline, 8 + 8 * i), value);
+        }
+    }
+}
+
+#[test]
 fn gv100_legacy_gr_info_returns_the_requested_entries_after_engine_load() {
     let mut node = Box::new(Node::new());
     node.gpus.add(v100(0)).unwrap();
@@ -4499,8 +4552,10 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
         word(&top, 28)
     };
 
-    let setup = |boot0: u32| -> (Node, u32, u32, u32) {
-        let mut node = Node::new();
+    // Several architecture fixtures are alive together. Keep their large
+    // fixed-capacity Node tables off the default test-thread stack.
+    let setup = |boot0: u32| -> (Box<Node>, u32, u32, u32) {
+        let mut node = Box::new(Node::new());
         let mut g = v100(0);
         let mut facts = GpuFacts::new(boot0, 0x25a2_10de, 0x10de_25a2, 0xa1);
         facts.video = Some(memory::VideoRegion {
@@ -5466,9 +5521,10 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
     assert_eq!(control_info(0x0000_3d0f).unwrap().param_size, 4);
     assert_eq!(control_info(0x2080_1802).unwrap().param_size, 16);
 
-    // All 10 R620 resized controls match both 580 and 620 sizes cleanly.
+    // All R620 resized controls match both 580 and 620 sizes cleanly.
     for &(cmd, r620_sz) in &[
         (0x0073_010cu32, 20u32),
+        (0x0073_1369, 64),
         (0x2080_0102, 588),
         (0x2080_0110, 68),
         (0x2080_019f, 688),

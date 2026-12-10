@@ -26,11 +26,12 @@ endif
 NM ?= $(call nv_rs_llvm_tool,llvm-nm,nm)
 OBJCOPY ?= $(call nv_rs_llvm_tool,llvm-objcopy,objcopy)
 else
+NM ?= nm
 OBJCOPY ?= objcopy
 endif
 # Resolve rustc via rustup (including ~/.cargo/bin when non-interactive PATH omits it),
 # falling back to ~/.cargo/bin/rustc or PATH rustc. Override with RUSTC=... as before.
-RUSTC ?= $(or $(shell PATH="$(HOME)/.cargo/bin:$$PATH" rustup which rustc 2>/dev/null),$(wildcard $(HOME)/.cargo/bin/rustc),$(shell command -v rustc))
+RUSTC ?= $(or $(shell cd $(call nv_rs_shell_quote,$(ROOT)) && PATH="$(HOME)/.cargo/bin:$$PATH" rustup which rustc 2>/dev/null),$(wildcard $(HOME)/.cargo/bin/rustc),$(shell command -v rustc))
 NV_RS_ARCH ?= $(if $(ARCH),$(ARCH),$(shell uname -m))
 ifneq ($(filter arm64 aarch64,$(NV_RS_ARCH)),)
 RUST_KERNEL_TARGET := aarch64-unknown-none
@@ -116,7 +117,8 @@ endif
 # Matching580 conftest product selectors: ANY nonempty value enables a role.
 # Export passes both inherited environment and explicit `make NAME=value` as data. No CPUID/Xen detection.
 export VGX_BUILD VGX_KVM_BUILD VGX_DEVICE_VM_BUILD
-RUST_BUILD_PRODUCT_RECEIPT := $(ROOT)/target/build-product/config.json
+RUST_RECEIPT_DIR ?= $(ROOT)/target/build-product
+RUST_BUILD_PRODUCT_RECEIPT ?= $(RUST_RECEIPT_DIR)/config.json
 # GNU Make's $(shell) does not receive newly exported command-line variables.
 # Single-quote each resolved Make value, including literal quotes/dollars/newlines.
 nv_rs_shell_quote = '$(subst ','"'"',$(1))'
@@ -125,23 +127,45 @@ ifeq ($(strip $(RUST_BUILD_PRODUCT_FLAGS)),)
 $(error Cannot resolve Rust build-product configuration)
 endif
 RUST_KERNEL_FLAGS += $(RUST_BUILD_PRODUCT_FLAGS)
-RUST_CALL_PADDING_RECEIPT := $(ROOT)/target/build-product/call-padding.txt
+RUST_CALL_PADDING_RECEIPT ?= $(RUST_RECEIPT_DIR)/call-padding.txt
 RUST_CALL_PADDING_STATE := $(if $(filter 1,$(NV_RS_KERNEL_CALL_PADDING)),1:$(NV_RS_KERNEL_CALL_PADDING_BYTES),0)
 ifneq ($(strip $(shell cat $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_RECEIPT)) 2>/dev/null)),$(strip $(RUST_CALL_PADDING_STATE)))
 ifneq ($(shell mkdir -p $(call nv_rs_shell_quote,$(dir $(RUST_CALL_PADDING_RECEIPT))) && printf '%s\n' $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_STATE)) > $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_RECEIPT).tmp).$$$$ && mv -f $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_RECEIPT).tmp).$$$$ $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_RECEIPT)) && echo ok),ok)
 $(error Cannot write Rust call-padding receipt $(RUST_CALL_PADDING_RECEIPT))
 endif
 endif
-RUST_FLAGS_RECEIPT := $(ROOT)/target/build-product/rust-flags.txt
-RUST_FLAGS_STATE := $(RUST_KERNEL_FLAGS) $(RUST_KERNEL_EXTRA_FLAGS)
+RUST_FLAGS_RECEIPT ?= $(RUST_RECEIPT_DIR)/rust-flags.txt
+RUSTC_VERSION_STATE := $(shell cd $(call nv_rs_shell_quote,$(ROOT)) && $(call nv_rs_shell_quote,$(RUSTC)) -vV 2>/dev/null | tr '\n' ' ')
+RUST_FLAGS_STATE := $(RUSTC_VERSION_STATE) $(RUST_KERNEL_FLAGS) $(RUST_KERNEL_EXTRA_FLAGS)
 ifneq ($(shell printf '%s\n' $(call nv_rs_shell_quote,$(RUST_FLAGS_STATE)) | cmp -s - $(call nv_rs_shell_quote,$(RUST_FLAGS_RECEIPT)) 2>/dev/null && echo ok || (mkdir -p $(call nv_rs_shell_quote,$(dir $(RUST_FLAGS_RECEIPT))) && printf '%s\n' $(call nv_rs_shell_quote,$(RUST_FLAGS_STATE)) > $(call nv_rs_shell_quote,$(RUST_FLAGS_RECEIPT).tmp).$$$$ && mv -f $(call nv_rs_shell_quote,$(RUST_FLAGS_RECEIPT).tmp).$$$$ $(call nv_rs_shell_quote,$(RUST_FLAGS_RECEIPT)) && echo ok)),ok)
 $(error Cannot write Rust flags receipt $(RUST_FLAGS_RECEIPT))
 endif
+RUST_BINUTILS_RECEIPT ?= $(RUST_RECEIPT_DIR)/binutils.txt
+RUST_BINUTILS_STATE := $(shell for tool in $(call nv_rs_shell_quote,$(AR)) $(call nv_rs_shell_quote,$(NM)) $(call nv_rs_shell_quote,$(LD)) $(call nv_rs_shell_quote,$(OBJCOPY)); do p=$$(command -v "$$tool" 2>/dev/null || printf '%s' "$$tool"); v=$$("$$tool" --version 2>&1 | head -n 1); printf '%s=%s|%s;' "$$tool" "$$p" "$$v"; done)
+ifneq ($(shell printf '%s\n' $(call nv_rs_shell_quote,$(RUST_BINUTILS_STATE)) | cmp -s - $(call nv_rs_shell_quote,$(RUST_BINUTILS_RECEIPT)) 2>/dev/null && echo ok || (mkdir -p $(call nv_rs_shell_quote,$(dir $(RUST_BINUTILS_RECEIPT))) && printf '%s\n' $(call nv_rs_shell_quote,$(RUST_BINUTILS_STATE)) > $(call nv_rs_shell_quote,$(RUST_BINUTILS_RECEIPT).tmp).$$$$ && mv -f $(call nv_rs_shell_quote,$(RUST_BINUTILS_RECEIPT).tmp).$$$$ $(call nv_rs_shell_quote,$(RUST_BINUTILS_RECEIPT)) && echo ok)),ok)
+$(error Cannot write Rust binutils receipt $(RUST_BINUTILS_RECEIPT))
+endif
+# Per-configuration content keys isolate shared rlibs and audit intermediates
+# so overlapping builds with different flags or binutils cannot overwrite or
+# reuse each other's outputs.
+RUST_CONFIG_KEY := $(shell printf '%s\n%s\n%s\n' $(call nv_rs_shell_quote,$(RUST_BUILD_PRODUCT_FLAGS)) $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_STATE)) $(call nv_rs_shell_quote,$(RUST_FLAGS_STATE)) | sha256sum | cut -c1-16)
+RUST_BINUTILS_KEY := $(shell printf '%s\n' $(call nv_rs_shell_quote,$(RUST_BINUTILS_STATE)) | sha256sum | cut -c1-16)
+ifeq ($(strip $(RUST_CONFIG_KEY)),)
+$(error Cannot compute RUST_CONFIG_KEY)
+endif
+ifeq ($(strip $(RUST_BINUTILS_KEY)),)
+$(error Cannot compute RUST_BINUTILS_KEY)
+endif
+RUST_KERNEL_RLIB_DIR := $(ROOT)/target/kernel-rlib/$(RUST_CONFIG_KEY)
 # Explicit absolute targets work before OUT is assigned by src/nvidia/Makefile.
 # EXTRA_PREREQS preserves the original first prerequisite used by rustc $<.
 # Changed receipts invalidate every Rust artifact using the selected configuration and compiler flags.
+ifeq ($(RUST_RECEIPT_DIR),$(ROOT)/target/build-product)
 NV_RS_PRIOR_DEFAULT_GOAL := $(.DEFAULT_GOAL)
 $(ROOT)/kernel-open/nvidia/libnv_rs_abi.rlib \
 $(ROOT)/kernel-open/nvidia/libnv_rs_core.rlib \
 $(ROOT)/kernel-open/nvidia/libnv_rs_kernel.a: .EXTRA_PREREQS := $(RUST_BUILD_PRODUCT_RECEIPT) $(RUST_CALL_PADDING_RECEIPT) $(RUST_FLAGS_RECEIPT)
+$(ROOT)/kernel-open/nvidia/libnv_rs_kernel.kernel.a \
+$(ROOT)/kernel-open/nvidia/nv-rust.o_binary: .EXTRA_PREREQS := $(RUST_BINUTILS_RECEIPT)
 .DEFAULT_GOAL := $(NV_RS_PRIOR_DEFAULT_GOAL)
+endif

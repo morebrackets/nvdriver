@@ -52,9 +52,39 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
                 values = {"driver_version": version, "gsp_abi": abi}
                 if route is not None:
                     values["ga10x_gsp"] = route
+                # A 580.178.04 GSP-RM image is installed, so the host's firmware does not matter.
                 with mock.patch.object(live, "_read_optional_text",
-                                       side_effect=lambda path, default: values.get(path.name, default)):
-                    self.assertEqual(live.expected_default_version(), expected)
+                                       side_effect=lambda path, default: values.get(path.name, default)), \
+                        mock.patch.object(live, "_gsp_firmware_installed", return_value=True):
+                    self.assertEqual(live.expected_default_versions(), (expected,))
+
+    def test_live_control_expected_version_follows_installed_gsp_firmware(self):
+        live = _load("live_control_test", "tools/live_control_test.py")
+        # (580.178.04 installed, 580.196.07 installed) -> versions driver_version=auto may answer
+        # with ga10x_gsp on; None means only images of unknown loader support are present.
+        for has_178, has_196, expected in (
+            (True, True, (b"580.178.04",)),
+            (True, None, (b"580.178.04",)),
+            (False, True, (b"580.196.07",)),
+            (False, False, (b"580.178.04",)),
+            (False, None, (b"580.196.07", b"580.178.04")),
+            (None, True, (b"580.196.07", b"580.178.04")),
+            (None, False, (b"580.178.04",)),
+            (None, None, (b"580.196.07", b"580.178.04")),
+        ):
+            with self.subTest(has_178=has_178, has_196=has_196):
+                values = {"driver_version": "auto", "gsp_abi": "620", "ga10x_gsp": "Y"}
+                installed = {"580.178.04": has_178, "580.196.07": has_196}
+                with mock.patch.object(live, "_read_optional_text",
+                                       side_effect=lambda path, default: values.get(path.name, default)), \
+                        mock.patch.object(live, "_gsp_firmware_installed", side_effect=installed.get):
+                    self.assertEqual(live.expected_default_versions(), expected)
+        # With the GA10x GSP route off, installed firmware is not consulted.
+        values = {"driver_version": "auto", "gsp_abi": "620", "ga10x_gsp": "N"}
+        with mock.patch.object(live, "_read_optional_text",
+                               side_effect=lambda path, default: values.get(path.name, default)), \
+                mock.patch.object(live, "_gsp_firmware_installed", side_effect=AssertionError):
+            self.assertEqual(live.expected_default_versions(), (b"620.73.04",))
 
     def test_live_control_closes_first_fd_when_second_open_fails(self):
         live = _load("live_control_test", "tools/live_control_test.py")

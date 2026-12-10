@@ -27,6 +27,7 @@ use crate::le::idx::{self, u32 as rd32};
 use crate::rmapi::status;
 
 pub const CMD_DISP_SYSTEM_GET_ACTIVE: u32 = 0x0073_010c;
+pub const CMD_DISP_DP_GET_CAPS: u32 = 0x0073_1369;
 pub const CMD_GPU_GET_INFO_V2: u32 = 0x2080_0102;
 pub const CMD_GPU_GET_NAME_STRING: u32 = 0x2080_0110;
 pub const CMD_GPU_QUERY_ECC_STATUS: u32 = 0x2080_012f;
@@ -40,6 +41,18 @@ pub const CMD_BINARY_API_108: u32 = 0x2081_0108;
 
 pub const SIZE_580_DISP_GET_ACTIVE: usize = 16;
 pub const SIZE_620_DISP_GET_ACTIVE: usize = 20;
+
+/// `NV0073_CTRL_CMD_DP_GET_CAPS_PARAMS` (`ctrl0073dp.h:1725-1745`):
+/// 580 is 60 B (`+0x00..+0x1f` common prefix, `+0x1f` `bIsDpTunnelingHwBugWarEnabled`,
+/// `+0x20..+0x3c` 28-byte `DSC`); 620 is 64 B (inserts `bPollingEnabledForDpMstDetection`
+/// at `+0x1f`, shifts `bIsDpTunnelingHwBugWarEnabled` to `+0x20`, adds
+/// `bIsInternalDpTunnelingSupported` at `+0x21` + 2 B pad, shifting `DSC` to `+0x24..+0x40`).
+pub const SIZE_580_DISP_DP_GET_CAPS: usize = 60;
+pub const SIZE_620_DISP_DP_GET_CAPS: usize = 64;
+const DP_GET_CAPS_COMMON_PREFIX: usize = 0x1f;
+const DP_GET_CAPS_DSC_OFF_580: usize = 0x20;
+const DP_GET_CAPS_DSC_OFF_620: usize = 0x24;
+const DP_GET_CAPS_DSC_BYTES: usize = 28;
 
 pub const SIZE_580_GPU_GET_INFO_V2: usize = 564;
 pub const SIZE_620_GPU_GET_INFO_V2: usize = 588;
@@ -257,6 +270,7 @@ pub const SIZE_580_GR_INFO_V2: usize = 488;
 pub const fn target_580_size(cmd: u32, params_len: usize) -> Option<usize> {
     match (cmd, params_len) {
         (CMD_DISP_SYSTEM_GET_ACTIVE, SIZE_620_DISP_GET_ACTIVE) => Some(SIZE_580_DISP_GET_ACTIVE),
+        (CMD_DISP_DP_GET_CAPS, SIZE_620_DISP_DP_GET_CAPS) => Some(SIZE_580_DISP_DP_GET_CAPS),
         (CMD_GPU_GET_INFO_V2, SIZE_620_GPU_GET_INFO_V2) => Some(SIZE_580_GPU_GET_INFO_V2),
         (CMD_GPU_GET_NAME_STRING, SIZE_620_GPU_GET_NAME) => Some(SIZE_580_GPU_GET_NAME),
         (CMD_GPU_QUERY_ECC_STATUS, SIZE_620_GPU_ECC_STATUS | SIZE_595_GPU_ECC_STATUS) => {
@@ -326,6 +340,14 @@ pub fn encode_single_req(cmd: u32, r620_in: &[u8], v580_out: &mut [u8]) -> Resul
                 && v580_out.len() == SIZE_580_DISP_GET_ACTIVE =>
         {
             copy(v580_out, &r620_in[..SIZE_580_DISP_GET_ACTIVE]);
+            Ok(())
+        }
+        CMD_DISP_DP_GET_CAPS
+            if r620_in.len() == SIZE_620_DISP_DP_GET_CAPS
+                && v580_out.len() == SIZE_580_DISP_DP_GET_CAPS =>
+        {
+            // Input fields `subDeviceInstance` (+0x00) and `sorIndex` (+0x04) keep their offsets.
+            copy(&mut v580_out[..8], &r620_in[..8]);
             Ok(())
         }
         CMD_GPU_GET_NAME_STRING
@@ -436,6 +458,26 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
             copy(&mut r620_out[..SIZE_580_DISP_GET_ACTIVE], v580_in);
             // Trailing `staleSorIndex` (+16..+20) does not exist in 580; clear it.
             zero(&mut r620_out[SIZE_580_DISP_GET_ACTIVE..SIZE_620_DISP_GET_ACTIVE]);
+            Ok(())
+        }
+        CMD_DISP_DP_GET_CAPS
+            if v580_in.len() == SIZE_580_DISP_DP_GET_CAPS
+                && r620_out.len() == SIZE_620_DISP_DP_GET_CAPS =>
+        {
+            zero(r620_out);
+            copy(
+                &mut r620_out[..DP_GET_CAPS_COMMON_PREFIX],
+                &v580_in[..DP_GET_CAPS_COMMON_PREFIX],
+            );
+            // +0x1f (`bPollingEnabledForDpMstDetection`) and +0x21..+0x23
+            // (`bIsInternalDpTunnelingSupported` + 2 B pad) are new in 620 and stay zeroed.
+            // `bIsDpTunnelingHwBugWarEnabled` shifts from +0x1f (580) to +0x20 (620).
+            copy(&mut r620_out[0x20..0x21], &v580_in[0x1f..0x20]);
+            copy(
+                &mut r620_out
+                    [DP_GET_CAPS_DSC_OFF_620..DP_GET_CAPS_DSC_OFF_620 + DP_GET_CAPS_DSC_BYTES],
+                &v580_in[DP_GET_CAPS_DSC_OFF_580..DP_GET_CAPS_DSC_OFF_580 + DP_GET_CAPS_DSC_BYTES],
+            );
             Ok(())
         }
         CMD_GPU_GET_NAME_STRING
@@ -1029,6 +1071,8 @@ mod tests {
     fn target_size_matches_only_r620_resized_controls() {
         assert_eq!(target_580_size(CMD_DISP_SYSTEM_GET_ACTIVE, 20), Some(16));
         assert_eq!(target_580_size(CMD_DISP_SYSTEM_GET_ACTIVE, 16), None);
+        assert_eq!(target_580_size(CMD_DISP_DP_GET_CAPS, 64), Some(60));
+        assert_eq!(target_580_size(CMD_DISP_DP_GET_CAPS, 60), None);
         assert_eq!(target_580_size(CMD_GPU_GET_INFO_V2, 588), Some(564));
         assert_eq!(target_580_size(CMD_GPU_GET_INFO_V2, 564), None);
         assert_eq!(target_580_size(CMD_GPU_GET_NAME_STRING, 68), Some(132));
@@ -1088,6 +1132,48 @@ mod tests {
         decode_single_reply(CMD_DISP_SYSTEM_GET_ACTIVE, &v580, &mut r620).unwrap();
         assert_eq!(idx::u32(&r620, 12), 0x400);
         assert_eq!(idx::u32(&r620, 16), 0);
+    }
+
+    #[test]
+    fn disp_dp_get_caps_roundtrip_shifts_tunneling_and_dsc() {
+        let mut r620 = [0xeeu8; SIZE_620_DISP_DP_GET_CAPS];
+        wr32(&mut r620, 0x00, 0);
+        wr32(&mut r620, 0x04, 2); // sorIndex
+
+        let mut v580 = [0xaa_u8; SIZE_580_DISP_DP_GET_CAPS];
+        encode_single_req(CMD_DISP_DP_GET_CAPS, &r620, &mut v580).unwrap();
+        assert_eq!(idx::u32(&v580, 0x00), 0);
+        assert_eq!(idx::u32(&v580, 0x04), 2);
+        assert!(v580[8..].iter().all(|&b| b == 0));
+
+        // Populate 580 reply: HBR3 (4), DP 1.4 (0x3), UHBR mask 0, bools through +0x1f, DSC (+0x20..+0x3c).
+        wr32(&mut v580, 0x08, 4);
+        wr32(&mut v580, 0x0c, 0x3);
+        wr32(&mut v580, 0x10, 0x0);
+        v580[0x14] = 1; // bIsMultistreamSupported
+        v580[0x19] = 1; // bFECSupported
+        v580[0x1e] = 1; // bAvoidHBR3
+        v580[0x1f] = 1; // bIsDpTunnelingHwBugWarEnabled -> shifts to +0x20 in 620
+        v580[0x20] = 1; // DSC.bDscSupported -> shifts to +0x24 in 620
+        wr32(&mut v580, 0x24, 0x0f); // DSC.encoderColorFormatMask -> +0x28
+        wr32(&mut v580, 0x38, 12); // DSC.lineBufferBitDepth -> +0x3c
+
+        decode_single_reply(CMD_DISP_DP_GET_CAPS, &v580, &mut r620).unwrap();
+        assert_eq!(idx::u32(&r620, 0x00), 0);
+        assert_eq!(idx::u32(&r620, 0x04), 2);
+        assert_eq!(idx::u32(&r620, 0x08), 4);
+        assert_eq!(idx::u32(&r620, 0x0c), 0x3);
+        assert_eq!(idx::u32(&r620, 0x10), 0x0);
+        assert_eq!(r620[0x14], 1);
+        assert_eq!(r620[0x19], 1);
+        assert_eq!(r620[0x1e], 1);
+        assert_eq!(r620[0x1f], 0); // bPollingEnabledForDpMstDetection (new in 620)
+        assert_eq!(r620[0x20], 1); // bIsDpTunnelingHwBugWarEnabled
+        assert_eq!(r620[0x21], 0); // bIsInternalDpTunnelingSupported (new in 620)
+        assert_eq!(&r620[0x22..0x24], &[0, 0]); // pad before DSC
+        assert_eq!(r620[0x24], 1); // DSC.bDscSupported
+        assert_eq!(idx::u32(&r620, 0x28), 0x0f); // DSC.encoderColorFormatMask
+        assert_eq!(idx::u32(&r620, 0x3c), 12); // DSC.lineBufferBitDepth
     }
 
     #[test]

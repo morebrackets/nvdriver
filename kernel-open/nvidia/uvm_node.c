@@ -19,6 +19,7 @@
 #ifdef CONFIG_COMPAT
 #include <linux/compat.h>
 #endif
+#include "gpu_bridge.h"
 #include "gpu_owner.h"
 #include "dmabuf_p2p.h"
 #include "rmapi_node.h"
@@ -47,7 +48,8 @@ extern int nv_rs_uvm_file_mmap(void *file, void *vma, u64 start, u64 end,
 extern void nv_rs_uvm_file_vma_closed(void *file, u64 start);
 extern void nv_rs_uvm_file_release(void *file);
 extern void nv_rs_uvm_node_cleanup(void);
-extern void nv_rs_uvm_drain_deferred_frees(void);
+extern void nv_rs_uvm_retire_gpu_page_trees(struct device *dev);
+extern bool nv_rs_uvm_drain_deferred_frees(void);
 extern u32 nv_rs_uvm_service_replayable_faults(u32 *pages_mapped_out, u32 *replays_out,
                                                u32 *cancelled_gpu_id_out,
                                                u64 *cancelled_inst_ptr_out,
@@ -64,14 +66,26 @@ void nv_rs_rmapi_node_lock(void);
 int nv_rs_rmapi_node_trylock(void);
 void nv_rs_rmapi_node_unlock(void);
 
+bool nv_rs_uvm_drain_deferred_work(void);
+extern void nv_rs_uvm_queue_backing_reclaim(bool retry);
+
+bool nv_rs_uvm_drain_deferred_work(void)
+{
+    bool pending;
+
+    nv_rs_rmapi_node_lock();
+    mutex_lock(&nv_rs_uvm_lock);
+    pending = nv_rs_uvm_drain_deferred_frees();
+    mutex_unlock(&nv_rs_uvm_lock);
+    nv_rs_rmapi_node_unlock();
+    return pending;
+}
+
 static void nv_rs_uvm_drain_work_fn(struct work_struct *work)
 {
     (void)work;
-    nv_rs_rmapi_node_lock();
-    mutex_lock(&nv_rs_uvm_lock);
-    nv_rs_uvm_drain_deferred_frees();
-    mutex_unlock(&nv_rs_uvm_lock);
-    nv_rs_rmapi_node_unlock();
+    if (nv_rs_uvm_drain_deferred_work())
+        nv_rs_uvm_queue_backing_reclaim(true);
 }
 
 static DECLARE_WORK(nv_rs_uvm_drain_work, nv_rs_uvm_drain_work_fn);
@@ -416,6 +430,14 @@ void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
         put_page(rec.page);
         put_device(rec.dev);
     }
+}
+
+void nv_rs_uvm_retire_pci_dma(struct device *dev)
+{
+    mutex_lock(&nv_rs_uvm_lock);
+    nv_rs_uvm_retire_gpu_page_trees(dev);
+    nv_rs_uvm_unmap_gpu_dev(dev);
+    mutex_unlock(&nv_rs_uvm_lock);
 }
 
 void nv_rs_uvm_write32(void *cpu_ptr, u32 offset, u32 val)
@@ -812,11 +834,13 @@ void nv_rs_uvm_node_exit(void)
     nv_rs_uvm_fault_poll_stop();
     misc_deregister(&nv_rs_uvm_device);
     cancel_work_sync(&nv_rs_uvm_drain_work);
+    nv_rs_rm_api_lock();
     nv_rs_rmapi_node_lock();
     mutex_lock(&nv_rs_uvm_lock);
     nv_rs_uvm_node_cleanup();
     mutex_unlock(&nv_rs_uvm_lock);
     nv_rs_rmapi_node_unlock();
+    nv_rs_rm_api_unlock();
     cancel_work_sync(&nv_rs_uvm_drain_work);
     nv_rs_uvm_drain_cpu_dma_ht();
 }

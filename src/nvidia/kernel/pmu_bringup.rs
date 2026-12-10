@@ -48,6 +48,7 @@
 //! "command failed" path); PMU PostUnload is not run.
 use crate::{
     acr_bringup::{self, AcrIo, Placed, Prepared, WhileLoaded},
+    bar1_bringup::{RuntimeHoldError, RuntimeRetirement},
     device_software,
     dma::LinuxDma,
     fifo_bringup::Between,
@@ -1615,6 +1616,7 @@ pub(crate) struct Level<'a> {
     pub(crate) acr: Option<Result<(), i32>>,
     /// This level's own result; `None` when the ACR level did not call it.
     pub(crate) result: Option<Result<(), i32>>,
+    pub(crate) runtime_retirement: Option<RuntimeRetirement>,
     /// Graphics+15ab, once the level read it.
     pub(crate) skip_reset: Option<bool>,
     /// The Graphics level completed its StateUnload after a Falcon start.
@@ -1635,6 +1637,7 @@ impl Between for Level<'_> {
             fixed: None,
             storage: None,
             result: None,
+            runtime_retirement: None,
             falcons_started: false,
         };
         self.acr = Some(acr_bringup::run(
@@ -1648,6 +1651,7 @@ impl Between for Level<'_> {
             Some(&mut inner),
         ));
         self.result = inner.result;
+        self.runtime_retirement = inner.runtime_retirement;
         self.falcons_started = inner.falcons_started;
         self.skip_reset = inner
             .fixed
@@ -1696,6 +1700,7 @@ struct Inner<'a> {
     /// Storage of the `Persist`.
     storage: Option<Storage>,
     result: Option<Result<(), i32>>,
+    runtime_retirement: Option<RuntimeRetirement>,
     falcons_started: bool,
 }
 
@@ -1865,6 +1870,7 @@ impl WhileLoaded for Inner<'_> {
         let mut steps = 0;
         let graphics;
         let unloaded;
+        let runtime_hold;
         {
             let mut parts = Parts {
                 notes: Notes(notes.0),
@@ -1891,6 +1897,7 @@ impl WhileLoaded for Inner<'_> {
                 nvdec_wpr_addr,
                 steps,
                 ran: false,
+                runtime_result: Ok(()),
             };
             // Without the fills the PMU has no memory to start in: the
             // Graphics level still runs, as level 7 does.
@@ -1898,6 +1905,7 @@ impl WhileLoaded for Inner<'_> {
             level.while_loaded = Some(&mut start);
             graphics = gr_bringup::run(&mut level, registers, io.records);
             steps = start.steps;
+            runtime_hold = start.runtime_result;
             self.falcons_started = start.ran;
             notes.note(
                 NOTE_GRAPHICS,
@@ -1968,13 +1976,90 @@ impl WhileLoaded for Inner<'_> {
         }
         notes.note(NOTE_STEPS, steps);
         notes.registers(io.registers, &AFTER_UNLOAD, NOTE_AFTER_UNLOAD);
-        self.result = Some(if steps == STEPS_ALL {
-            notes.note(NOTE_STAGE, STAGE_COMPLETED);
-            Ok(())
-        } else {
-            notes.note(NOTE_STAGE, STAGE_FAILED);
-            Err(-5)
-        });
+        let (result, retirement) = level_status(steps, runtime_hold);
+        self.result = Some(result);
+        self.runtime_retirement = retirement;
+        notes.note(NOTE_STAGE, if result.is_ok() { STAGE_COMPLETED } else { STAGE_FAILED });
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn apply_gv100_ce_pce2lce_setup<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    topo: &nv_rs_core::gpu::nvlink_gv100::Gv100PceLceTopoEntry,
+    runtime_result: &mut Result<(), RuntimeHoldError>,
+    delay_us: D,
+) -> bool {
+    if nv_rs_core::gpu::nvlink_gv100::reset_and_configure_gv100_ce_pce2lce(regs, topo, delay_us)
+        .is_err()
+    {
+        *runtime_result = Err(RuntimeHoldError::Startup(-5));
+        false
+    } else {
+        true
+    }
+}
+
+fn level_status(
+    steps: u32,
+    runtime_hold: Result<(), RuntimeHoldError>,
+) -> (Result<(), i32>, Option<RuntimeRetirement>) {
+    match runtime_hold {
+        Err(RuntimeHoldError::Startup(error)) => (Err(error), None),
+        Err(RuntimeHoldError::Retirement(retirement)) => (retirement.startup.and(Err(retirement.error)), Some(retirement)),
+        Ok(()) if steps == STEPS_ALL => (Ok(()), None),
+        Ok(()) => (Err(-5), None),
+    }
+}
+
+#[cfg(test)]
+mod retirement_tests {
+    use super::{RuntimeHoldError, RuntimeRetirement, STEPS_ALL, level_status};
+    use crate::adapter_start::bar1_diagnostic_status;
+
+    #[test]
+    fn runtime_retirement_failure_blocks_bar1_after_graphics_success() {
+        assert!(matches!(level_status(STEPS_ALL, Ok(())), (Ok(()), None)));
+        let error = -16;
+        for (startup, expected) in [(Ok(()), Err(-16)), (Err(-19), Err(-19))] {
+            let runtime_hold = Err(RuntimeHoldError::Retirement(RuntimeRetirement { startup, error, slot: 0 }));
+            let (result, runtime_retirement) = level_status(STEPS_ALL, runtime_hold);
+
+            assert_eq!(result, expected);
+            assert_eq!(runtime_retirement.unwrap().error, error);
+            assert_eq!(bar1_diagnostic_status(Ok(()), Err(runtime_retirement.unwrap().error)), Err(error));
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn ce_pce2lce_failure_records_runtime_startup_error() {
+        use nv_rs_abi::NvStatus;
+        use nv_rs_core::gpu::nvlink_gv100::GV100_PCE2LCE_TOPOLOGY_TABLE;
+        use nv_rs_core::gpu::registers::RegisterIo;
+
+        struct FailingRegs;
+        impl RegisterIo for FailingRegs {
+            fn read32(&mut self, _offset: u32) -> Result<u32, NvStatus> {
+                Err(NvStatus::INVALID_ARGUMENT)
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+                Err(NvStatus::INVALID_ARGUMENT)
+            }
+        }
+
+        let mut runtime_result = Ok(());
+        assert!(matches!(level_status(STEPS_ALL, runtime_result), (Ok(()), None)));
+        let mut regs = FailingRegs;
+        let ce_ready = super::apply_gv100_ce_pce2lce_setup(
+            &mut regs,
+            &GV100_PCE2LCE_TOPOLOGY_TABLE[4],
+            &mut runtime_result,
+            |_| {},
+        );
+        assert!(!ce_ready);
+        assert!(matches!(runtime_result, Err(RuntimeHoldError::Startup(-5))));
+        assert!(matches!(level_status(STEPS_ALL, runtime_result), (Err(-5), None)));
     }
 }
 
@@ -2065,6 +2150,7 @@ struct Start<'a, 'b> {
     steps: u32,
     /// A Falcon start was attempted.
     ran: bool,
+    runtime_result: Result<(), RuntimeHoldError>,
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -3687,13 +3773,12 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     // Hold the CEs in reset if the map changes: a GPU handed over
                                     // warm from stock nvidia.ko has PCE 8 unassigned, and it only
                                     // joins LCE 3 if bonded while its CE is in reset (#134).
-                                    if nv_rs_core::gpu::nvlink_gv100::reset_and_configure_gv100_ce_pce2lce(
+                                    if !apply_gv100_ce_pce2lce_setup(
                                         io.registers,
                                         topo,
+                                        &mut self.runtime_result,
                                         |us| unsafe { nv_rs_os_busy_us(us) },
-                                    )
-                                    .is_err()
-                                    {
+                                    ) {
                                         // Do not enter runtime hold with CE0..CE8 left disabled;
                                         // fall through to normal teardown so clocks/SEC2 unwind.
                                         ce_ready = false;
@@ -3729,7 +3814,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                             .notes
                                             .note(0x504d_0088, u32::from(pmu_stack.loaded_mask));
                                     }
-                                    crate::bar1_bringup::run_runtime_hold(
+                                    self.runtime_result = crate::bar1_bringup::run_runtime_hold(
                                         io.registers,
                                         plan,
                                         computed,

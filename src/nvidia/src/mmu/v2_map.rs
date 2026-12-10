@@ -3948,20 +3948,34 @@ mod tests {
                     bitmaps: std::collections::BTreeMap::new(),
                 }
             }
-            fn assert_bitmap_matches(&self, base: u64) {
+            fn assert_bitmap_slot_matches(&self, base: u64, idx: usize) {
                 let Some(&(cnt, bits)) = self.bitmaps.get(&base) else {
                     return;
                 };
+                if idx >= usize::from(cnt) {
+                    return;
+                }
+                let phys = base + (idx as u64) * 8;
+                let lo = u64::from(*self.inner.vram.get(&phys).unwrap_or(&0));
+                let hi = u64::from(*self.inner.vram.get(&(phys + 4)).unwrap_or(&0));
+                let actual_nz = (lo | (hi << 32)) != 0;
+                let bm_nz = ((bits[idx >> 6] >> (idx & 63)) & 1) != 0;
+                assert_eq!(
+                    bm_nz, actual_nz,
+                    "bitmap mismatch at base={base:#x} idx={idx} phys={phys:#x}"
+                );
+            }
+            fn assert_bitmap_matches(&self, base: u64) {
+                let Some(&(cnt, _)) = self.bitmaps.get(&base) else {
+                    return;
+                };
                 for idx in 0..usize::from(cnt) {
-                    let phys = base + (idx as u64) * 8;
-                    let lo = u64::from(*self.inner.vram.get(&phys).unwrap_or(&0));
-                    let hi = u64::from(*self.inner.vram.get(&(phys + 4)).unwrap_or(&0));
-                    let actual_nz = (lo | (hi << 32)) != 0;
-                    let bm_nz = ((bits[idx >> 6] >> (idx & 63)) & 1) != 0;
-                    assert_eq!(
-                        bm_nz, actual_nz,
-                        "bitmap mismatch at base={base:#x} idx={idx} phys={phys:#x}"
-                    );
+                    self.assert_bitmap_slot_matches(base, idx);
+                }
+            }
+            fn assert_all_bitmaps_match(&self) {
+                for &base in self.bitmaps.keys() {
+                    self.assert_bitmap_matches(base);
                 }
             }
         }
@@ -3972,38 +3986,45 @@ mod tests {
             fn write32(&mut self, phys: u64, val: u32) {
                 self.inner.write32(phys, val);
                 let base = phys & !0xfff;
+                let idx = ((phys & 0xfff) >> 3) as usize;
+                let mut check_slot = false;
                 if let Some((cnt, bits)) = self.bitmaps.get_mut(&base) {
-                    let idx = ((phys & 0xfff) >> 3) as usize;
                     if idx < usize::from(*cnt) {
                         if val != 0 {
                             bits[idx >> 6] |= 1u64 << (idx & 63);
+                            check_slot = true;
                         } else {
                             self.bitmaps.remove(&base);
                         }
                     }
+                }
+                if check_slot {
+                    self.assert_bitmap_slot_matches(base, idx);
                 }
             }
             fn try_write64(&mut self, phys: u64, val: u64) -> Result<(), NvStatus> {
                 self.inner.write32(phys, val as u32);
                 self.inner.write32(phys + 4, (val >> 32) as u32);
                 let base = phys & !0xfff;
-                if let Some((cnt, bits)) = self.bitmaps.get_mut(&base) {
-                    let off = phys & 0xfff;
-                    if (off & 7) != 0 {
-                        self.bitmaps.remove(&base);
-                    } else {
-                        let idx = (off >> 3) as usize;
-                        if idx < usize::from(*cnt) {
-                            let mask = 1u64 << (idx & 63);
-                            if val != 0 {
-                                bits[idx >> 6] |= mask;
-                            } else {
-                                bits[idx >> 6] &= !mask;
-                            }
+                let off = phys & 0xfff;
+                let idx = (off >> 3) as usize;
+                if (off & 7) != 0 {
+                    self.bitmaps.remove(&base);
+                    let hi_base = (phys + 4) & !0xfff;
+                    if hi_base != base {
+                        self.bitmaps.remove(&hi_base);
+                    }
+                } else if let Some((cnt, bits)) = self.bitmaps.get_mut(&base) {
+                    if idx < usize::from(*cnt) {
+                        let mask = 1u64 << (idx & 63);
+                        if val != 0 {
+                            bits[idx >> 6] |= mask;
+                        } else {
+                            bits[idx >> 6] &= !mask;
                         }
                     }
                 }
-                self.assert_bitmap_matches(base);
+                self.assert_bitmap_slot_matches(base, idx);
                 Ok(())
             }
             fn zero(&mut self, phys: u64, bytes: u64) {
@@ -4048,11 +4069,11 @@ mod tests {
             }
             fn pt_entry_known_zero(&self, phys: u64) -> bool {
                 let base = phys & !0xfff;
-                self.assert_bitmap_matches(base);
+                let idx = ((phys & 0xfff) >> 3) as usize;
+                self.assert_bitmap_slot_matches(base, idx);
                 let Some(&(cnt, bits)) = self.bitmaps.get(&base) else {
                     return false;
                 };
-                let idx = ((phys & 0xfff) >> 3) as usize;
                 idx < usize::from(cnt) && ((bits[idx >> 6] >> (idx & 63)) & 1) == 0
             }
             fn alloc_vram(&mut self, bytes: u64, align: u64) -> Option<u64> {
@@ -4061,6 +4082,7 @@ mod tests {
             fn free_vram(&mut self, phys: u64, bytes: u64) {
                 let mut b = phys & !0xfff;
                 while b < phys + bytes {
+                    self.assert_bitmap_matches(b);
                     self.bitmaps.remove(&b);
                     b += 0x1000;
                 }
@@ -4147,6 +4169,7 @@ mod tests {
             map_sysmem_range(&mut host, pde3, va, 0, 21, KIND_GENERIC_MEMORY, false, true),
             NvStatus::OK
         );
+        host.assert_all_bitmaps_match();
         for k in 0..21u64 {
             let (pte, sz) = host
                 .inner
@@ -4211,6 +4234,7 @@ mod tests {
             unmap_range(&mut host, pde3, base_va + 3 * PAGE_4K, PAGE_4K * 2),
             NvStatus::OK
         );
+        host.assert_all_bitmaps_match();
         expected[3] = None;
         expected[4] = None;
         for (i, exp) in expected.iter().enumerate() {
@@ -4302,6 +4326,7 @@ mod tests {
                     expected[p_start + i] = None;
                 }
             }
+            host.assert_all_bitmaps_match();
             for (i, exp) in expected.iter().enumerate() {
                 let va_i = base_va + (i as u64) * PAGE_4K;
                 let got = host.inner.translate(pde3, va_i).map(|(pte, sz)| {
@@ -4316,6 +4341,7 @@ mod tests {
             unmap_range(&mut host, pde3, base_va, (win_pages as u64) * PAGE_4K),
             NvStatus::OK
         );
+        host.assert_all_bitmaps_match();
     }
 
     #[test]

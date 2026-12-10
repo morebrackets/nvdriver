@@ -106,11 +106,14 @@ def resolve_kernel_dep_closure(krel: str, project_ko_paths: list[Path]) -> list[
     return ordered
 
 
+def guest_console_text(serial: str) -> str:
+    # printk can insert a full timestamped line into a userspace write to ttyS0.
+    return re.sub(r"\[ *[0-9]+\.[0-9]+\] [^\n]*\n", "", serial)
+
+
 def validate_desktop_serial(serial: str) -> list[str]:
     errors = []
-    # On a shared ttyS0, printk can insert a full timestamped line in the
-    # middle of a guest marker. Keep the raw stream for diagnostics as well.
-    guest_text = re.sub(r"\[ *[0-9]+\.[0-9]+\] [^\n]*\n", "", serial)
+    guest_text = guest_console_text(serial)
     for marker in (
         "NV_RS_DESKTOP_VM_START",
         "NV_RS_DESKTOP_MODULES_LOADED",
@@ -301,7 +304,7 @@ def read_smoke_result(
     serial: str, errors: list[str], expected_heads: int | None = None,
 ) -> dict | None:
     prefix = "NV_RS_DESKTOP_JSON "
-    lines = (line.strip() for line in serial.splitlines())
+    lines = (line.strip() for line in guest_console_text(serial).splitlines())
     payloads = [line[len(prefix):] for line in lines if line.startswith(prefix)]
     if len(payloads) != 1:
         errors.append(f"expected exactly one desktop smoke result, found {len(payloads)}")

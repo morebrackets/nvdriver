@@ -127,10 +127,13 @@ typedef struct {
     uint32_t monoChromeEncoding;
     uint32_t frameFieldMode;
     uint32_t mvPrecision;
-    /* rcParams starts at offset 40: rateControlMode at +0 */
-    uint32_t rcParams[48];
-    /* encodeCodecConfig: 320 u32s */
-    uint32_t encodeCodecConfig[320];
+    /* Preserve the full preset across the query and initialization. The
+     * 11.1 codec union includes a tail of 64 pointers for both H.264 and HEVC. */
+    uint32_t rcParams[32];
+    struct {
+        uint32_t words[320];
+        void *pointers[64];
+    } encodeCodecConfig;
     uint32_t reserved[278];
     void    *reserved2[64];
 } NV_ENC_CONFIG_L;
@@ -156,14 +159,14 @@ typedef struct {
     uint32_t        enablePTD;
     uint32_t        flags; /* reportSliceOffsets/enableSubFrameWrite/etc */
     uint32_t        privDataSize;
-    uint32_t        reserved;
     void           *privData;
     NV_ENC_CONFIG_L *encodeConfig;
     uint32_t        maxEncodeWidth;
     uint32_t        maxEncodeHeight;
     uint32_t        maxMEHintCountsPerBlock[8]; /* 2 * 16 B */
-    uint32_t        tuningInfo;                 /* offset 0x88 in NVENC v11.1 */
-    uint32_t        reserved1[286];
+    uint32_t        tuningInfo;
+    uint32_t        bufferFormat;
+    uint32_t        reserved1[287];
     void           *reserved2[64];
 } NV_ENC_INITIALIZE_PARAMS_L;
 

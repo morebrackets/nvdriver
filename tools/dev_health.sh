@@ -32,6 +32,13 @@ STUCK=$(ps -eLo pid=,stat=,comm= | awk '$2 ~ /^D/ && $3 ~ /nv_open_q|nvidia|nv_q
 [ -z "$STUCK" ] || fail "stuck nvidia tasks:
 $STUCK"
 
+# The kernel can unload the module from a task with any name.
+if [ -e /sys/module/nvidia_rs/initstate ]; then
+    if ! INITSTATE=$(cat /sys/module/nvidia_rs/initstate) || [ "$INITSTATE" != live ]; then
+        fail "nvidia_rs is not live (kernel module state: ${INITSTATE:-unavailable})"
+    fi
+fi
+
 # /sys/module/nvidia is nvidia_rs's own marker module; stock shows up as a PCI driver.
 if [ -d /sys/bus/pci/drivers/nvidia ]; then
     fail "stock nvidia driver is registered; do not mix it with nvidia_rs"

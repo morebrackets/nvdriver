@@ -8,7 +8,7 @@ Checks:
    Module.symvers 76/76 (so stock nvidia-uvm.ko loads cleanly without --force).
 3. Every nv_rs_uvm_iface_* symbol imported by nvidia_rs_uvm_bridge.ko is defined in
    kernel-open/nvidia/nv-rust.o_binary and exported by kernel-open/nvidia_rs.ko with
-   matching CRC (76/76).
+   matching CRC, including the bridge-only channel liveness query.
 4. nvidia_rs.ko itself does NOT export nvUvmInterface* directly (preserving side-by-side
    Dual-GPU Parity compatibility with stock nvidia.ko on the host).
 
@@ -44,6 +44,11 @@ NVIDIA_RS_SYMVERS = ROOT / "kernel-open/Module.symvers"
 BRIDGE_KO = ROOT / "kernel-open/uvm_bridge/nvidia_rs_uvm_bridge.ko"
 BRIDGE_SYMVERS = ROOT / "kernel-open/uvm_bridge/Module.symvers"
 REPORT_OUT = ROOT / "reports/uvm-symbol-conformance.json"
+REQUIRED_BRIDGE_HELPERS = frozenset({
+    "nv_rs_uvm_iface_filter_live_channels",
+    "nv_rs_uvm_iface_release_session_completions",
+    "nv_rs_uvm_iface_retain_channel_pages",
+})
 
 
 # Rust handlers behind the 620.73.04 access-bits entry points. They are not
@@ -264,6 +269,7 @@ def evaluate_conformance(
         crc_mismatches = []
 
     bridge_nv_rs_imports = sorted(s for s in bridge_und if s.startswith("nv_rs_uvm_iface_"))
+    missing_bridge_helpers = sorted(REQUIRED_BRIDGE_HELPERS.difference(bridge_nv_rs_imports))
     missing_rust_defs = [s for s in bridge_nv_rs_imports if s not in rust_def]
     missing_nv_rs_exports = [s for s in bridge_nv_rs_imports if s not in nv_rs_symvers]
     if bridge_modvers is not None:
@@ -292,7 +298,9 @@ def evaluate_conformance(
         or expected_symbol_count >= 79
         or len(missing_access_bits_handlers) < len(R620_ACCESS_BITS_HANDLERS)
     )
-    expected_backing_count = 76 + (len(R620_ACCESS_BITS_HANDLERS) if check_access_bits else 0)
+    expected_backing_count = 76 + len(REQUIRED_BRIDGE_HELPERS)
+    if check_access_bits:
+        expected_backing_count += len(R620_ACCESS_BITS_HANDLERS)
     allowed_crc_mismatches = []
     unexpected_crc_mismatches = []
     for mismatch in crc_mismatches:
@@ -309,6 +317,7 @@ def evaluate_conformance(
     internal_checks = {
         "all_expected_rust_ffi_handlers_linked_and_exported": (
             len(bridge_nv_rs_imports) == expected_backing_count
+            and not missing_bridge_helpers
             and len(missing_rust_defs) == 0
             and len(missing_nv_rs_exports) == 0
         ),
@@ -340,6 +349,7 @@ def evaluate_conformance(
         "checks": checks,
         "missing_bridge_exports": missing_bridge_exports,
         "crc_mismatches": crc_mismatches,
+        "missing_bridge_helpers": missing_bridge_helpers,
         "missing_rust_defs": missing_rust_defs,
         "missing_nv_rs_exports": missing_nv_rs_exports,
         "bridge_to_nv_rs_crc_mismatches": bridge_to_nv_rs_crc_mismatches,

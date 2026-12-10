@@ -8,6 +8,8 @@ import tempfile
 from pathlib import Path
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+
 spec = importlib.util.spec_from_file_location("compare_performance_evidence", Path(__file__).resolve().parents[2] / "tools/compare_performance_evidence.py")
 p = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(p)

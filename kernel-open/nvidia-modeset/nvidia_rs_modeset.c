@@ -320,10 +320,11 @@ MODULE_PARM_DESC(max_alloc_mb,
 #define NV_RM_OP_CONTROL    0x36U
 #define NV_RM_OP_DUP_OBJECT 0x37U
 
-/* Exact NV0073 control IDs (580.178.04 REA). */
+/* Exact NV0073 control IDs (580.178.04 & 620.73.04 SDK headers). */
 #define NV0073_CMD_SYSTEM_GET_NUM_HEADS       0x00730102U
 #define NV0073_CMD_SYSTEM_GET_SUPPORTED       0x00730107U
 #define NV0073_CMD_SYSTEM_GET_CONNECT_STATE   0x00730108U
+#define NV0073_CMD_SYSTEM_GET_ACTIVE          0x0073010cU
 #define NV0073_CMD_SYSTEM_GET_BOOT_DISPLAYS   0x0073011eU
 #define NV0073_CMD_SPECIFIC_GET_TYPE          0x00730240U
 #define NV0073_CMD_SPECIFIC_GET_EDID_V2       0x00730245U
@@ -338,6 +339,15 @@ MODULE_PARM_DESC(max_alloc_mb,
 #define NV0073_CMD_DP_GET_CAPS                0x00731369U
 #define NV0073_CMD_DP2X_LINK_TRAINING_CTRL    0x00731383U
 #define NV5070_CMD_SET_SOR_FLUSH_MODE         0x50700457U
+
+/* ABI-aware NV0073 parameter sizes (580.178.04 vs 620.73.04):
+ * - DP_GET_CAPS (0x00731369): 60 B on R580, 64 B on GMCAPI/R620+ (ctrl0073dp.h:1725-1745).
+ * - SYSTEM_GET_ACTIVE (0x0073010c): 16 B on R580, 20 B on GMCAPI/R620+ (ctrl0073system.h:664-670).
+ */
+#define NV0073_DP_GET_CAPS_SIZE_580           60U
+#define NV0073_DP_GET_CAPS_SIZE_620           64U
+#define NV0073_SYSTEM_GET_ACTIVE_SIZE_580     16U
+#define NV0073_SYSTEM_GET_ACTIVE_SIZE_620     20U
 
 /* NV0073_CTRL_SPECIFIC_GET_CONNECTOR_DATA type encodings. */
 #define NV0073_CONN_TYPE_VGA      0x00U
@@ -2590,15 +2600,29 @@ static bool kms_train_dp2x_uhbr_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 	return trained && flush_ok;
 }
 
+static inline u32 kms_dp_get_caps_param_size(const struct nv_rs_kms_device *dev)
+{
+	return (dev && (dev->caps.rm_abi_flags & NV_RS_KMS_ABI_FLAG_GMC)) ?
+		NV0073_DP_GET_CAPS_SIZE_620 : NV0073_DP_GET_CAPS_SIZE_580;
+}
+
+static inline u32 kms_system_get_active_param_size(const struct nv_rs_kms_device *dev)
+{
+	return (dev && (dev->caps.rm_abi_flags & NV_RS_KMS_ABI_FLAG_GMC)) ?
+		NV0073_SYSTEM_GET_ACTIVE_SIZE_620 : NV0073_SYSTEM_GET_ACTIVE_SIZE_580;
+}
+
 /* Issues NV0073_CTRL_CMD_DP_CTRL (0x00731343, 28 bytes, REA _nv000100kms / DPSerializerLinkTrain)
  * with NV5070_CTRL_CMD_SET_SOR_FLUSH_MODE bracketing, DP 2.1 UHBR10/13.5/20 (0x00731383) on
  * Blackwell+ when stream bitrate exceeds 4-lane HBR3 (25920 Mbps), DP 1.4a rate selection
- * accounting for programmed output bpc via DP_GET_CAPS (0x00731369), and FALLBACK_CONFIG
- * retry (0x4000). Returns true only when link training and SOR flush exit succeed. */
+ * accounting for programmed output bpc via DP_GET_CAPS (0x00731369, 60 B on R580 / 64 B on
+ * GMCAPI/R620+), and FALLBACK_CONFIG retry (0x4000). Returns true only when link training and
+ * SOR flush exit succeed. */
 static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 				  u32 sor, u32 head, u64 pclk_hz, bool is_10bpc)
 {
-	u8 caps[60];
+	u8 caps[NV0073_DP_GET_CAPS_SIZE_620];
+	u32 caps_size = kms_dp_get_caps_param_size(dev);
 	u8 params[28];
 	/* SET_LANE_COUNT_ENABLE | SET_LINK_BW_ENABLE | SET_ENHANCED_FRAMING (0x83). */
 	u32 cmd = 0x00000083U;
@@ -2616,7 +2640,7 @@ static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 	memset(caps, 0, sizeof(caps));
 	memcpy(caps + 0x04, &sor, sizeof(sor));
 	if (kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
-			   NV0073_CMD_DP_GET_CAPS, caps, sizeof(caps)) == 0) {
+			   NV0073_CMD_DP_GET_CAPS, caps, caps_size) == 0) {
 		u32 cap_rate = 0;
 
 		/* NV0073_CTRL_CMD_DP_GET_CAPS (+0x08) returns maxLinkRate as enum 1..4

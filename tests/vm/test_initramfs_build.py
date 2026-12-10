@@ -20,6 +20,7 @@ class ArchiveBuildTests(unittest.TestCase):
         self.script = self.root / "tools/vm/build_initramfs.sh"
         self.script.parent.mkdir(parents=True)
         shutil.copyfile(SCRIPT, self.script)
+        shutil.copyfile(SCRIPT.with_name("guest_poweroff.sh"), self.script.with_name("guest_poweroff.sh"))
 
         # All inputs are regular files. Supplying a console fixture and an
         # explicit kernel image keeps privileged helpers out of this test.
@@ -101,6 +102,7 @@ class ArchiveBuildTests(unittest.TestCase):
         # a power-off that cannot be requested or does not happen is reported and ends the guest, not a timeout
         self.assertNotIn("while :;", init)
         self.assertEqual(init.count("NV_RS_VM_FAIL_POWEROFF"), 2)
+        self.assertTrue(init.endswith("\nguest_poweroff\n"))
 
     def test_ldd_failure_rejects_build_and_preserves_archive(self):
         self.output.write_bytes(b"previous archive")

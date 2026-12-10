@@ -70,14 +70,14 @@ class TestNcclParityPayloads(unittest.TestCase):
             for rank, value in enumerate((3, 6))
         ]
 
-    def run_gate(self, expected_status):
+    def run_gate(self, expected_status, graph_matches=True):
         output = io.StringIO()
         queue = mock.Mock()
         queue.get.side_effect = list(reversed(self.results))
         process_context = mock.Mock()
         process_context.Queue.return_value = queue
         with (
-            mock.patch.object(self.tool, "run_single_gpu_suite", return_value={}),
+            mock.patch.object(self.tool, "run_single_gpu_suite", return_value={"cuda_graph_matches_eager": graph_matches}),
             mock.patch.object(self.tool.mp, "get_context", return_value=process_context, create=True),
             mock.patch.object(self.tool.mp, "spawn", create=True),
             contextlib.redirect_stdout(output),
@@ -85,7 +85,9 @@ class TestNcclParityPayloads(unittest.TestCase):
             self.assertEqual(self.tool.main(), expected_status)
         report = json.loads(output.getvalue())
         self.assertEqual(report["passed"], expected_status == 0)
-        self.assertEqual(report["nccl"]["all_synced"], expected_status == 0)
+        self.assertEqual(report["single_gpu"]["cuda_graph_matches_eager"], graph_matches)
+        if graph_matches:
+            self.assertEqual(report["nccl"]["all_synced"], expected_status == 0)
         return report["nccl"]
 
     def test_nccl_is_optional_only_for_single_gpu(self):
@@ -110,6 +112,9 @@ class TestNcclParityPayloads(unittest.TestCase):
                 else:
                     self.assertIn("NCCL", result["error"])
                     single.assert_not_called()
+
+    def test_graph_mismatch_fails_even_with_synced_collectives(self):
+        self.assertTrue(self.run_gate(1, graph_matches=False)["all_synced"])
 
     def test_accepts_expected_collective_payloads(self):
         report = self.run_gate(0)

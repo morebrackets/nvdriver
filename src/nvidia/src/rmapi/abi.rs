@@ -156,6 +156,27 @@ pub fn gpu_info_max_list_size() -> usize {
     }
 }
 
+/// Parameter-block size of `NV0073_CTRL_CMD_DP_GET_CAPS` (`0x0073_1369`) under `abi`:
+/// `60` B on R580 (`580.178.04` `ctrl0073dp.h:1725-1744`), `64` B on GMCAPI/R620+
+/// (`620.73.04` `ctrl0073dp.h:1725-1745`, which inserted `bPollingEnabledForDpMstDetection`
+/// and `bIsInternalDpTunnelingSupported` plus 2 B alignment padding before `DSC`).
+pub const fn dp_get_caps_param_size(abi: Abi) -> u32 {
+    match abi {
+        Abi::R580 => 60,
+        Abi::Gmc => 64,
+    }
+}
+
+/// Parameter-block size of `NV0073_CTRL_CMD_SYSTEM_GET_ACTIVE` (`0x0073_010c`) under `abi`:
+/// `16` B on R580 (`580.178.04` `ctrl0073system.h:650-655`), `20` B on GMCAPI/R620+
+/// (`620.73.04` `ctrl0073system.h:664-670`, which appended `staleSorIndex`).
+pub const fn system_get_active_param_size(abi: Abi) -> u32 {
+    match abi {
+        Abi::R580 => 16,
+        Abi::Gmc => 20,
+    }
+}
+
 /// The size of the allocation parameter block `NV_ESC_RM_ALLOC` copies in for `class` under the active
 /// interface (`serverAllocApiCopyIn`: the class's `allocParamSize`; a required block without a pointer is
 /// INVALID_ARGUMENT; an optional one without a pointer is 0 bytes). Under 615 the size comes from the 615

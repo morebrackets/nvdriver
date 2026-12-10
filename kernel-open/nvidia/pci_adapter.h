@@ -11,6 +11,8 @@ struct nv_rs_pci;
 /* Called only by this driver's PCI probe, after Linux has assigned ownership.
  * Does not initialize engines or claim CUDA readiness. */
 int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out);
+/* Linux resource index of GPU BAR0 (0), BAR1 (1) or BAR3 (2); see pci_adapter.c. */
+int nv_rs_pci_bar_index(struct pci_dev *pdev, unsigned int bar);
 bool nv_rs_pci_get(struct nv_rs_pci *pci);
 void nv_rs_pci_put(struct nv_rs_pci *pci);
 struct device *nv_rs_pci_device(struct nv_rs_pci *pci);
@@ -55,6 +57,8 @@ int nv_rs_pci_quiesce_retained_dma(struct nv_rs_pci *pci);
 int nv_rs_pci_save_state_master_disabled(struct pci_dev *pdev);
 void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *pci);
 int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *pci);
+/* Takes a PCI reference for the deferred LiveEngine DMA handoff. */
+void nv_rs_pci_retain_removed_dma(struct nv_rs_pci *pci);
 int nv_rs_pci_function_present(struct nv_rs_pci *pci, u32 domain, u32 bus,
                                u32 slot, u32 function, bool *present);
 /* Read-only target config access. Missing target is ENOENT, disconnected owner

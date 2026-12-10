@@ -21,6 +21,7 @@ pub mod channel_image;
 pub mod client;
 mod control_lookup;
 pub mod control_table;
+mod ctrl_common;
 pub mod ctrl_ext;
 pub mod ctrl_ext10;
 pub mod ctrl_ext2;
@@ -47,6 +48,24 @@ pub mod slab;
 pub mod status;
 pub mod system;
 pub mod vaspace;
+
+/// Runs an extended control through the REA batches in their established order.
+///
+/// The batch order is part of the original dispatch behavior: the first batch
+/// that knows the command wins. Keep every caller on this path so a new batch
+/// cannot be added to one call site and forgotten at another.
+pub(crate) fn dispatch_extended(cmd: u32, params: &mut [u8]) -> Option<nv_rs_abi::NvStatus> {
+    ctrl_ext::dispatch(cmd, params)
+        .or_else(|| ctrl_ext2::dispatch(cmd, params))
+        .or_else(|| ctrl_ext3::dispatch(cmd, params))
+        .or_else(|| ctrl_ext4::dispatch(cmd, params))
+        .or_else(|| ctrl_ext5::dispatch(cmd, params))
+        .or_else(|| ctrl_ext6::dispatch(cmd, params))
+        .or_else(|| ctrl_ext7::dispatch(cmd, params))
+        .or_else(|| ctrl_ext8::dispatch(cmd, params))
+        .or_else(|| ctrl_ext9::dispatch(cmd, params))
+        .or_else(|| ctrl_ext10::dispatch(cmd, params))
+}
 
 #[cfg(test)]
 mod channel_oracle_tests;

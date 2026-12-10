@@ -20,8 +20,12 @@ information` (bdf from `NV0000_CTRL_CMD_GPU_GET_PCI_INFO`, 0x21b); none of them 
 * `NV2080_CTRL_CMD_FB_GET_FB_REGION_INFO` (0x20801320): the region table;
 * `NV2080_CTRL_CMD_FB_GET_INFO_V2` (0x20801303): TOTAL_RAM_SIZE, HEAP_SIZE, HEAP_FREE, FB_TAX_SIZE_KB, HEAP_START.
 
-The sequence is the one `nvidia-smi -L` issues on the stock 615.71.09 driver (version check, client, probed and
-attached ids, register the device fd, device, subdevice), with the id and PCI queries before the device fd.
+The sequence is the one `nvidia-smi -L` issues on the stock 615.71.09 driver: version check, client, probed ids, PCI
+info, open `/dev/nvidiaN` (the open initializes the GPU), attach ids, id info, register the device fd, device,
+subdevice. The device node is open before the attach and id queries: stock `ATTACH_IDS` only checks the id against the
+probed list (`cliresCtrlCmdGpuAttachIds_IMPL`), and `GET_ID_INFO_V2` answers NV_ERR_INVALID_ARGUMENT for a GPU no open
+has initialized (`gpumgrGetGpuIdInfoV2` -> `gpumgrGetGpuFromId`, 615.71.09), so without the open the probe works only
+while another process (e.g. X) holds the GPU.
 Exit status: 0 when every query succeeded, 1 when the setup failed or no query succeeded, 2 when only some did, 3
 when its own deadline (`DEADLINE_S`, below the callers' timeout) expired; the JSON written so far is still printed.
 The deadline, like the timeout, cannot end a task in state D. Layouts are those of the 615.71.09 headers (compiled
@@ -111,19 +115,7 @@ def main() -> int:
             return 1
         gpu = ids[index]
         out["gpu_id"] = hex(gpu)
-        st, _ = control(ctl, client, client, 0x215, 132, struct.pack("<32I", gpu, *([0xFFFFFFFF] * 31)))
-        out["attach_status"] = st
-        if st:
-            out["error"] = f"attach {gpu:#x}: {st:#x}"
-            return 1
-        # NV0000_CTRL_GPU_GET_ID_INFO_V2_PARAMS: gpuId, gpuFlags, deviceInstance, subDeviceInstance, ... (32 bytes)
-        st, raw = control(ctl, client, client, 0x205, 32, struct.pack("<I", gpu))
-        if st:
-            out["error"] = f"id info {gpu:#x}: {st:#x}"
-            return 1
-        dev_inst, sub_inst = struct.unpack_from("<II", raw, 8)
-        out["device_instance"], out["subdevice_instance"] = dev_inst, sub_inst
-        # NV0000_CTRL_GPU_GET_PCI_INFO_PARAMS: gpuId, domain, bus (u16), slot (u16)
+        # NV0000_CTRL_GPU_GET_PCI_INFO_PARAMS: gpuId, domain, bus (u16), slot (u16); answered for a probed GPU
         st, raw = control(ctl, client, client, 0x21B, 12, struct.pack("<I", gpu))
         if st:
             out["error"] = f"pci info {gpu:#x}: {st:#x}"
@@ -136,7 +128,20 @@ def main() -> int:
             out["error"] = f"no Device Minor for {bdf} in /proc/driver/nvidia/gpus"
             return 1
         out["device_minor"] = minor
+        # held open until the end: the open initializes the GPU, and the id queries below need it initialized
         dev = os.open(f"/dev/nvidia{minor}", os.O_RDWR)
+        st, _ = control(ctl, client, client, 0x215, 132, struct.pack("<32I", gpu, *([0xFFFFFFFF] * 31)))
+        out["attach_status"] = st
+        if st:
+            out["error"] = f"attach {gpu:#x}: {st:#x}"
+            return 1
+        # NV0000_CTRL_GPU_GET_ID_INFO_V2_PARAMS: gpuId, gpuFlags, deviceInstance, subDeviceInstance, ... (32 bytes)
+        st, raw = control(ctl, client, client, 0x205, 32, struct.pack("<I", gpu))
+        if st:
+            out["error"] = f"id info {gpu:#x}: {st:#x}"
+            return 1
+        dev_inst, sub_inst = struct.unpack_from("<II", raw, 8)
+        out["device_instance"], out["subdevice_instance"] = dev_inst, sub_inst
         ioctl(dev, ESC_REGISTER_FD, struct.pack("<i", ctl))
         # NV0080_ALLOC_PARAMETERS.deviceId / NV2080_ALLOC_PARAMETERS.subDeviceId (rest zero)
         device, st = alloc(ctl, client, client, 0x5AA50020, 0x80, struct.pack("<I", dev_inst).ljust(128, b"\0"))

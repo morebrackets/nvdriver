@@ -4,6 +4,7 @@
 //!
 //! All handlers are `#[inline(never)]` to keep the main `gpu.rs` dispatch frame well
 //! below the 1,024-byte kernel stack limit.
+use crate::rmapi::ctrl_common::zero_slice;
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
 
@@ -18,13 +19,6 @@ fn get(buf: &[u8], offset: usize) -> u32 {
 }
 
 use crate::le::idx::put_u32 as put;
-
-#[inline(never)]
-fn zero_slice(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        *b = core::hint::black_box(0);
-    }
-}
 
 #[inline(never)]
 fn apply_words(buf: &mut [u8], words: &[(usize, u32)]) {
@@ -469,6 +463,8 @@ pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbi
         3..=9 => (0u32, false, 2u32), // GV100+: clk[0]=GPCCLK, clk[2]=MCLK
         _ => return None,
     };
+    let gpc_scale = if gpc_div2 { 500u32 } else { 1000u32 };
+    let gpc_khz_range = 100_000..=3_500_000;
 
     // 2. Parse P-state Table 5.0 (`0x50`) for P0 (`level == 0x0f`).
     let mut p0_gpc_nom = 0u32;
@@ -552,25 +548,33 @@ pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbi
                 } else {
                     0xff
                 };
+                let pascal_vpstate = vver == 0x20 && gpc_div2;
                 let mut read_vp_clk = |idx: u8, clk_idx: u32| -> u32 {
                     let idx_u32 = u32::from(idx);
                     if idx_u32 >= vbcnt || clk_idx >= vccnt {
                         return 0;
                     }
-                    let co = vptr
+                    let entry = vptr
                         .saturating_add(vhsz)
-                        .saturating_add(idx_u32.saturating_mul(vstride))
+                        .saturating_add(idx_u32.saturating_mul(vstride));
+                    let co = entry
                         .saturating_add(vbsz)
                         .saturating_add(clk_idx.saturating_mul(vcsz));
-                    if co.saturating_add(4) > PROM_BYTES {
+                    // The Pascal 2.0 decoder accepts P-state bytes 1 through 15.
+                    if co.saturating_add(4) > PROM_BYTES
+                        || (pascal_vpstate && !(1..=0x0f).contains(&prom_u8(&mut rd32, entry)))
+                    {
                         return 0;
                     }
                     prom_u32(&mut rd32, co) & 0x3fff
                 };
                 let raw_rated = read_vp_clk(rated_idx, gpc_idx);
-                let raw_turbo = read_vp_clk(turbo_idx, gpc_idx);
+                let mut raw_turbo = read_vp_clk(turbo_idx, gpc_idx);
                 let raw_boost = read_vp_clk(boost_idx, gpc_idx);
                 let raw_cuda = read_vp_clk(cuda_idx, gpc_idx);
+                if pascal_vpstate && !gpc_khz_range.contains(&raw_turbo.saturating_mul(gpc_scale)) {
+                    raw_turbo = 0;
+                }
 
                 vp_base_gpc = if raw_rated != 0 { raw_rated } else { raw_boost };
                 vp_boost_gpc = if raw_turbo != 0 {
@@ -621,15 +625,14 @@ pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbi
         vp_mclk_mhz
     };
 
-    let gpc_scale = if gpc_div2 { 500u32 } else { 1000u32 };
     let base_gpc_khz = base_gpc_mhz.saturating_mul(gpc_scale);
     let boost_gpc_khz = boost_gpc_mhz.saturating_mul(gpc_scale).max(base_gpc_khz);
     let cuda_max_gpc_khz = cuda_max_gpc_mhz.saturating_mul(gpc_scale).max(base_gpc_khz);
     let p0_mclk_khz = mclk_mhz.saturating_mul(1000);
 
-    if !(100_000..=3_500_000).contains(&base_gpc_khz)
-        || !(100_000..=3_500_000).contains(&boost_gpc_khz)
-        || !(100_000..=3_500_000).contains(&cuda_max_gpc_khz)
+    if !gpc_khz_range.contains(&base_gpc_khz)
+        || !gpc_khz_range.contains(&boost_gpc_khz)
+        || !gpc_khz_range.contains(&cuda_max_gpc_khz)
         || !(100_000..=10_000_000).contains(&p0_mclk_khz)
     {
         return None;
@@ -2474,7 +2477,7 @@ pub fn parse_clk_info_v2_khz(params: &[u8]) -> (Option<u32>, Option<u32>) {
 /// Extracts `(gpu_util_pct, mem_util_pct)` from a successful
 /// `0x2080_a097` (`NV2080_CTRL_CMD_PERF_GET_UTILIZATION_V2`) reply.
 pub fn parse_perf_util_v2_pct(params: &[u8]) -> (Option<u32>, Option<u32>) {
-    if params.len() < 1168 || get(params, 0x48c) == 0 {
+    if params.len() < 1168 || (get(params, 0x488) == 0 && get(params, 0x48c) == 0) {
         return (None, None);
     }
     let num_domains = (get(params, 0) as usize).min(32);
@@ -2852,6 +2855,11 @@ mod tests {
         put(&mut util, 0x48c, 1);
         assert_eq!(parse_perf_util_v2_pct(&util), (Some(42), Some(17)));
 
+        // GSP-RM 580.178.04 (e.g. AD106M) and GP100 stock populate samplingPeriodUs (+0x488) with bValid=0.
+        put(&mut util, 0x48c, 0);
+        put(&mut util, 0x488, 200_000);
+        assert_eq!(parse_perf_util_v2_pct(&util), (Some(42), Some(17)));
+
         // Invalid / short buffers return None.
         assert_eq!(parse_thermal_system_execute_v2_temp_c(&[0u8; 16]), None);
         assert_eq!(parse_thermal_event_temp_c(&[0u8; 8]), None);
@@ -3139,6 +3147,27 @@ mod tests {
                 p0_mclk_khz: 3_615_000,
             })
         );
+
+        // A disabled or invalid row can still contain a plausible TURBO_BOOST clock.
+        let vp = 0x1c00;
+        let stride = 41;
+        let entries = vp + usize::from(p40v[vp + 1]);
+        let invalid_row = entries + 4 * stride;
+        p40v[invalid_row + 1..invalid_row + 5].copy_from_slice(&3200u32.to_le_bytes());
+        p40v[vp + 7] = 4;
+        for invalid_pstate in [0x00, 0x10, 0xff] {
+            p40v[invalid_row] = invalid_pstate;
+            assert_eq!(read_rom(&p40v).unwrap().boost_gpc_khz, 1_303_500);
+        }
+
+        // When CUDA_MAX is missing, neither graphics rating should use a malformed turbo clock.
+        let turbo_gpc = entries + 3 * stride + 1;
+        p40v[turbo_gpc..turbo_gpc + 4].copy_from_slice(&9000u32.to_le_bytes());
+        p40v[vp + 7] = 3;
+        p40v[vp + 11] = 0xff;
+        let clocks = read_rom(&p40v).unwrap();
+        assert_eq!(clocks.boost_gpc_khz, 1_303_500);
+        assert_eq!(clocks.cuda_max_gpc_khz, 1_303_500);
 
         // 8. GTX 1080 Ti, using HAL 1 for this fixture. Stock reports 1_607_000 kHz.
         // The source of the extra 50 MHz in the GPC2 domain is unknown.

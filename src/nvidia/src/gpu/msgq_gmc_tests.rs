@@ -719,3 +719,77 @@ fn stale_record_before_an_incomplete_one_retires_only_the_stale_one() {
     );
     assert_eq!(tail_reg(&regs), 4);
 }
+
+#[test]
+fn failed_head_write_rolls_back_tx_state_and_returns_reg_write() {
+    struct FallibleRegs {
+        inner: LogRegs,
+        fail_head_writes: bool,
+    }
+    impl Regs for FallibleRegs {
+        fn read(&mut self, reg: u32) -> u32 {
+            self.inner.read(reg)
+        }
+        fn write(&mut self, reg: u32, value: u32) {
+            self.inner.write(reg, value);
+        }
+        fn try_write(&mut self, reg: u32, value: u32) -> bool {
+            if self.fail_head_writes && reg == gsp_queue_head(0) {
+                return false;
+            }
+            self.inner.write(reg, value);
+            true
+        }
+    }
+
+    let mut regs = FallibleRegs {
+        inner: LogRegs {
+            values: [0; 0x100],
+            log: Vec::new(),
+        },
+        fail_head_writes: false,
+    };
+    let size = 0x8000u32;
+    let mut st = Stores {
+        a: std::vec![0u8; size as usize],
+        b: Vec::new(),
+    };
+    let mut cpu = Msgq::new();
+    let (head, tail) = (gsp_queue_head(0), gsp_queue_tail(0));
+    let a = &mut st.a;
+    assert_eq!(
+        cpu.tx_create(&mut regs, size, 0x1000, 4, 12, head, tail, |h| {
+            a[..TX_HEADER_BYTES].copy_from_slice(h);
+            true
+        }),
+        0
+    );
+    let initial_pending = cpu.tx_pending(&mut regs);
+    let first_off = cpu.tx_write_buffer(&mut regs, 0).unwrap();
+
+    // Confirmed no-write on command head must fail with QueueError::RegWrite and leave
+    // tx_write_ptr / tx_free rolled back so no phantom element is published later.
+    regs.fail_head_writes = true;
+    let mut staging = std::vec![0u8; ELEMENT_SIZE_MAX as usize];
+    staging[0x18..0x20].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+    assert_eq!(
+        send_command(&mut cpu, &mut regs, &mut st, &mut staging, 0x25, 8, || {
+            false
+        }),
+        Err(QueueError::RegWrite)
+    );
+    assert_eq!(regs.inner.values[LogRegs::idx(head)], 0);
+    assert_eq!(cpu.tx_pending(&mut regs), initial_pending);
+    assert_eq!(cpu.tx_write_buffer(&mut regs, 0), Some(first_off));
+
+    // Once BAR0 writes succeed again, submission publishes cleanly at the exact same slot.
+    regs.fail_head_writes = false;
+    assert_eq!(
+        send_command(&mut cpu, &mut regs, &mut st, &mut staging, 0x25, 8, || {
+            false
+        }),
+        Ok(())
+    );
+    assert_eq!(regs.inner.values[LogRegs::idx(head)], 1);
+    assert_eq!(cpu.tx_pending(&mut regs), 1);
+}

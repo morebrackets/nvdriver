@@ -188,6 +188,47 @@ where
     }
 }
 
+/// Runs the state transitions through any [`PageTable`]: operations before
+/// initialize fail, frozen refuses edits and a second freeze, thaw restores
+/// edits, and drain returns to uninitialized. The caller starts after a drained
+/// [`exercise`].
+#[cfg(test)]
+pub(crate) fn exercise_transitions<T: PageTable>(table: &mut T, va: u64, pte: Pte) {
+    assert_eq!(table.state(), PageTableState::Uninitialized);
+    assert!(table.map_4k(va, pte).is_err());
+    assert!(table.inspect_4k(va).is_err());
+    assert!(table.unpublished_root_address().is_err());
+    if table.initialize().is_err() {
+        panic!("initialize");
+    }
+    assert_eq!(table.state(), PageTableState::Editable);
+    if table.map_4k(va, pte).is_err() {
+        panic!("map");
+    }
+    let proof = match table.freeze() {
+        Ok(proof) => proof,
+        Err(_) => panic!("freeze"),
+    };
+    assert_eq!(table.state(), PageTableState::Frozen);
+    assert!(table.map_4k(va, pte).is_err());
+    assert!(table.unmap_4k(va).is_err());
+    assert!(table.inspect_4k(va).is_err());
+    assert!(table.freeze().is_err());
+    if table.thaw(proof).is_err() {
+        panic!("thaw");
+    }
+    assert_eq!(table.state(), PageTableState::Editable);
+    if table.unmap_4k(va).is_err() {
+        panic!("unmap after thaw");
+    }
+    if table.drain().is_err() {
+        panic!("drain");
+    }
+    assert_eq!(table.state(), PageTableState::Uninitialized);
+    assert!(table.map_4k(va, pte).is_err());
+    assert!(table.freeze().is_err());
+}
+
 /// Runs the editing/freeze contract through any [`PageTable`]. Used by the two
 /// implementations' tests; errors are mapped to `()` because the concrete error types
 /// intentionally differ.

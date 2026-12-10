@@ -65,6 +65,13 @@ pub struct GpuTable {
     pub props: SystemProps,
 }
 
+impl Gpu {
+    /// Releasing a file of this GPU now is the last release.
+    fn is_last_open(&self) -> bool {
+        self.opens == 1
+    }
+}
+
 impl GpuTable {
     pub const fn new() -> Self {
         Self {
@@ -145,11 +152,18 @@ impl GpuTable {
 }
 
 impl GpuTable {
+    fn slot_of_minor(&self, minor: u32) -> Option<usize> {
+        self.gpus.iter().position(|gpu| {
+            gpu.as_ref()
+                .is_some_and(|gpu| gpu.card.minor_number == minor)
+        })
+    }
     fn by_minor(&mut self, minor: u32) -> Option<&mut Gpu> {
-        self.gpus
-            .iter_mut()
-            .flatten()
-            .find(|gpu| gpu.card.minor_number == minor)
+        let slot = self.slot_of_minor(minor)?;
+        self.gpus[slot].as_mut()
+    }
+    fn gpu_of_minor(&self, minor: u32) -> Option<&Gpu> {
+        self.gpus[self.slot_of_minor(minor)?].as_ref()
     }
     /// The lowest number below 32 for which `used` is false.
     fn lowest_free(&self, used: impl Fn(&AttachedGpu) -> u32) -> Option<u32> {
@@ -211,6 +225,7 @@ impl GpuTable {
             };
             let flags = IdFlags {
                 primary: gsp && gpu.facts.as_ref().is_some_and(|f| f.primary_device),
+                mobile: gsp && gpu.facts.as_ref().is_some_and(|f| f.mobile),
                 ..IdFlags::default()
             };
             gpu.attached = Some(AttachedGpu {
@@ -239,6 +254,23 @@ impl GpuTable {
             }
         }
     }
+    /// `PDB_PROP_GPU_IS_MOBILE` arrived with the GSP-RM static config: the MOBILE bit of an already attached GPU.
+    pub fn set_mobile(&mut self, gpu_id: u32, mobile: bool) {
+        for gpu in self.gpus.iter_mut().flatten() {
+            if let Some(attached) = gpu.attached.as_mut() {
+                if attached.gpu_id == gpu_id {
+                    attached.flags.mobile = mobile;
+                }
+            }
+        }
+    }
+    /// The GPU of the device node `minor` when releasing one of its files now is the last release
+    /// ([`Self::release`] detaches the GPU).
+    pub fn last_open_gpu(&self, minor: u32) -> Option<u32> {
+        self.gpu_of_minor(minor)
+            .filter(|gpu| gpu.is_last_open())
+            .map(|gpu| gpu.card.gpu_id)
+    }
     /// A file of the device node was released. Returns the GPU id when it was the last
     /// one: the GPU is detached and the caller frees the devices bound to it.
     pub fn release(&mut self, minor: u32) -> Option<u32> {
@@ -246,8 +278,9 @@ impl GpuTable {
         if gpu.opens == 0 {
             return None;
         }
+        let last = gpu.is_last_open();
         gpu.opens -= 1;
-        if gpu.opens != 0 {
+        if !last {
             return None;
         }
         gpu.attached = None;
@@ -360,11 +393,7 @@ impl GpuTable {
             .map(|attached| attached.gpu_instance)
     }
     pub fn gpu_id_of_minor(&self, minor: u32) -> Option<u32> {
-        self.gpus
-            .iter()
-            .flatten()
-            .find(|gpu| gpu.card.minor_number == minor)
-            .map(|gpu| gpu.card.gpu_id)
+        self.gpu_of_minor(minor).map(|gpu| gpu.card.gpu_id)
     }
     pub fn minor_of(&self, gpu_id: u32) -> Option<u32> {
         self.gpus
@@ -488,7 +517,17 @@ impl SystemView for GpuTable {
         found
     }
     fn imex_channel_count(&self) -> u32 {
-        self.imex_channels
+        // The serving path never assigns `imex_channels` (it stays at the
+        // hardwired 0 from `GpuTable::new`), which made the 580-path
+        // GET_FEATURES reply report IMEX unavailable. Source the count from
+        // the active profile's `NVreg_ImexChannelCount` default instead --
+        // the same source `imex_channel_count_gmc()` reads on the Gmc path.
+        // A nonzero stored value (test fixtures) still wins.
+        if self.imex_channels != 0 {
+            self.imex_channels
+        } else {
+            crate::profile::current().defaults.imex_channel_count
+        }
     }
     fn cpu_info(&self) -> Option<HostCpuInfo> {
         self.props.cpu_info_valid.then_some(self.props.cpu_info)
@@ -680,6 +719,30 @@ mod tests {
         assert_eq!(table.open(0), Ok(()));
         assert_eq!(table.release(0), Some(0xb300));
         assert_eq!(table.release(0), None);
+    }
+
+    #[test]
+    fn last_open_is_the_release_that_detaches() {
+        let mut table = GpuTable::new();
+        let gpu = Gpu {
+            card: card(0xb3, 0),
+            extra: 0,
+            excluded: false,
+            attached: None,
+            facts: None,
+            opens: 0,
+        };
+        assert_eq!(table.add(gpu), Ok(0));
+        assert_eq!(
+            (table.last_open_gpu(0), table.last_open_gpu(1)),
+            (None, None)
+        );
+        assert_eq!((table.open(0), table.open(0)), (Ok(()), Ok(())));
+        assert_eq!(table.last_open_gpu(0), None);
+        assert_eq!(table.release(0), None);
+        assert_eq!(table.last_open_gpu(0), Some(0xb300));
+        assert_eq!(table.release(0), Some(0xb300));
+        assert_eq!(table.last_open_gpu(0), None);
     }
 
     /// Stock 580.178.04 on a Tesla P100 PCIe (10de:15f8): `sliStatus` 0x40 (GPU not

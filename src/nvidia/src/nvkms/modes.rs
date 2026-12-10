@@ -147,7 +147,7 @@ const FALLBACK_MODES: [NvkmsModeTiming; 5] = [
     },
 ];
 
-const fn dmt(
+const fn edid_raster(
     pixel_clock_khz: u32,
     [hdisplay, hsync_start, hsync_end, htotal]: [u32; 4],
     [vdisplay, vsync_start, vsync_end, vtotal]: [u32; 4],
@@ -190,15 +190,15 @@ const ESTABLISHED_DMT: [(u16, NvkmsModeTiming); 12] = {
         (0x0008, FALLBACK_MODES[2]), // DMT 10h
         (0x0100, FALLBACK_MODES[3]), // DMT 09h
         (0x2000, FALLBACK_MODES[4]), // DMT 04h
-        (0x0800, dmt(31_500, [640, 664, 704, 832], [480, 489, 492, 520], NEG)),
-        (0x0400, dmt(31_500, [640, 656, 720, 840], [480, 481, 484, 500], NEG)),
-        (0x0200, dmt(36_000, [800, 824, 896, 1024], [600, 601, 603, 625], POS)),
-        (0x0080, dmt(50_000, [800, 856, 976, 1040], [600, 637, 643, 666], POS)),
-        (0x0040, dmt(49_500, [800, 816, 896, 1056], [600, 601, 604, 625], POS)),
-        (0x0010, dmt(44_900, [1024, 1032, 1208, 1264], [768, 768, 776, 817], POS | MODE_FLAG_INTERLACE)),
-        (0x0004, dmt(75_000, [1024, 1048, 1184, 1328], [768, 771, 777, 806], NEG)),
-        (0x0002, dmt(78_750, [1024, 1040, 1136, 1312], [768, 769, 772, 800], POS)),
-        (0x0001, dmt(135_000, [1280, 1296, 1440, 1688], [1024, 1025, 1028, 1066], POS)),
+        (0x0800, edid_raster(31_500, [640, 664, 704, 832], [480, 489, 492, 520], NEG)),
+        (0x0400, edid_raster(31_500, [640, 656, 720, 840], [480, 481, 484, 500], NEG)),
+        (0x0200, edid_raster(36_000, [800, 824, 896, 1024], [600, 601, 603, 625], POS)),
+        (0x0080, edid_raster(50_000, [800, 856, 976, 1040], [600, 637, 643, 666], POS)),
+        (0x0040, edid_raster(49_500, [800, 816, 896, 1056], [600, 601, 604, 625], POS)),
+        (0x0010, edid_raster(44_900, [1024, 1032, 1208, 1264], [768, 768, 776, 817], POS | MODE_FLAG_INTERLACE)),
+        (0x0004, edid_raster(75_000, [1024, 1048, 1184, 1328], [768, 771, 777, 806], NEG)),
+        (0x0002, edid_raster(78_750, [1024, 1040, 1136, 1312], [768, 769, 772, 800], POS)),
+        (0x0001, edid_raster(135_000, [1280, 1296, 1440, 1688], [1024, 1025, 1028, 1066], POS)),
     ]
 };
 
@@ -364,29 +364,22 @@ pub fn parse_dtd(
     }
 }
 
-/// Resolves assigned DMT rasters and synthesizes timings for the remaining standard codes.
-fn synthesize_standard_timing(
-    hdisplay: u32,
-    vdisplay: u32,
-    refresh_hz: u32,
-    w_mm: u32,
-    h_mm: u32,
-) -> Option<NvkmsModeTiming> {
-    if hdisplay < 320 || vdisplay < 200 || !(24..=240).contains(&refresh_hz) {
-        return None;
-    }
-    // VESA DMT 1.0 rev. 13. Only modes assigned a two-byte Standard Timing ID
-    // use these fixed timings. Each row gives the pixel clock (kHz), horizontal
-    // sync start/end/total, vertical sync start/end/total and sync polarities.
+/// Match VESA DMT 1.0 Rev. 13 by resolution and nominal rate, including the
+/// reduced-blanking 120 Hz DMTs that have no assigned two-byte timing ID.
+fn standard_dmt(hdisplay: u32, vdisplay: u32, refresh_hz: u32) -> Option<NvkmsModeTiming> {
     const PP: u32 = MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC;
     const NN: u32 = MODE_FLAG_NHSYNC | MODE_FLAG_NVSYNC;
     const NP: u32 = MODE_FLAG_NHSYNC | MODE_FLAG_PVSYNC;
+    const PN: u32 = MODE_FLAG_PHSYNC | MODE_FLAG_NVSYNC;
     let (pclk_khz, hsync_start, hsync_end, htotal, vsync_start, vsync_end, vtotal, flags) =
         match (hdisplay, vdisplay, refresh_hz) {
+            // NVKMS also resolves these two VGA-compatible rasters in its DMT lookup.
+            (640, 400, 60) => (25_180, 656, 752, 800, 450, 452, 525, NN),
+            (640, 400, 70) => (25_180, 656, 752, 800, 412, 414, 449, PN),
             (640, 400, 85) => (31_500, 672, 736, 832, 401, 404, 445, NP),
             // NVKMS's DMT lookup differs from its established VGA timing.
             (640, 480, 60) => (25_180, 648, 744, 800, 482, 484, 525, NN),
-            (640, 480, 72) => (31_500, 664, 704, 832, 489, 492, 520, NN),
+            (640, 480, 72) => (31_500, 656, 696, 832, 481, 484, 520, NN),
             (640, 480, 75) => (31_500, 656, 720, 840, 481, 484, 500, NN),
             (640, 480, 85) => (36_000, 696, 752, 832, 481, 484, 509, NN),
             (800, 600, 60) => (40_000, 840, 968, 1056, 601, 605, 628, PP),
@@ -433,41 +426,117 @@ fn synthesize_standard_timing(
             (1920, 1440, 60) => (234_000, 2048, 2256, 2600, 1441, 1444, 1500, NP),
             (1920, 1440, 75) => (297_000, 2064, 2288, 2640, 1441, 1444, 1500, NP),
             (2048, 1152, 60) => (162_000, 2074, 2154, 2250, 1153, 1156, 1200, PP),
-            _ => {
-                let ht = hdisplay + 160;
-                let vt = vdisplay + 32;
-                let clock = (u64::from(ht) * u64::from(vt) * u64::from(refresh_hz) / 1000) as u32;
-                (
-                    clock,
-                    hdisplay + 48,
-                    hdisplay + 80,
-                    ht,
-                    vdisplay + 3,
-                    vdisplay + 9,
-                    vt,
-                    MODE_FLAG_PHSYNC | MODE_FLAG_NVSYNC,
-                )
-            }
+            (800, 600, 120) => (73_250, 848, 880, 960, 603, 607, 636, PN),
+            (1024, 768, 120) => (115_500, 1072, 1104, 1184, 771, 775, 813, PN),
+            (1280, 800, 120) => (146_250, 1328, 1360, 1440, 803, 809, 847, PN),
+            (1280, 960, 120) => (175_500, 1328, 1360, 1440, 963, 967, 1017, PN),
+            (1280, 1024, 120) => (187_250, 1328, 1360, 1440, 1027, 1034, 1084, PN),
+            // Both stock tables return vTotal == vVisible for DMT 2Dh.
+            // The common raster validation below rejects it.
+            (1400, 1050, 120) => (208_000, 1448, 1480, 1560, 1053, 1057, 1050, PN),
+            (1440, 900, 120) => (182_750, 1488, 1520, 1600, 903, 909, 953, PN),
+            (1600, 1200, 120) => (268_250, 1648, 1680, 1760, 1203, 1207, 1271, PN),
+            (1680, 1050, 120) => (245_500, 1728, 1760, 1840, 1053, 1059, 1112, PN),
+            (1792, 1344, 120) => (333_250, 1840, 1872, 1952, 1347, 1351, 1423, PN),
+            (1856, 1392, 120) => (356_500, 1904, 1936, 2016, 1395, 1399, 1474, PN),
+            (1920, 1200, 120) => (317_000, 1968, 2000, 2080, 1203, 1209, 1271, PN),
+            (1920, 1440, 120) => (380_500, 1968, 2000, 2080, 1443, 1447, 1525, PN),
+            _ => return None,
         };
-    let timing = NvkmsModeTiming {
-        pixel_clock_khz: pclk_khz,
-        hdisplay,
-        hsync_start,
-        hsync_end,
-        htotal,
-        vdisplay,
-        vsync_start,
-        vsync_end,
-        vtotal,
+    Some(edid_raster(
+        pclk_khz,
+        [hdisplay, hsync_start, hsync_end, htotal],
+        [vdisplay, vsync_start, vsync_end, vtotal],
         flags,
-        width_mm: w_mm,
-        height_mm: h_mm,
-        image_size_mm: [0; 2],
-        refresh_mhz: compute_refresh_mhz(pclk_khz, htotal, vtotal),
-        preferred: 0,
-        source: MODE_SOURCE_EDID,
-        pad: [0; 2],
+    ))
+}
+
+// Progressive GTF and CVT normal blanking for EDID's eight-pixel cells.
+// Both reserve 550 us for vertical sync and back porch and center horizontal
+// sync at the midpoint of blanking. Their rounding and clock steps differ.
+fn formula_standard_timing(
+    width: u32,
+    height: u32,
+    refresh_hz: u32,
+    use_cvt: bool,
+) -> Option<NvkmsModeTiming> {
+    let (w, h, rate) = (u64::from(width), u64::from(height), u64::from(refresh_hz));
+    // Time left in one second after reserving 550 us for each frame.
+    let available_us = 1_000_000 - 550 * rate;
+    let front = if use_cvt { 3 } else { 1 };
+    let active_lines_per_second = (h + front) * rate;
+    let sync_back_numerator = 550 * active_lines_per_second;
+    let nearest = |n: u64, d: u64| (n + d / 2) / d;
+
+    let (htotal, hsync, vtotal, vsync, clock) = if use_cvt {
+        // CVT's sync width depends on the resulting aspect ratio. Only
+        // 1280x1024 uses the seven-line pulse among EDID standard codes.
+        let vsync = if w * 3 == h * 4 {
+            4
+        } else if w * 9 == h * 16 {
+            5
+        } else if w * 5 == h * 8 {
+            6
+        } else if (width, height) == (1280, 1024) {
+            7
+        } else {
+            10
+        };
+        let vtotal = h + front + (sync_back_numerator / available_us + 1).max(vsync + 6);
+        // Duty cycle is at least 20%. Keep it as a ratio to preserve the
+        // 16-pixel blanking granularity and the 250 kHz clock step.
+        let duty = (30 * active_lines_per_second)
+            .saturating_sub(3 * available_us / 10)
+            .max(20 * active_lines_per_second);
+        let blank = 16 * (w * duty / (16 * (100 * active_lines_per_second - duty)));
+        let total = w + blank;
+        let clock = 250 * (4 * total * active_lines_per_second / available_us);
+        (total, 8 * (total / 100), vtotal, vsync, clock)
+    } else {
+        let vtotal = h + front + nearest(sync_back_numerator, available_us);
+        let line_hz = rate * vtotal;
+        // GTF uses the final line frequency for its blanking duty cycle.
+        let duty = (30 * line_hz).checked_sub(300_000)?;
+        let blank = 16 * nearest(w * duty, 16 * (100 * line_hz - duty));
+        let total = w + blank;
+        let clock = 10 * nearest(total * line_hz, 10_000);
+        (total, 8 * nearest(total, 100), vtotal, 3, clock)
     };
+    let hsync_end = (w + htotal) / 2;
+    Some(edid_raster(
+        clock as u32,
+        [
+            width,
+            (hsync_end - hsync) as u32,
+            hsync_end as u32,
+            htotal as u32,
+        ],
+        [
+            height,
+            (h + front) as u32,
+            (h + front + vsync) as u32,
+            vtotal as u32,
+        ],
+        MODE_FLAG_NHSYNC | MODE_FLAG_PVSYNC,
+    ))
+}
+
+// Stock tries DMT first, then CVT for EDID 1.4 or GTF for older revisions.
+fn synthesize_standard_timing(
+    hdisplay: u32,
+    vdisplay: u32,
+    refresh_hz: u32,
+    use_cvt: bool,
+    w_mm: u32,
+    h_mm: u32,
+) -> Option<NvkmsModeTiming> {
+    if hdisplay < 320 || vdisplay < 200 || !(24..=240).contains(&refresh_hz) {
+        return None;
+    }
+    let mut timing = standard_dmt(hdisplay, vdisplay, refresh_hz)
+        .or_else(|| formula_standard_timing(hdisplay, vdisplay, refresh_hz, use_cvt))?;
+    timing.width_mm = w_mm;
+    timing.height_mm = h_mm;
     if validate_mode_timing(
         &timing,
         MAX_DISPLAY_WIDTH,
@@ -484,6 +553,21 @@ fn synthesize_standard_timing(
 
 /// Exact CTA-861 Short Video Descriptor (VIC) timing lookup for common desktop/TV modes.
 fn cta_vic_timing(vic: u8, w_mm: u32, h_mm: u32) -> Option<NvkmsModeTiming> {
+    // CTA-861 1080i formats with alternating half-lines share the field raster.
+    let interlaced_1080 = |clock, sync_start, total| {
+        (
+            clock,
+            1920,
+            sync_start,
+            sync_start + 44,
+            total,
+            1080,
+            1084,
+            1094,
+            1125,
+            MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC | MODE_FLAG_INTERLACE,
+        )
+    };
     // CTA-861-G tables 1 and 2: all 2160p formats share a vertical raster,
     // an 88-pixel horizontal sync pulse, and positive sync polarity.
     let progressive_2160 = |clock, width, sync_start, total| {
@@ -538,6 +622,7 @@ fn cta_vic_timing(vic: u8, w_mm: u32, h_mm: u32) -> Option<NvkmsModeTiming> {
             750,
             MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC,
         ),
+        5 => interlaced_1080(74_250, 2008, 2200),
         16 => (
             148_500,
             1920,
@@ -562,6 +647,7 @@ fn cta_vic_timing(vic: u8, w_mm: u32, h_mm: u32) -> Option<NvkmsModeTiming> {
             750,
             MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC,
         ),
+        20 => interlaced_1080(74_250, 2448, 2640),
         31 => (
             148_500,
             1920,
@@ -598,6 +684,21 @@ fn cta_vic_timing(vic: u8, w_mm: u32, h_mm: u32) -> Option<NvkmsModeTiming> {
             1125,
             MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC,
         ),
+        // VIC 39 uses two equal 625-line fields and negative vertical sync.
+        39 => (
+            72_000,
+            1920,
+            1952,
+            2120,
+            2304,
+            1080,
+            1126,
+            1136,
+            1250,
+            MODE_FLAG_PHSYNC | MODE_FLAG_NVSYNC | MODE_FLAG_INTERLACE,
+        ),
+        40 => interlaced_1080(148_500, 2448, 2640),
+        46 => interlaced_1080(148_500, 2008, 2200),
         63 => (
             297_000,
             1920,
@@ -631,7 +732,9 @@ fn cta_vic_timing(vic: u8, w_mm: u32, h_mm: u32) -> Option<NvkmsModeTiming> {
     // A short descriptor selects the fractional field rate for the 24, 30,
     // 48, 60 and 120 Hz formats. VICs 1 through 3 already have a nominal
     // clock for 59.94 Hz. Keep integer-only formats such as 50 Hz unchanged.
-    let nominal_mhz = compute_refresh_mhz(pclk, ht, vt);
+    let interlaced = flags & MODE_FLAG_INTERLACE != 0;
+    let fields = if interlaced { 2 } else { 1 };
+    let nominal_mhz = compute_refresh_mhz(pclk * fields, ht, vt);
     let refresh_mhz = match nominal_mhz {
         24_000 => 23_976,
         30_000 => 29_970,
@@ -640,10 +743,13 @@ fn cta_vic_timing(vic: u8, w_mm: u32, h_mm: u32) -> Option<NvkmsModeTiming> {
         120_000 => 119_880,
         _ => nominal_mhz,
     };
-    // NVKMS rounds a progressive SVD's raster clock to the nearest 10 kHz.
-    // The reply carries the table rate even when the rounded clock differs.
-    let frame_pixels = u64::from(ht) * u64::from(vt);
-    let clock_10khz = (frame_pixels * u64::from(refresh_mhz) + 5_000_000) / 10_000_000;
+    // For interlaced SVDs the stock converter reports twice the integer field
+    // total. Its clock calculation includes one extra line across both fields,
+    // including for VIC 39. The reply retains the table's field rate.
+    let reported_vtotal = if interlaced { vt & !1 } else { vt };
+    let frame_pixels = u64::from(ht) * u64::from(reported_vtotal + u32::from(interlaced));
+    let divisor = 10_000_000 * u64::from(fields);
+    let clock_10khz = (frame_pixels * u64::from(refresh_mhz) + divisor / 2) / divisor;
     Some(NvkmsModeTiming {
         pixel_clock_khz: (clock_10khz * 10) as u32,
         hdisplay: hd,
@@ -653,7 +759,7 @@ fn cta_vic_timing(vic: u8, w_mm: u32, h_mm: u32) -> Option<NvkmsModeTiming> {
         vdisplay: vd,
         vsync_start: vss,
         vsync_end: vse,
-        vtotal: vt,
+        vtotal: reported_vtotal,
         flags,
         width_mm: w_mm,
         height_mm: h_mm,
@@ -974,10 +1080,14 @@ impl EdidTimings<'_> {
         };
 
         // 1. Base-block Detailed Timing Descriptors (4 slots at bytes 54..126).
+        // Before EDID 1.4, feature byte bit 1 marked the first DTD as preferred.
+        // In 1.4 the first DTD is preferred and the bit describes its native format.
+        let preferred_dtd = edid[19] >= 4 || edid[24] & 0x02 != 0;
         let mut slot = 0usize;
         while slot < 4 {
             let off = 54 + slot * 18;
-            if let Some(m) = parse_dtd(&edid[off..off + 18], w_mm, h_mm, slot == 0) {
+            if let Some(m) = parse_dtd(&edid[off..off + 18], w_mm, h_mm, slot == 0 && preferred_dtd)
+            {
                 if offer(m) {
                     return true;
                 }
@@ -1062,7 +1172,9 @@ impl EdidTimings<'_> {
                     _ => (h * 9) / 16,
                 };
                 let refresh = ((b1 & 0x3f) as u32) + 60;
-                if let Some(m) = synthesize_standard_timing(h, v, refresh, w_mm, h_mm) {
+                if let Some(m) =
+                    synthesize_standard_timing(h, v, refresh, edid[19] >= 4, w_mm, h_mm)
+                {
                     if offer(m) {
                         return true;
                     }
@@ -1295,6 +1407,64 @@ mod tests {
     }
 
     #[test]
+    fn cta_1080i_video_codes_report_the_wire_raster_and_field_rate() {
+        let mut base = established_edid([0; 3]);
+        base[126] = 1;
+        update_block_checksum(&mut base);
+        let mut ext = [0u8; 128];
+        ext[..10].copy_from_slice(&[2, 3, 10, 0, 0x45, 0x85, 20, 39, 40, 46]);
+        update_block_checksum(&mut ext);
+        let edid = [base, ext].concat();
+
+        let mut mode = NvkmsModeTiming::default();
+        let pos = MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC | MODE_FLAG_INTERLACE;
+        let neg_v = MODE_FLAG_PHSYNC | MODE_FLAG_NVSYNC | MODE_FLAG_INTERLACE;
+        // Stock mode-index replies for CTA VIC 5, 20, 39, 40 and 46.
+        let rows = [
+            (74_180, 59_940, [2008, 2052, 2200], [1084, 1094, 1124], pos),
+            (74_250, 50_000, [2448, 2492, 2640], [1084, 1094, 1124], pos),
+            (
+                72_060,
+                50_000,
+                [1952, 2120, 2304],
+                [1126, 1136, 1250],
+                neg_v,
+            ),
+            (
+                148_500,
+                100_000,
+                [2448, 2492, 2640],
+                [1084, 1094, 1124],
+                pos,
+            ),
+            (
+                148_350,
+                119_880,
+                [2008, 2052, 2200],
+                [1084, 1094, 1124],
+                pos,
+            ),
+        ];
+        for (i, (clock, rate, h, v, flags)) in rows.into_iter().enumerate() {
+            assert_eq!(validate_mode_index_from_edid(&edid, i as u32, &mut mode), 0);
+            assert_eq!((mode.hdisplay, mode.vdisplay), (1920, 1080));
+            assert_eq!((mode.pixel_clock_khz, mode.refresh_mhz), (clock, rate));
+            assert_eq!([mode.hsync_start, mode.hsync_end, mode.htotal], h);
+            assert_eq!([mode.vsync_start, mode.vsync_end, mode.vtotal], v);
+            assert_eq!(mode.flags, flags);
+            assert_eq!(mode.source, MODE_SOURCE_EDID);
+            assert!(validate_mode_timing(
+                &mode,
+                MAX_DISPLAY_WIDTH,
+                MAX_DISPLAY_HEIGHT,
+                MAX_PIXEL_CLOCK_KHZ
+            )
+            .is_ok());
+        }
+        assert_eq!(validate_mode_index_from_edid(&edid, 5, &mut mode), 1);
+    }
+
+    #[test]
     fn cta_short_video_descriptors_select_the_stock_clock_and_refresh() {
         let mut edid = [0u8; 256];
         edid[..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
@@ -1517,6 +1687,40 @@ mod tests {
                 Ok(())
             );
             assert_eq!(validate_mode_index_from_edid(&edid, 1, &mut mode), 1);
+        }
+    }
+
+    #[test]
+    fn preferred_dtd_follows_the_feature_byte_for_legacy_edids() {
+        let mut edid = virtual_edid();
+        // Make room for a second DTD. CTA 1080p120 uses the 1080p60 raster at twice the clock.
+        edid.copy_within(54..108, 72);
+        edid[72..74].copy_from_slice(&29_700u16.to_le_bytes()); // 297 MHz in 10 kHz units.
+        for (revision, feature, first_preferred) in [
+            (1, 0, 0),
+            (1, 2, 1),
+            (2, 0, 0),
+            (2, 2, 1),
+            (3, 0, 0),
+            (3, 2, 1),
+            (4, 0, 1),
+            (4, 2, 1),
+        ] {
+            edid[19] = revision;
+            edid[24] = feature;
+            update_block_checksum(&mut edid);
+            for (index, refresh_mhz, preferred) in [(0, 60_000, first_preferred), (1, 120_000, 0)] {
+                let mut mode = NvkmsModeTiming::default();
+                assert_eq!(validate_mode_index_from_edid(&edid, index, &mut mode), 0);
+                assert_eq!(
+                    (mode.hdisplay, mode.vdisplay, mode.refresh_mhz),
+                    (1920, 1080, refresh_mhz)
+                );
+                assert_eq!(
+                    mode.preferred, preferred,
+                    "EDID 1.{revision}, feature {feature:#04x}, mode index {index}"
+                );
+            }
         }
     }
 
@@ -2032,6 +2236,99 @@ mod tests {
             );
         }
         assert_eq!(validate_mode_index_from_edid(&edid, 2, &mut mode), 1);
+    }
+
+    #[test]
+    fn standard_timings_use_dmt_then_the_edid_revisions_timing_formula() {
+        let mut edid = established_edid([0; 3]);
+        let mut mode = NvkmsModeTiming::default();
+        let np = MODE_FLAG_NHSYNC | MODE_FLAG_PVSYNC;
+        let pn = MODE_FLAG_PHSYNC | MODE_FLAG_NVSYNC;
+        // LG 32UD99-W HDMI and DP both advertise 1152x864 at 60 Hz. The
+        // different EDID revisions select GTF and CVT respectively.
+        for (revision, pair, clock, rate, h, v, flags) in [
+            (
+                3,
+                [0x71, 0x40],
+                81_620,
+                59_997,
+                [1152, 1216, 1336, 1520],
+                [864, 865, 868, 895],
+                np,
+            ),
+            (
+                4,
+                [0x71, 0x40],
+                81_750,
+                59_959,
+                [1152, 1216, 1336, 1520],
+                [864, 867, 871, 897],
+                np,
+            ),
+            // NVKMS has two fixed VGA-compatible 640x400 standard timings.
+            (
+                4,
+                [0x31, 0x00],
+                25_180,
+                59_952,
+                [640, 656, 752, 800],
+                [400, 450, 452, 525],
+                MODE_FLAG_NHSYNC | MODE_FLAG_NVSYNC,
+            ),
+            (
+                3,
+                [0x31, 0x0a],
+                25_180,
+                70_100,
+                [640, 656, 752, 800],
+                [400, 412, 414, 449],
+                pn,
+            ),
+            (
+                4,
+                [0x31, 0x4c],
+                31_500,
+                72_809,
+                [640, 656, 696, 832],
+                [480, 481, 484, 520],
+                MODE_FLAG_NHSYNC | MODE_FLAG_NVSYNC,
+            ),
+            // AOC C24G1 advertises DMT 0Dh as an ordinary two-byte timing.
+            (
+                3,
+                [0x45, 0x7c],
+                73_250,
+                119_972,
+                [800, 848, 880, 960],
+                [600, 603, 607, 636],
+                pn,
+            ),
+            (
+                4,
+                [0x45, 0x7c],
+                73_250,
+                119_972,
+                [800, 848, 880, 960],
+                [600, 603, 607, 636],
+                pn,
+            ),
+        ] {
+            edid[19] = revision;
+            edid[38..40].copy_from_slice(&pair);
+            update_block_checksum(&mut edid);
+            assert_eq!(validate_mode_index_from_edid(&edid, 0, &mut mode), 0);
+            assert_eq!((mode.pixel_clock_khz, mode.refresh_mhz), (clock, rate));
+            assert_eq!(
+                [mode.hdisplay, mode.hsync_start, mode.hsync_end, mode.htotal],
+                h
+            );
+            assert_eq!(
+                [mode.vdisplay, mode.vsync_start, mode.vsync_end, mode.vtotal],
+                v
+            );
+            assert_eq!(mode.flags, flags);
+            assert_eq!(validate_mode_index_from_edid(&edid, 1, &mut mode), 1);
+        }
     }
 
     #[test]

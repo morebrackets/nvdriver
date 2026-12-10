@@ -75,6 +75,8 @@ const NO_FOREIGN: Foreign = Foreign {
     gpu_2068_337: 0,
     gpu_1ec0_4384: 0,
     gmmu_4a0: 0,
+    therm_7180: 0,
+    therm_7788: 0,
 };
 
 fn word(bytes: &[u8]) -> u32 {
@@ -84,10 +86,20 @@ fn word(bytes: &[u8]) -> u32 {
 /// The foreign fields as the original's constructed objects hold them.
 pub(in crate::gpu) fn foreign_of(live: &Live) -> Foreign {
     let field = |name: &str| live.foreign[name].clone().expect(name);
+    let therm = |offset| {
+        let (_, _, bytes) = live
+            .construct
+            .iter()
+            .find(|(name, at, _)| name == "Therm" && *at == offset)
+            .expect("capture initial Therm pointer state");
+        u64::from_le_bytes(bytes.as_slice().try_into().unwrap())
+    };
     Foreign {
         gpu_2068_337: field("gpu_2068_337")[0],
         gpu_1ec0_4384: word(&field("gpu_1ec0_4384")),
         gmmu_4a0: word(&field("gpu_1f90_4a0")),
+        therm_7180: therm(0x7180),
+        therm_7788: therm(0x7788),
     }
 }
 
@@ -106,6 +118,18 @@ pub(in crate::gpu) fn constructed(live: &Live) -> Constructed {
     gv100(&mut Fixture::default(), foreign_of(live))
         .unwrap()
         .unwrap()
+}
+
+#[test]
+fn foreign_thermal_state_is_preserved_without_fabricating_addresses() {
+    let foreign = Foreign {
+        therm_7180: 0x1234,
+        therm_7788: 0x5678,
+        ..NO_FOREIGN
+    };
+    let built = gv100(&mut Fixture::default(), foreign).unwrap().unwrap();
+    assert_eq!(built.states.therm_load.therm_7180, foreign.therm_7180);
+    assert_eq!(built.states.therm_load.therm_7788, foreign.therm_7788);
 }
 
 /// Compares every pointer the OBJTMR constructor stores with the oracle's
@@ -253,12 +277,9 @@ fn every_field_equals_the_object_the_original_constructs() {
         }
     }
     // Every field of the image was compared, except the three that live in
-    // other engines' objects (taken from the oracle as `Foreign`) and Therm's
-    // two relocated callback pointers (+0x7180, +0x7788) verified in Therm Load.
+    // other engines' objects (taken from the oracle as `Foreign`).
     for key in bytes.keys() {
-        let foreign = matches!(key.0, "Perf" | "MemorySystem" | "KernelGmmu")
-            || (key.0 == "Therm"
-                && ((0x7180..0x7188).contains(&key.1) || (0x7788..0x7790).contains(&key.1)));
+        let foreign = matches!(key.0, "Perf" | "MemorySystem" | "KernelGmmu");
         assert!(
             foreign || seen.contains(key),
             "{}+{:x} not in the oracle",

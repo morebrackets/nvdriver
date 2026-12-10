@@ -1,0 +1,43 @@
+# Raw transcript: NVML and CUDA client path on GB203 with nvidia_rs (2026-12-10)
+# Host: Nobara 43, kernel 7.0.5-200.nobara.fc43.x86_64, userspace 590.48.01
+# Driver: nvdriver master f2ccce07, externally built; stock nvidia/nvidia_drm/
+# nvidia_modeset/nvidia_uvm removed before loading nvidia_rs.
+
+$ sudo modprobe -r nvidia_drm nvidia_modeset nvidia_uvm nvidia
+$ lsmod | grep -c '^nvidia '
+0
+$ sudo insmod kernel-open/nvidia_rs.ko pci_target=0000:05:00.0 gsp_abi=580 gsp_route_trace=1
+[ 5352.955133] nvidia_rs: /proc/driver/nvidia already exists; skipping procfs tree
+[ 5352.955367] nvidia_rs: /dev/nvidia-rsctl protocol 2 (runtime_engines=1)
+
+$ timeout 10 nvidia-smi -L
+GPU 0: NVIDIA GeForce RTX 5070 Ti (UUID: GPU-204a1c74-c9e5-4e4a-8d7d-b96b8bc30838)
+rc=0
+
+$ nvidia-smi --query-gpu=driver_version,name,memory.total,clocks.sm,temperature.gpu --format=csv
+driver_version, name, memory.total [MiB], clocks.current.sm [MHz], temperature.gpu
+590.48.01, NVIDIA GeForce RTX 5070 Ti, 16303 MiB, 412 MHz, 29
+rc=0
+
+$ nvidia-smi -q | head -12
+==============NVSMI LOG==============
+Timestamp : Thu Dec 10 17:43:48 2026
+Driver Version : 590.48.01
+CUDA Version : 13.1
+Attached GPUs : 1
+GPU 00000000:05:00.0
+    Product Name : NVIDIA GeForce RTX 5070 Ti
+    Product Brand : GeForce
+    Product Architecture : Blackwell
+
+# libcuda.so.1 (590.48.01), through the same /dev/nvidia* nodes, via ctypes:
+cuInit(0)                                  -> 0
+cuDeviceGet(&dev, 0)                       -> 0, dev=0
+cuCtxCreate_v2(&ctx, 0, 0)                 -> 0, ctx=0x558f96c108d0
+cuMemAlloc_v2(&p, 1 MiB)                   -> 0, p=139735995514880 (0x7f1a0e000000)
+cuMemFree_v2(p)                            -> 0
+cuCtxDestroy_v2(ctx)                       -> 0
+rc=0
+
+# Teardown: rmmod nvidia_rs_modeset nvidia_rs, stock modules re-bound, stock
+# nvidia-smi -L answers again; no task in D, plasmalogin active.

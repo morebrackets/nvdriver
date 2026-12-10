@@ -42,7 +42,7 @@
 # result=pass in summary.txt means every step completed; it is no parity verdict (the stock reference results
 # are kept beside the run, in RUN/reference, for comparing afterwards).
 # The kernel log is streamed to disk the whole time. After every step: taint and stuck-task check; a
-# new oops/soft-lockup/machine-check taint or a task stuck in uninterruptible sleep stops the
+# new oops/soft-lockup/machine-check taint or any task stuck in uninterruptible sleep stops the
 # remaining steps, and so does a timeout. A separate watchdog restarts the machine through sysrq
 # (after saving the kernel log and blocked-task stacks) when a step overruns its budget by 60 s.
 # nvidia_rs is never unloaded and the normal `reboot` path is not used: both would run the driver's
@@ -176,9 +176,37 @@ d_state_pids() {
         esac
     done
 }
+PF_KTHREAD=2097152 # 0x00200000, include/linux/sched.h; bit in field 9 (flags) of /proc/PID/stat
+# 0 when a task that stays in D must stop the run (AGENTS.md section 2 is about the driver's tasks):
+# - its name is a driver thread's (nv_open_q, nvidia*), the check AGENTS.md section 2 gives;
+# - its kernel stack has a frame in a driver module ([nvidia*]) or a driver function (nvidia_, nv_rs_, uvm_);
+# - its stack cannot be read (not root: /proc/PID/stack needs CAP_SYS_ADMIN) and it is not a kernel thread,
+#   e.g. a CUDA or nvidia-smi process blocked in an open: cannot tell, so it counts.
+# A kernel thread without a driver name or frame (an f2fs checkpoint or a kworker flushing writeback after a
+# benchmark) does not count; stuck_pids names it on stderr instead.
+driver_task() { # driver_task PID
+    local comm stack stat rest flags
+    comm=$(cat "/proc/$1/comm" 2>/dev/null)
+    case "$comm" in *nv_open_q*|*nvidia*) return 0 ;; esac
+    stack=$(cat "/proc/$1/stack" 2>/dev/null)
+    if [ -n "$stack" ]; then
+        printf '%s\n' "$stack" | grep -Eq '\[nvidia|nvidia_|nv_rs_|uvm_'
+        return
+    fi
+    stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1   # gone meanwhile
+    rest=${stat##*) }
+    # shellcheck disable=SC2086
+    set -- $rest
+    flags=${7:-0}
+    [ $(( flags & PF_KTHREAD )) -eq 0 ]
+}
 # PIDs that stay in D across three samples over ~10 s, without nvidia_rs's parked runtime thread
-# (kernel-open/nvidia/gpu_owner.c nv_rs_runtime_park: wait_event_timeout, i.e. D, by design).
-stuck_pids() {
+# (kernel-open/nvidia/gpu_owner.c nv_rs_runtime_park: wait_event_timeout, i.e. D, by design). `stuck_pids all` counts
+# every such task: the trial itself (run) keeps that conservative rule, since a stalled filesystem under the run
+# directory would also delay the watchdog's diagnostics before its sysrq restart. `stuck_pids driver` counts only
+# driver tasks (driver_task): the reference run of prepare, where a slow f2fs checkpoint after the benchmark was a
+# false alarm; the others are named on stderr.
+stuck_pids() { # stuck_pids all|driver
     local a b c p stack comm
     a=" $(d_state_pids | tr '\n' ' ') "
     sleep 5
@@ -192,14 +220,36 @@ stuck_pids() {
         comm=$(cat "/proc/$p/comm" 2>/dev/null)
         case "$stack" in *nv_rs_runtime_park*) continue ;; esac
         case "$comm:$stack" in nvidia_rs_rt*:) continue ;; esac   # stack unreadable: cannot tell
-        echo "$p"
+        if [ "$1" = all ] || driver_task "$p"; then
+            echo "$p"
+        else
+            echo "note: pid $p ($(printf '%q' "$comm")) in D for ~10 s without a driver name or frame; not counted" >&2
+        fi
     done
 }
-describe_pids() {
+# "PID:comm" for each PID, for messages; a task sets its own name, so control characters are escaped (%q).
+name_pids() {
     local p
+    for p in "$@"; do printf '%s:%q ' "$p" "$(cat "/proc/$p/comm" 2>/dev/null)"; done
+}
+# Each PID's stat line and kernel stack. /proc/PID/stack needs CAP_SYS_ADMIN: as a user, sudo -n (no prompt, cached
+# credentials only) under a 5 s timeout, so a stop is never delayed by a password prompt. DESCRIBED_STACKS counts the
+# stacks that could be read; a stack that could not is marked with the root command that captures it.
+describe_pids() {
+    local p stack
+    DESCRIBED_STACKS=0
     for p in "$@"; do
-        echo "--- pid $p: $(cut -c1-120 "/proc/$p/stat" 2>/dev/null)"
-        cat "/proc/$p/stack" 2>/dev/null
+        echo "--- pid $p: $(cut -c1-120 "/proc/$p/stat" 2>/dev/null | tr -c '[:print:]\n' '?')"
+        stack=$(cat "/proc/$p/stack" 2>/dev/null)
+        if [ -z "$stack" ] && [ "$(id -u)" -ne 0 ]; then
+            stack=$(timeout -k 2 5 sudo -n cat "/proc/$p/stack" 2>/dev/null)
+        fi
+        if [ -n "$stack" ]; then
+            printf '%s\n' "$stack"
+            DESCRIBED_STACKS=$((DESCRIBED_STACKS + 1))
+        else
+            echo "(stack not readable without root; capture it before rebooting: sudo cat /proc/$p/stack)"
+        fi
     done
 }
 # Processes holding a framebuffer or DRM card node (X, a compositor, a display manager greeter).
@@ -380,11 +430,22 @@ worst_case_minutes() {
 ref_healthy() { # ref_healthy WHEN
     local t new stuck
     # the taint is read after the ~10 s stuck-task sampling, so a stop bit raised meanwhile counts too
-    stuck=$(stuck_pids | tr '\n' ' ')
+    stuck=$(stuck_pids driver | tr '\n' ' ')
     t=$(cat /proc/sys/kernel/tainted)
     new=$(( t & ~REF_TAINT0 & TAINT_STOP_MASK ))
-    { [ "$new" -eq 0 ] && [ -z "${stuck// /}" ]; } \
-        || die "kernel unhealthy $1 (tainted $t, new bits $new, stuck tasks [${stuck}]): reference run stopped; do not open /dev/nvidia* again in this boot"
+    { [ "$new" -eq 0 ] && [ -z "${stuck// /}" ]; } && return
+    local where
+    # shellcheck disable=SC2086
+    { describe_pids $stuck > "$PREP/stuck.txt"; } 2>/dev/null
+    if [ -z "${stuck// /}" ]; then
+        where="no stuck tasks"
+    elif [ "${DESCRIBED_STACKS:-0}" -gt 0 ]; then
+        where="stacks in $PREP/stuck.txt"
+    else
+        where="stacks not readable without root, capture commands in $PREP/stuck.txt"
+    fi
+    # shellcheck disable=SC2086
+    die "kernel unhealthy $1 (tainted $t, new bits $new, stuck tasks [$(name_pids $stuck)]; $where): reference run stopped; do not open /dev/nvidia* again in this boot"
 }
 # A timed-out reference step is a stop signal, not something to go past.
 ref_check() { # ref_check WHAT RC
@@ -813,7 +874,7 @@ step() { # step NAME BUDGET_SECONDS CMD... (CMD must be a program, not a shell f
 health() {
     local t new stuck
     # the taint is read after the ~10 s stuck-task sampling, so a stop bit raised meanwhile counts too
-    stuck=$(stuck_pids | tr '\n' ' ')
+    stuck=$(stuck_pids all | tr '\n' ' ')
     t=$(cat /proc/sys/kernel/tainted)
     new=$(( t & ~TAINT0 & TAINT_STOP_MASK ))
     echo "health after $(cat "$RUN/step"): tainted=$t new_stop_bits=$new stuck=[${stuck}]" >> "$RUN/summary.txt"
@@ -937,7 +998,7 @@ run() {
     holders=$(display_holders)
     [ -z "$holders" ] || die "processes hold the display (stop X / the display manager, e.g. sudo sv down <dm>):
 $holders"
-    [ -z "$(stuck_pids)" ] || die "tasks are already stuck in uninterruptible sleep; not starting"
+    [ -z "$(stuck_pids all)" ] || die "tasks are already stuck in uninterruptible sleep; not starting"
     case " $(cat /proc/cmdline) " in *" panic="[1-9]*) ;; *) log "WARN: no panic=<seconds> on the kernel command line: a kernel panic would freeze instead of restarting" ;; esac
     TAINT0=$(cat /proc/sys/kernel/tainted)
 
@@ -955,7 +1016,7 @@ EOF
     # the prompt may have been open a while: the kernel must still be as healthy as when the checks above ran
     # (same TAINT0 baseline, so a stop bit raised meanwhile stops here)
     local t_now stuck_now
-    stuck_now=$(stuck_pids | tr '\n' ' ')
+    stuck_now=$(stuck_pids all | tr '\n' ' ')
     t_now=$(cat /proc/sys/kernel/tainted)
     [ $(( t_now & ~TAINT0 & TAINT_STOP_MASK )) -eq 0 ] && [ -z "${stuck_now// /}" ] \
         || die "kernel unhealthy since the checks (tainted $t_now, was $TAINT0; stuck [${stuck_now}]); not starting"

@@ -389,20 +389,17 @@ impl<A: RmAlloc> Table<A> {
         status::OK
     }
 
-    /// `eventDestruct_IMPL`: the registration leaves the source's list.
-    /// Returns the removed [`Event`] (if any) so callers can cancel/drain any queued
-    /// kernel callbacks for that registration.
-    pub fn destruct(&mut self, client: u32, handle: u32) -> Option<Event> {
-        let mut removed = None;
-        let len = self.events.len();
-        for idx in 0..len {
-            if self.events[idx]
-                .is_some_and(|event| event.client == client && event.handle == handle)
-            {
-                removed = self.events.clear_slot(idx).or(removed);
-            }
-        }
-        removed
+    /// `eventDestruct_IMPL` and `CliDelObjectEvents`: the first registration at slot `from`
+    /// or later that is the event `handle`, or is on the freed object `handle`, leaves its
+    /// list. Returns its slot: a drain resumes after it.
+    pub fn release(&mut self, client: u32, handle: u32, from: usize) -> Option<(usize, Event)> {
+        let idx = from
+            + self.events.iter().skip(from).position(|slot| {
+                slot.is_some_and(|event| {
+                    event.client == client && (event.handle == handle || event.source == handle)
+                })
+            })?;
+        Some((idx, self.events.clear_slot(idx)?))
     }
 }
 
@@ -429,5 +426,36 @@ mod tests {
         table.alloc_os_event(1, &mut top2).unwrap();
         assert_eq!(word(&top2, 12), status::OK.0);
         assert_eq!(table.record(0xc1d0_0001, 11).unwrap().serial, 2);
+    }
+
+    /// `release` scans from `from`: earlier slots are left alone and later matches are
+    /// found, in adjacent slots and in the last one.
+    #[test]
+    fn release_resumes_at_the_given_slot() {
+        let mut table = Table::<DefaultAlloc>::new();
+        for (handle, source) in [(0xe0, 0x50), (0xe1, 0x50), (0xe2, 0x51), (0xe3, 0x50)] {
+            *table.events.ensure_slot().unwrap() = Some(Event {
+                client: 1,
+                handle,
+                class: CLASS_OS_EVENT,
+                source,
+                notify_index: 0,
+                record: 1,
+                callback_fn: 0,
+                callback_arg: 0,
+                nonstall: false,
+                gpu_id: 0,
+            });
+        }
+        let mut release = |from| {
+            let (idx, event) = table.release(1, 0x50, from)?;
+            Some((idx, event.handle))
+        };
+        assert_eq!(release(1), Some((1, 0xe1)));
+        assert_eq!(release(2), Some((3, 0xe3)));
+        assert_eq!(release(4), None);
+        assert_eq!(release(0), Some((0, 0xe0)));
+        assert_eq!(release(1), None);
+        assert_eq!(table.events.count(), 1);
     }
 }

@@ -14,13 +14,15 @@ import time
 
 def train_update(model, optimizer, batches, loss_sum, *, sync_each=False, autocast=nullcontext,
                  scaler=None, loss_normalizer=None):
-    """Accumulate one optimizer update from a sequence of (input, target) batches.
+    """Accumulate one optimizer update from a finite iterable of (input, target) batches.
 
-    Sum the loss over target elements. DDP ranks must use the same number of
+    Keep this update's batches so the loss sum is normalized over the targets
+    used for backpropagation. DDP ranks must use the same number of
     microbatches. The default normalizer requires equal target counts across
     ranks. For masked labels, pass the valid count as a host scalar. In DDP,
     pass the global valid count divided by world size on every rank.
     """
+    batches = tuple(batches)
     sizes = [target.numel() for _, target in batches]
     if not sizes or not min(sizes):
         raise ValueError("an update requires nonempty microbatches")
@@ -66,8 +68,10 @@ def benchmark(torch, dist, args, device, rank, world_size, sync_each):
               if args.fp16 else None)
     generator = torch.Generator().manual_seed(1000 + rank)
     shape = (args.batch, args.sequence, args.width)
-    batches = [(torch.randn(shape, generator=generator).to(device),
-                torch.randn(shape, generator=generator).to(device)) for _ in range(args.accumulate)]
+    batches = tuple(
+        (torch.randn(shape, generator=generator).to(device), torch.randn(shape, generator=generator).to(device))
+        for _ in range(args.accumulate)
+    )
     loss_sum = partial(torch.nn.functional.mse_loss, reduction="sum")
     update = partial(train_update, model, optimizer, batches, loss_sum,
                      sync_each=sync_each, autocast=autocast, scaler=scaler)

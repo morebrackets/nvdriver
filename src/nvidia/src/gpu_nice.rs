@@ -19,8 +19,8 @@ pub const MAX_TRACKED_PIDS: usize = 64;
 pub const MAX_OVERRIDE_ONLY_PIDS: usize = 16;
 /// Maximum simultaneously tracked active TSGs (`0xa06c`).
 pub const MAX_TRACKED_TSGS: usize = 256;
-/// Maximum simultaneously tracked channel handles across active TSGs.
-pub const MAX_TRACKED_CHANNELS: usize = 512;
+/// Maximum simultaneously tracked channel handles across active TSGs: one per channel ID of a GPU.
+pub const MAX_TRACKED_CHANNELS: usize = 2048;
 /// Maximum runtime-configurable extra desktop/compositor comm names.
 pub const MAX_CUSTOM_DESKTOP_COMMS: usize = 16;
 /// Number of periodic poller ticks (~250ms each) to back off after an ambiguous/timed-out

@@ -31,8 +31,7 @@ pub enum ChannelStop {
     Unconfirmed,
 }
 
-/// What unconfirmed stops ([`ChannelStop::Unconfirmed`]) made of the page tree of a GPU VA
-/// space, for a backend with one page tree per GPU VA space. Not in stock (see above).
+/// Retention state for a backend with one page tree per GPU VA space.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TreeHold {
     /// Every channel stop in the GPU VA space was confirmed.
@@ -44,6 +43,10 @@ pub enum TreeHold {
     /// The GPU VA space went after that (`va_space::Backend::keep_gpu_va_space`): the tree
     /// and every mapping in it stay as they were while the GPU may still walk it.
     Kept,
+    PendingUnset,
+    PendingRootRetirement,
+    /// RM detached the root, but stale translations may still reach its semaphore pools.
+    PendingInvalidation,
 }
 
 impl TreeHold {
@@ -53,11 +56,9 @@ impl TreeHold {
         self != Self::Normal
     }
 
-    /// The tree gets the mappings made for every GPU VA space of the file at once (an eager
-    /// managed mapping), and loses them again when that fails. A kept tree does neither:
-    /// what the GPU may still walk there stays as it was kept.
+    /// Only registered trees participate in eager managed mappings and their rollback.
     pub fn takes_new_mappings(self) -> bool {
-        self != Self::Kept
+        matches!(self, Self::Normal | Self::Unstopped)
     }
 }
 

@@ -71,6 +71,31 @@ class UpdateScheduling(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch not installed")
 class TorchMath(unittest.TestCase):
+    def test_one_update_reads_each_loader_microbatch_once(self):
+        import torch
+
+        inputs = torch.arange(1, 6, dtype=torch.float64).view(-1, 1)
+        reads = []
+
+        class Samples(torch.utils.data.TensorDataset):
+            def __getitem__(self, index):
+                reads.append(index)
+                return super().__getitem__(index)
+
+        for one_shot in (True, False):
+            with self.subTest(one_shot=one_shot):
+                reads.clear()
+                loader = torch.utils.data.DataLoader(Samples(inputs, 3 * inputs), batch_size=2)
+                model = torch.nn.Linear(1, 1, bias=False, dtype=torch.float64)
+                torch.nn.init.zeros_(model.weight)
+                optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+                loss_sum = torch.nn.MSELoss(reduction="sum")
+                losses = train_update(model, optimizer, iter(loader) if one_shot else loader, loss_sum)
+                self.assertEqual(reads, list(range(5)))
+                self.assertEqual(len(losses), 3)
+                # Mean squared error over five targets gives gradient -66 at weight zero.
+                self.assertAlmostEqual(model.weight.item(), 6.6)
+
     def test_ddp_digest_covers_every_parameter(self):
         import torch
         from pytorch_nccl_cudnn_parity import ddp_parameter_digests
@@ -198,7 +223,7 @@ class TorchMath(unittest.TestCase):
             patch.object(parity.torch.backends.cudnn, "version", return_value=None),
             patch.object(parity.torch.cuda.nccl, "version", return_value=(2, 21)),
             patch.object(parity.torch.cuda, "get_device_name", return_value="fixture"),
-            patch.object(parity, "run_single_gpu_suite", return_value={}),
+            patch.object(parity, "run_single_gpu_suite", return_value={"cuda_graph_matches_eager": True}),
             patch.object(parity.mp, "get_context", return_value=SimpleNamespace(Queue=lambda: results)),
             patch.object(parity.mp, "spawn", side_effect=fake_spawn),
             patch.object(parity.dist, "is_available", return_value=True),

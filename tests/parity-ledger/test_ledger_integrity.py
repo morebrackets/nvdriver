@@ -15,8 +15,12 @@ Fails if:
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import re
+import shutil
+import subprocess
+import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -41,6 +45,28 @@ REQUIRED_DOMAINS = (
 )
 
 FILE_PATH_RE = re.compile(r"(?:src|kernel-open|tools|tests|docs)/[A-Za-z0-9_./-]+\.(?:rs|c|h|py|sh|md)")
+
+
+class LedgerValidationOrderTest(unittest.TestCase):
+    def test_stale_ledger_stops_before_build(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            tools = root / "tools"
+            tools.mkdir()
+            shutil.copy(ROOT / "tools" / "validate_all.sh", tools)
+            (tools / "build_parity_ledger.py").write_text("raise SystemExit(4)\n")
+            stock = root / "stock"
+            (stock / "nvidia").mkdir(parents=True)
+            (stock / "nvidia" / "nv-kernel.o_binary").touch()
+            result = subprocess.run(
+                ["bash", str(tools / "validate_all.sh"), "--offline"],
+                env=dict(os.environ, NV_RS_STOCK_KMODS_DIR=str(stock)),
+                text=True, capture_output=True,
+            )
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), [
+                "FAIL parity_ledger_strict (see target/validate-logs/parity_ledger_strict.log)",
+            ])
 
 
 class RelocatedNvKmsTableTest(unittest.TestCase):
@@ -76,6 +102,44 @@ class RelocatedNvKmsTableTest(unittest.TestCase):
             with tempfile.TemporaryDirectory() as t:
                 with self.assertRaises(RuntimeError):
                     mod.nvkms_param_sizes(self.fixture(pathlib.Path(t),32,count,section))
+
+
+class RmClassesAuditTest(unittest.TestCase):
+    def load_generator(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("ledger", ROOT / "tools/build_parity_ledger.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_primary_classes_cover_every_architecture_row(self) -> None:
+        entries = {e["id"]: e for e in self.load_generator().audit_rm_classes()}
+        arch_rows = [e for key, e in entries.items() if key.startswith("arch:")]
+        self.assertEqual(len(arch_rows), 8)
+        self.assertEqual([e["id"] for e in arch_rows if e["status"] != "PORTED"], [])
+        # Maxwell 1 compute, graphics, channel and copy classes from primary_classes.
+        for cls in ("0xb0c0", "0xb097", "0xb06f", "0xb0b5"):
+            self.assertEqual(entries[cls]["status"], "PORTED", cls)
+
+    def test_missing_primary_classes_fails_closed(self) -> None:
+        import shutil
+        import tempfile
+
+        mod = self.load_generator()
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            for rel in (
+                "src/nvidia/src/rmapi/providers/class_db_gv100.rs",
+                "src/nvidia/src/rmapi/providers/class_db.rs",
+                "src/nvidia/src/gpu/chip_arch.rs",
+            ):
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy(ROOT / rel, root / rel)
+            chip_arch = root / "src/nvidia/src/gpu/chip_arch.rs"
+            chip_arch.write_text(chip_arch.read_text().replace("fn primary_classes", "fn renamed_classes"))
+            mod.ROOT = root
+            with self.assertRaisesRegex(RuntimeError, "primary_classes"):
+                mod.audit_rm_classes()
 
 
 class ParityLedgerIntegrityTest(unittest.TestCase):

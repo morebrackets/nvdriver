@@ -158,6 +158,48 @@ class IoctlCaptureTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(json.loads(baseline.read_text()), [])
 
+    def test_inforom_object_input_selector(self) -> None:
+        for pin, expected in (
+            ("4543430000", "454343"),
+            ("454343ffff", "454343"),
+            ("454343", None),
+            ("bad hex", None),
+            (None, None),
+        ):
+            with self.subTest(pin=pin):
+                record = _make_rm_control_record("/dev/nvidiactl", 0x2080014b, 5, 0)
+                record["pin"] = pin
+                self.assertEqual(replay_diff.step_of(record).get("inforom_object"), expected)
+
+    def test_inforom_alignment_distinguishes_objects_and_preserves_legacy_labels(self) -> None:
+        def query(tag, status):
+            record = _make_rm_control_record("/dev/nvidiactl", 0x2080014b, 5, status)
+            record["pin"] = (tag + bytes(2)).hex()
+            return replay_diff.step_of(record)
+
+        obd, pwr, ecc = query(b"OBD", 0), query(b"PWR", 0x57), query(b"ECC", 0)
+        gold = [obd, pwr]
+        issues, metrics = replay_diff.analyze_workload("smi", gold, [obd, ecc, pwr])
+        self.assertEqual(issues, [
+            "smi: extra in ours: control cmd=0x2080014b inforom_object=454343 status=0",
+        ])
+        self.assertEqual(metrics["status_matches"], 2)
+        changed = dict(pwr, status=0)
+        issues, _ = replay_diff.analyze_workload("smi", gold, [obd, changed])
+        self.assertEqual(issues, [
+            "smi: control cmd=0x2080014b inforom_object=505752: stock status=87 size=5 ours status=0 size=5",
+        ])
+        legacy = [{k: v for k, v in step.items() if k != "inforom_object"} for step in gold]
+        for left, right in ((legacy, gold), (gold, legacy)):
+            with self.subTest(left=left, right=right):
+                self.assertEqual(replay_diff.analyze_workload("smi", left, right)[0], [])
+        # A partial trace must retain the legacy label rather than split a query
+        # whose selector was not recorded.
+        issues, _ = replay_diff.analyze_workload("smi", gold, [legacy[0], changed])
+        self.assertEqual(issues, [
+            "smi: control cmd=0x2080014b: stock status=87 size=5 ours status=0 size=5",
+        ])
+
     def test_shim_compiles_cleanly_and_preserves_errno_on_non_nvidia_fd(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -244,6 +286,35 @@ int main(void) {
             )
             subprocess.run([str(probe_bin)], env=env, check=True)
             self.assertFalse((root / "out.jsonl").exists())
+
+    def test_controls_cli_reproduces_stock_table(self) -> None:
+        capture = ROOT / "captures" / "golden" / "stock-620.73.04.json"
+        expected = (ROOT / "captures" / "golden" / "controls.tsv").read_text()
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "tools/ioctl_capture/replay_diff.py"),
+             "controls", str(capture)], capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines()[0], "# cmd\tparams_size\tstatus\tcount")
+        self.assertEqual(
+            result.stdout.splitlines()[1:],
+            [line for line in expected.splitlines() if line and not line.startswith("#")],
+        )
+
+    def test_controls_cli_rejects_malformed_input_without_partial_output(self) -> None:
+        good = {"kind": "control", "cmd": 1, "size": 4, "status": 0}
+        for bad in [dict(good, size=None), dict(good, cmd=True), dict(good, status=-1),
+                    {"kind": "control", "cmd": 1, "size": 4}]:
+            with self.subTest(bad=bad), tempfile.TemporaryDirectory() as td:
+                path = Path(td) / "golden.json"
+                path.write_text(json.dumps({"workloads": {"sample": [good, bad]}}))
+                result = subprocess.run(
+                    [sys.executable, str(ROOT / "tools/ioctl_capture/replay_diff.py"),
+                     "controls", str(path)], capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("sample: incomplete RM control record", result.stderr)
 
     def test_golden_controls_tsv_matches_stock_capture(self) -> None:
         capture = ROOT / "captures" / "golden" / "stock-620.73.04.json"

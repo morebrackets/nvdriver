@@ -34,6 +34,13 @@ static int mock_ioctl(int fd, unsigned long request, ...)
         id = reply->crtc_id;
     } else if (request == DRM_IOCTL_NVIDIA_GET_CRTC_CRC32) {
         id = va_arg(args, struct drm_nvidia_get_crtc_crc32_params *)->crtc_id;
+    } else if (request == DRM_IOCTL_MODE_GETCRTC) {
+        struct drm_mode_crtc *crtc = va_arg(args, struct drm_mode_crtc *);
+        if (crtc->crtc_id != CRTC_ID)
+            abort();
+        crtc->mode_valid = 0;
+        va_end(args);
+        return 0;
     } else {
         abort();
     }
@@ -79,8 +86,8 @@ class DesktopCrcTests(unittest.TestCase):
                 ("v2 returns CRC on virtual CRTC", 0, (errno.ENODEV, 0), missing, 1),
                 ("v1 ignores missing CRTC", 0, unavailable, (errno.ENODEV, errno.ENOENT), 1),
                 ("v2 ignores missing CRTC", 0, unavailable, (errno.ENOENT, errno.ENODEV), 1),
-                ("nonzero GPU ID", 1, unavailable, missing, 1),
-                ("existing unsupported response", 1, (errno.EOPNOTSUPP, 0), missing, 0),
+                ("nonzero GPU ID", 1, unavailable, missing, 0),
+                ("existing unsupported response", 1, (errno.EOPNOTSUPP, 0), missing, 1),
             ]
             for name, gpu, valid_errors, missing_errors, expected in cases:
                 with self.subTest(name=name):

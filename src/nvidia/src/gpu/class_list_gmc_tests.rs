@@ -254,3 +254,71 @@ fn repeated_emitted_class_skips_redundant_engine_queries() {
     assert_eq!(out, [0xf001]);
     assert_eq!(queries.get(), 2);
 }
+
+#[test]
+fn local_class_route_matches_previous_gate_for_all_boot42_tuples() {
+    for profile in crate::profile::PROFILES {
+        for arch in 0..64u32 {
+            for implementation in 0..16u32 {
+                let old = if arch == 0x19 {
+                    profile
+                        .class_db
+                        .iter()
+                        .find(|r| r.chip_id == 0x190 | implementation)
+                        .map(|r| r.classes)
+                } else {
+                    None
+                };
+                assert_eq!(local_class_db(profile, arch << 4, implementation), old);
+            }
+        }
+    }
+}
+
+#[test]
+fn metadata_does_not_grant_new_local_route_permission() {
+    use crate::profile::ChipClasses;
+    static OLD: [(u32, Eng); 1] = [(1, Eng::Gpu)];
+    static FUTURE: [(u32, Eng); 2] = [(1, Eng::Gpu), (2, Eng::Reported(ReportedEngine::Caps(80)))];
+    let databases = [
+        ChipClasses {
+            name: "existing",
+            chip_id: 0x192,
+            classes: &OLD,
+        },
+        ChipClasses {
+            name: "same-family-unreviewed",
+            chip_id: 0x195,
+            classes: &FUTURE,
+        },
+        ChipClasses {
+            name: "synthetic",
+            chip_id: 0x3f1,
+            classes: &FUTURE,
+        },
+    ];
+    assert_eq!(
+        admitted_class_db(&databases, LOCAL_CLASS_CHIPS, 0x190, 2),
+        Some(&OLD[..])
+    );
+    assert_eq!(
+        admitted_class_db(&databases, LOCAL_CLASS_CHIPS, 0x190, 5),
+        None
+    );
+    assert_eq!(
+        admitted_class_db(&databases, LOCAL_CLASS_CHIPS, 0x3f0, 1),
+        None
+    );
+    // An explicitly reviewed synthetic route can reuse the same selector
+    // and class-list implementation, without changing the old route.
+    let routes = [0x192, 0x3f1];
+    assert_eq!(
+        admitted_class_db(&databases, &routes, 0x190, 2),
+        Some(&OLD[..])
+    );
+    assert_eq!(
+        admitted_class_db(&databases, &routes, 0x3f0, 1),
+        Some(&FUTURE[..])
+    );
+    assert_eq!(admitted_class_db(&databases, &routes, 0x3f1, 0), None);
+}

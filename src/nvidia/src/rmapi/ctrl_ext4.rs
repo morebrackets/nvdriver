@@ -7,6 +7,7 @@
 //! and [`dispatch`] are `#[inline(never)]` so kernel stack usage stays <= 1,024 bytes, and
 //! buffer clears use `core::hint::black_box(0)` so LLVM emits zero `memset`/`memcpy` calls.
 use crate::le::idx::{put_u32, u32 as get_u32};
+use crate::rmapi::ctrl_common::{zero_and_return, zero_slice};
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
 
@@ -306,22 +307,6 @@ pub const CMD_VOLT_F2_F212: u32 = 0x2080_f212;
 pub const CMD_VOLT_F2_F214: u32 = 0x2080_f214;
 /// `_nv058702rm` (9220 B): GV100 REA-verified (`st0=0x40`, `stA=0x40`).
 pub const CMD_VOLT_F2_F219: u32 = 0x2080_f219;
-
-#[inline(never)]
-fn zero_slice(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        *b = core::hint::black_box(0);
-    }
-}
-
-#[inline(never)]
-fn zero_and_return(params: &mut [u8], len: usize, ret: NvStatus) -> NvStatus {
-    if params.len() < len {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    zero_slice(&mut params[..len]);
-    ret
-}
 
 /// `0x20804003` (`_nv058675rm`): `u32@4 > 0x80` -> `INVALID_ARGUMENT`, `0` -> `OK`.
 #[inline(never)]

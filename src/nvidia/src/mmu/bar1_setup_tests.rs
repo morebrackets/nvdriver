@@ -164,7 +164,7 @@ impl Io for Replay<'_> {
         self.expect(&format!("x:{address:x}"));
         Ok(())
     }
-    fn bar2_place(&mut self, bytes: u32) -> Result<u32, NvStatus> {
+    fn bar2_place(&mut self, _address: u64, bytes: u32) -> Result<u32, NvStatus> {
         let token = self.peek().expect("a placement");
         let fields: Vec<&str> = token.split(':').collect();
         assert_eq!(
@@ -586,12 +586,79 @@ struct Recorder {
     bar0: Vec<String>,
     bar2: Vec<String>,
     levels: Vec<u64>,
+    released: Vec<u64>,
+    fail_release_level: bool,
+    fail_bar2_place: bool,
+    bar2_drops: Vec<(u32, u32)>,
     next_bar2: u32,
+    bind_status: u32,
+    bind_timeout: NvStatus,
+    bar1_block: u32,
+    fail_bar1_enable: bool,
+    bar1_block_read: Option<Result<u32, NvStatus>>,
+    mmu_control: u32,
+    invalidate_ack_remaining: usize,
+    mmu_control_after_invalidate: Option<u32>,
+    invalidate_commands: usize,
+    stall_on_invalidate: Option<usize>,
+    flush_commands: usize,
+    flush_busy_at: Option<usize>,
+    fail_commit: bool,
+    fail_bar2_drop: bool,
+    bar2_copy_calls: usize,
+    fail_bar2_copy_at: Option<usize>,
+    fail_flush_after_copy: Option<usize>,
+    bar2_fill_calls: usize,
+    fail_bar2_fill_at: Option<usize>,
+    bar2_drop_calls: usize,
+    fail_bar2_drop_at: Option<usize>,
+    fail_bar2_drop_offset: Option<u32>,
+}
+
+impl Recorder {
+    fn new(heap: placement::InternalHeap<4>) -> Self {
+        Self {
+            heap,
+            bar0: Vec::new(),
+            bar2: Vec::new(),
+            levels: Vec::new(),
+            released: Vec::new(),
+            fail_release_level: false,
+            fail_bar2_place: false,
+            bar2_drops: Vec::new(),
+            next_bar2: 0,
+            bind_status: 0,
+            bind_timeout: NvStatus::OK,
+            bar1_block: 0,
+            fail_bar1_enable: false,
+            bar1_block_read: None,
+            mmu_control: 0x20_8001,
+            invalidate_ack_remaining: 0,
+            mmu_control_after_invalidate: None,
+            invalidate_commands: 0,
+            stall_on_invalidate: None,
+            flush_commands: 0,
+            flush_busy_at: None,
+            fail_commit: false,
+            fail_bar2_drop: false,
+            bar2_copy_calls: 0,
+            fail_bar2_copy_at: None,
+            fail_flush_after_copy: None,
+            bar2_fill_calls: 0,
+            fail_bar2_fill_at: None,
+            bar2_drop_calls: 0,
+            fail_bar2_drop_at: None,
+            fail_bar2_drop_offset: None,
+        }
+    }
 }
 impl bar2_setup::Io for Recorder {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         let value = match offset {
-            0x10_0c80 => 0x20_8001,
+            BIND_STATUS => self.bind_status,
+            BAR1_BLOCK => self.bar1_block_read.take().unwrap_or(Ok(self.bar1_block))?,
+            0x10_0c80 => self.mmu_control,
+            FLUSH if self.flush_busy_at == Some(self.flush_commands) => 3,
             _ => 0,
         };
         self.bar0.push(format!("R {offset:x} {value:x}"));
@@ -599,10 +666,38 @@ impl bar2_setup::Io for Recorder {
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
         self.bar0.push(format!("W {offset:x} {value:x}"));
+        if offset == BAR1_BLOCK {
+            self.bar1_block = value;
+            if self.fail_bar1_enable && value & BAR1_BLOCK_ENABLE != 0 {
+                return Err(INVALID_STATE);
+            }
+        }
+        if offset == FLUSH {
+            self.flush_commands += 1;
+        }
+        if offset == 0x10_0cbc {
+            if self.stall_on_invalidate == Some(self.invalidate_commands) {
+                self.mmu_control = 0x1_0000;
+            }
+            self.invalidate_commands += 1;
+        }
+        if self.fail_commit && offset == 0x10_0cbc && value == INVALIDATE_ENTRIES {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        if offset == 0x10_0cbc && value == INVALIDATE_ENTRIES {
+            if self.invalidate_ack_remaining > 0 {
+                self.invalidate_ack_remaining -= 1;
+            } else if let Some(next) = self.mmu_control_after_invalidate.take() {
+                self.mmu_control = next;
+            }
+        }
         Ok(())
     }
     fn bar2_read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         self.bar2.push(format!("R {offset:x}"));
+        if self.fail_flush_after_copy == Some(self.bar2_copy_calls) {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
         Ok(0)
     }
     fn bar2_write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
@@ -612,7 +707,7 @@ impl bar2_setup::Io for Recorder {
     fn write_combine_flush(&mut self) {}
     fn timeout_start(&mut self, _: Wait) {}
     fn timeout_check(&mut self, _: Wait) -> NvStatus {
-        NvStatus::OK
+        bar2_setup::TIMEOUT
     }
     fn l2_invalidate_evict(&mut self, _: u32) -> Result<(), NvStatus> {
         panic!()
@@ -620,6 +715,11 @@ impl bar2_setup::Io for Recorder {
 }
 impl Io for Recorder {
     fn bar2_copy_to(&mut self, offset: u32, bytes: &[u8]) -> Result<(), NvStatus> {
+        let call = self.bar2_copy_calls;
+        self.bar2_copy_calls += 1;
+        if self.fail_bar2_copy_at == Some(call) {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
         // Copies that follow each other are one extent in the extract.
         if let Some(last) = self.bar2.last_mut() {
             let fields: Vec<&str> = last.split(' ').collect();
@@ -632,6 +732,11 @@ impl Io for Recorder {
         Ok(())
     }
     fn bar2_fill(&mut self, offset: u32, value: u8, bytes: u32) -> Result<(), NvStatus> {
+        let call = self.bar2_fill_calls;
+        self.bar2_fill_calls += 1;
+        if self.fail_bar2_fill_at == Some(call) {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
         assert_eq!(value, 0);
         self.bar2.push(format!("Z {offset:x} {bytes:x}"));
         Ok(())
@@ -646,6 +751,10 @@ impl Io for Recorder {
         Ok(Ok(level.address))
     }
     fn release_level(&mut self, address: u64) -> Result<(), NvStatus> {
+        if self.fail_release_level {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        self.released.push(address);
         self.heap
             .release(placement::Allocation {
                 address,
@@ -654,17 +763,29 @@ impl Io for Recorder {
             .unwrap();
         Ok(())
     }
-    fn bar2_place(&mut self, bytes: u32) -> Result<u32, NvStatus> {
+    fn bar2_place(&mut self, _address: u64, bytes: u32) -> Result<u32, NvStatus> {
+        if self.fail_bar2_place {
+            return Err(crate::rmapi::status::NO_MEMORY);
+        }
         let offset = self.next_bar2;
         self.next_bar2 += bytes;
         Ok(offset)
     }
-    fn bar2_drop(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+    fn bar2_drop(&mut self, offset: u32, bytes: u32) -> Result<(), NvStatus> {
+        let call = self.bar2_drop_calls;
+        self.bar2_drop_calls += 1;
+        self.bar2_drops.push((offset, bytes));
+        if self.fail_bar2_drop
+            || self.fail_bar2_drop_at == Some(call)
+            || self.fail_bar2_drop_offset == Some(offset)
+        {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
         Ok(())
     }
     fn bind_timeout_start(&mut self) {}
     fn bind_timeout_check(&mut self) -> NvStatus {
-        NvStatus::OK
+        self.bind_timeout
     }
 }
 impl crate::gpu::registers::RegisterIo for Recorder {
@@ -685,16 +806,7 @@ fn items(text: &str) -> Vec<String> {
 #[test]
 fn traced_setup_is_reproduced() {
     let (plan, heap) = heap_at_post_load();
-    let mut io = Recorder {
-        heap,
-        bar0: Vec::new(),
-        bar2: Vec::new(),
-        levels: Vec::new(),
-        // The instance block is the first mapping the bus cache makes after
-        // the BAR2 test (offset 0); at PostLoad its lowest free offset is
-        // 0x250000 on the traced boot.
-        next_bar2: 0,
-    };
+    let mut io = Recorder::new(heap);
     let mut space = Space::new(Inputs {
         aperture: aperture_bytes(32 << 30, None),
         instance_block: plan.bar1_instance_block(),
@@ -755,7 +867,7 @@ fn traced_setup_is_reproduced() {
     io.bar0.clear();
     space.destroy(&mut io, &plan).unwrap();
     unbind(&mut io).unwrap();
-    assert_eq!(io.bar0.last().unwrap(), "W 1704 0");
+    assert_eq!(io.bar0.last().unwrap(), "W 1704 7fffa0");
     // Every level went back to the heap.
     let (_, untouched) = heap_at_post_load();
     assert_eq!(io.heap.free_ranges(), untouched.free_ranges());
@@ -779,13 +891,7 @@ fn inputs_and_refusals() {
         mailbox: true,
     };
     let (_, heap) = heap_at_post_load();
-    let mut io = Recorder {
-        heap,
-        bar0: Vec::new(),
-        bar2: Vec::new(),
-        levels: Vec::new(),
-        next_bar2: 0,
-    };
+    let mut io = Recorder::new(heap);
     // An aperture beyond one page of 512 MiB entries.
     assert_eq!(
         Space::new(inputs).init(&mut io, &plan),
@@ -850,13 +956,7 @@ fn the_space_fits_kernel_storage() {
     space.set_inputs(inputs).unwrap();
     assert_eq!(format!("{space:?}"), format!("{:?}", Space::new(inputs)));
     let (_, heap) = heap_at_post_load();
-    let mut io = Recorder {
-        heap,
-        bar0: Vec::new(),
-        bar2: Vec::new(),
-        levels: Vec::new(),
-        next_bar2: 0,
-    };
+    let mut io = Recorder::new(heap);
     assert_eq!(space.init(&mut io, &plan), Ok(NvStatus::OK));
     assert_eq!(space.set_inputs(inputs), Err(NvStatus::INVALID_ARGUMENT));
     let res = space.map(
@@ -886,13 +986,7 @@ fn quadro_gv100_256mib_bar1_partial_directory_lifecycle() {
         mailbox: true,
     };
     let (_, heap) = heap_at_post_load();
-    let mut io = Recorder {
-        heap,
-        bar0: Vec::new(),
-        bar2: Vec::new(),
-        levels: Vec::new(),
-        next_bar2: 0,
-    };
+    let mut io = Recorder::new(heap);
     let mut space = Space::new(inputs);
     space.instance_block_zero(&mut io, &plan).unwrap();
     assert_eq!(space.init(&mut io, &plan), Ok(NvStatus::OK));
@@ -943,13 +1037,7 @@ fn quadro_gv100_256mib_bar1_partial_directory_lifecycle() {
     assert_eq!(io.heap.free_ranges(), untouched.free_ranges());
 
     // Sub-2MiB apertures are still refused cleanly before any register access.
-    let mut bad_io = Recorder {
-        heap: untouched,
-        bar0: Vec::new(),
-        bar2: Vec::new(),
-        levels: Vec::new(),
-        next_bar2: 0,
-    };
+    let mut bad_io = Recorder::new(untouched);
     assert_eq!(
         Space::new(Inputs {
             aperture: 0x10_0000,
@@ -1023,8 +1111,8 @@ fn quadro_gv100_256mib_bar1_init_bar2_error_releases_all_levels() {
         fn release_level(&mut self, address: u64) -> Result<(), NvStatus> {
             self.inner.release_level(address)
         }
-        fn bar2_place(&mut self, bytes: u32) -> Result<u32, NvStatus> {
-            let offset = self.inner.bar2_place(bytes)?;
+        fn bar2_place(&mut self, address: u64, bytes: u32) -> Result<u32, NvStatus> {
+            let offset = self.inner.bar2_place(address, bytes)?;
             assert!(self.live_bar2.insert(offset, bytes).is_none());
             Ok(offset)
         }
@@ -1050,13 +1138,7 @@ fn quadro_gv100_256mib_bar1_init_bar2_error_releases_all_levels() {
 
     // Measure how many bar2_copy_to and bar2_fill calls occur during a successful 256 MiB init.
     let mut baseline = FailBar2 {
-        inner: Recorder {
-            heap: untouched,
-            bar0: Vec::new(),
-            bar2: Vec::new(),
-            levels: Vec::new(),
-            next_bar2: 0,
-        },
+        inner: Recorder::new(untouched),
         live_bar2: BTreeMap::new(),
         copy_calls: 0,
         fill_calls: 0,
@@ -1080,13 +1162,7 @@ fn quadro_gv100_256mib_bar1_init_bar2_error_releases_all_levels() {
     // upper PDE pointers, partial PDE1 pointer, and partial PDE0 sparse entries).
     for fail_at in base_copy_before..(base_copy_before + total_init_copies) {
         let mut io = FailBar2 {
-            inner: Recorder {
-                heap: untouched,
-                bar0: Vec::new(),
-                bar2: Vec::new(),
-                levels: Vec::new(),
-                next_bar2: 0,
-            },
+            inner: Recorder::new(untouched),
             live_bar2: BTreeMap::new(),
             copy_calls: 0,
             fill_calls: 0,
@@ -1116,13 +1192,7 @@ fn quadro_gv100_256mib_bar1_init_bar2_error_releases_all_levels() {
     // Fail at EVERY bar2_fill inside init_levels (root/upper/partial-PDE0 zeroing + root clear).
     for fail_at in base_fill_before..(base_fill_before + total_init_fills) {
         let mut io = FailBar2 {
-            inner: Recorder {
-                heap: untouched,
-                bar0: Vec::new(),
-                bar2: Vec::new(),
-                levels: Vec::new(),
-                next_bar2: 0,
-            },
+            inner: Recorder::new(untouched),
             live_bar2: BTreeMap::new(),
             copy_calls: 0,
             fill_calls: 0,
@@ -1269,4 +1339,1690 @@ fn bar1_identity_offset_checked_enforces_mapped_extent_on_256mib_bar1() {
         Some(253 * mib)
     );
     assert_eq!(bar1_identity_offset_checked(u64::MAX, 1, 0, 0), None);
+}
+
+fn huge_space_fixture(io: &mut Recorder, plan: &Plan) -> (Space, Mapping) {
+    let mut space = Space::new(Inputs {
+        aperture: 256 << 20,
+        instance_block: plan.bar1_instance_block(),
+        mailbox: true,
+    });
+    space.instance_block_zero(io, plan).unwrap();
+    assert_eq!(space.init(io, plan), Ok(NvStatus::OK));
+    let mapping = Mapping {
+        address: 0,
+        bytes: 2 * SLOT,
+        page: PageSize::Huge,
+        downward: false,
+        read_only: false,
+    };
+    (space, mapping)
+}
+
+#[test]
+fn checked_bar1_teardown_waits_for_queue_and_ack() {
+    for (mmu_control, submitted) in [(0x8000, false), (0x1_0000, true)] {
+        let plan = v100_plan();
+        let (_, heap) = heap_at_post_load();
+        let mut io = Recorder::new(heap);
+        let (mut space, mapping) = huge_space_fixture(&mut io, &plan);
+        let va = space.map(&mut io, &plan, mapping).unwrap().unwrap();
+        let root = space.root();
+        io.bar0.clear();
+        io.mmu_control = mmu_control;
+
+        assert_eq!(
+            space.unmap_checked(&mut io, &plan, va),
+            Err(bar2_setup::TIMEOUT)
+        );
+        assert!(space.in_use());
+        assert_eq!(
+            io.bar0.iter().any(|event| event == "W 100cbc 800000c5"),
+            submitted
+        );
+        assert_eq!(
+            space.destroy_checked(&mut io, &plan),
+            Err(bar2_setup::TIMEOUT)
+        );
+        assert_eq!(space.root(), root);
+        assert!(space.in_use());
+
+        io.mmu_control = 0x20_8001;
+        assert_eq!(space.unmap_checked(&mut io, &plan, va), Ok(NvStatus::OK));
+        assert!(!space.in_use());
+        space.destroy_checked(&mut io, &plan).unwrap();
+        assert_eq!(space.root(), None);
+    }
+}
+
+#[test]
+fn destroy_clears_huge_entries_after_a_failed_map_commit() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let (mut space, mapping) = huge_space_fixture(&mut io, &plan);
+    io.fail_commit = true;
+    assert_eq!(
+        space.map(&mut io, &plan, mapping),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert!(!space.in_use());
+    let directory = space.directory_at(0).unwrap();
+    assert_eq!(space.slot(directory, 1), Slot::Huge);
+    assert_eq!(space.slot(directory, 2), Slot::Huge);
+    assert_eq!(
+        space.unmap(&mut io, &plan, SLOT),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+
+    io.fail_commit = false;
+    space.destroy(&mut io, &plan).unwrap();
+    assert_eq!(space.root(), None);
+    let (_, untouched) = heap_at_post_load();
+    assert_eq!(io.heap.free_ranges(), untouched.free_ranges());
+}
+
+#[test]
+fn checked_bar1_teardown_propagates_post_invalidate_flush_timeout() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let (mut space, mapping) = huge_space_fixture(&mut io, &plan);
+    let va = space.map(&mut io, &plan, mapping).unwrap().unwrap();
+    let root = space.root();
+
+    // Checked unmap/destroy propagate post-invalidate bus_flush timeouts; stock unmap still
+    // preserves parity behavior and ignores the timeout.
+    let second_flush = io.flush_commands + 2;
+    io.flush_busy_at = Some(second_flush);
+    assert_eq!(
+        space.unmap_checked(&mut io, &plan, va),
+        Err(bar2_setup::TIMEOUT)
+    );
+    assert_eq!(io.flush_commands, second_flush);
+    assert!(space.in_use());
+    io.flush_busy_at = Some(io.flush_commands + 2);
+    assert_eq!(
+        space.destroy_checked(&mut io, &plan),
+        Err(bar2_setup::TIMEOUT)
+    );
+    assert_eq!(space.root(), root);
+    assert!(space.in_use());
+
+    io.flush_busy_at = None;
+    assert_eq!(space.unmap_checked(&mut io, &plan, va), Ok(NvStatus::OK));
+    assert!(!space.in_use());
+    space.destroy_checked(&mut io, &plan).unwrap();
+    assert_eq!(space.root(), None);
+
+    // Stock unmap preserves timeout-ignoring behavior.
+    let mut stock_io = Recorder::new(heap_at_post_load().1);
+    let (mut stock_space, mapping) = huge_space_fixture(&mut stock_io, &plan);
+    let va = stock_space
+        .map(&mut stock_io, &plan, mapping)
+        .unwrap()
+        .unwrap();
+    stock_io.flush_busy_at = Some(stock_io.flush_commands + 1);
+    assert_eq!(
+        stock_space.unmap(&mut stock_io, &plan, va),
+        Ok(NvStatus::OK)
+    );
+    assert!(!stock_space.in_use());
+    stock_io.flush_busy_at = None;
+    stock_space.destroy(&mut stock_io, &plan).unwrap();
+}
+
+#[test]
+fn destroy_checked_waits_for_mapping_invalidate_after_mailbox_commit() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let (mut space, mapping) = huge_space_fixture(&mut io, &plan);
+    let _va = space.map(&mut io, &plan, mapping).unwrap().unwrap();
+    let root = space.root();
+    io.bar0.clear();
+
+    // Mailbox commit receives its ack, then mapping invalidate sees busy MMU_CONTROL.
+    io.invalidate_ack_remaining = 1;
+    io.mmu_control_after_invalidate = Some(0x1_0000);
+    assert_eq!(
+        space.destroy_checked(&mut io, &plan),
+        Err(bar2_setup::TIMEOUT)
+    );
+    assert_eq!(
+        io.bar0
+            .iter()
+            .filter(|event| *event == "W 100cbc 800000c5")
+            .count(),
+        2,
+        "expected both mailbox and mapping invalidate commands: {:?}",
+        io.bar0
+    );
+    assert!(space.in_use());
+    assert_eq!(space.root(), root);
+
+    io.mmu_control = 0x20_8001;
+    space.destroy_checked(&mut io, &plan).unwrap();
+    assert!(!space.in_use());
+    assert_eq!(space.root(), None);
+}
+
+#[test]
+fn checked_unmap_retains_detached_small_page_table_until_invalidate_succeeds() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let (mut space, _) = huge_space_fixture(&mut io, &plan);
+    let big_va = space
+        .map(
+            &mut io,
+            &plan,
+            Mapping {
+                address: 0,
+                bytes: GROUP,
+                page: PageSize::Big,
+                downward: false,
+                read_only: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let small_va = space
+        .map(
+            &mut io,
+            &plan,
+            Mapping {
+                address: GROUP,
+                bytes: PAGE,
+                page: PageSize::Small,
+                downward: false,
+                read_only: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(big_va, MAILBOX_BYTES);
+    assert_eq!(small_va, MAILBOX_BYTES + GROUP);
+
+    io.released.clear();
+    io.mmu_control = 0x8000;
+    assert_eq!(
+        space.unmap_checked(&mut io, &plan, small_va),
+        Err(bar2_setup::TIMEOUT)
+    );
+    assert!(
+        io.released.is_empty(),
+        "detached small-page table must stay allocated across invalidate timeout: {:?}",
+        io.released
+    );
+    assert!(space.in_use());
+
+    io.mmu_control = 0x20_8001;
+    assert_eq!(
+        space.unmap_checked(&mut io, &plan, small_va),
+        Ok(NvStatus::OK)
+    );
+    assert_eq!(
+        io.released.len(),
+        1,
+        "retry must release detached small-page table once: {:?}",
+        io.released
+    );
+    let released_small = io.released[0];
+    assert_eq!(
+        space.unmap_checked(&mut io, &plan, big_va),
+        Ok(NvStatus::OK)
+    );
+    space.destroy_checked(&mut io, &plan).unwrap();
+    assert_eq!(
+        io.released
+            .iter()
+            .filter(|&&addr| addr == released_small)
+            .count(),
+        1,
+        "small-page table must not be double-released across destroy: {:?}",
+        io.released
+    );
+    let (_, untouched) = heap_at_post_load();
+    assert_eq!(io.heap.free_ranges(), untouched.free_ranges());
+}
+
+#[test]
+fn stock_destroy_rejects_pending_checked_detached_small_table() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let (mut space, _) = huge_space_fixture(&mut io, &plan);
+    let big_va = space
+        .map(
+            &mut io,
+            &plan,
+            Mapping {
+                address: 0,
+                bytes: GROUP,
+                page: PageSize::Big,
+                downward: false,
+                read_only: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let small_va = space
+        .map(
+            &mut io,
+            &plan,
+            Mapping {
+                address: GROUP,
+                bytes: PAGE,
+                page: PageSize::Small,
+                downward: false,
+                read_only: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+    io.released.clear();
+    io.mmu_control = 0x8000;
+    assert_eq!(
+        space.unmap_checked(&mut io, &plan, small_va),
+        Err(bar2_setup::TIMEOUT)
+    );
+    assert_eq!(
+        space.destroy(&mut io, &plan),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert_eq!(
+        space.unmap(&mut io, &plan, big_va),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert!(io.released.is_empty());
+
+    io.mmu_control = 0x20_8001;
+    assert_eq!(
+        space.unmap_checked(&mut io, &plan, small_va),
+        Ok(NvStatus::OK)
+    );
+    assert_eq!(space.unmap(&mut io, &plan, big_va), Ok(NvStatus::OK));
+    space.destroy(&mut io, &plan).unwrap();
+    let (_, untouched) = heap_at_post_load();
+    assert_eq!(io.heap.free_ranges(), untouched.free_ranges());
+}
+
+#[test]
+fn small_map_rejects_pending_detached_table_across_slots_without_partial_ptes() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let (mut space, _) = huge_space_fixture(&mut io, &plan);
+    let filler = space
+        .map(
+            &mut io,
+            &plan,
+            Mapping {
+                address: 0,
+                bytes: SLOT - MAILBOX_BYTES,
+                page: PageSize::Big,
+                downward: false,
+                read_only: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let big2 = space
+        .map(
+            &mut io,
+            &plan,
+            Mapping {
+                address: 0,
+                bytes: GROUP,
+                page: PageSize::Big,
+                downward: false,
+                read_only: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let small2 = space
+        .map(
+            &mut io,
+            &plan,
+            Mapping {
+                address: GROUP,
+                bytes: PAGE,
+                page: PageSize::Small,
+                downward: false,
+                read_only: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(filler, MAILBOX_BYTES);
+    assert_eq!(big2, SLOT);
+    assert_eq!(small2, SLOT + GROUP);
+    assert_eq!(
+        space.unmap_checked(&mut io, &plan, filler),
+        Ok(NvStatus::OK)
+    );
+    assert_eq!(space.unmap_checked(&mut io, &plan, big2), Ok(NvStatus::OK));
+
+    io.mmu_control = 0x8000;
+    assert_eq!(
+        space.unmap_checked(&mut io, &plan, small2),
+        Err(bar2_setup::TIMEOUT)
+    );
+
+    io.bar2.clear();
+    let span_request = Mapping {
+        address: 0,
+        bytes: SLOT - MAILBOX_BYTES + GROUP,
+        page: PageSize::Small,
+        downward: false,
+        read_only: false,
+    };
+    assert_eq!(
+        space.map(&mut io, &plan, span_request),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert!(
+        io.bar2.is_empty(),
+        "detached-table conflict must reject before writing any PTEs: {:?}",
+        io.bar2
+    );
+
+    io.mmu_control = 0x20_8001;
+    assert_eq!(
+        space.unmap_checked(&mut io, &plan, small2),
+        Ok(NvStatus::OK)
+    );
+    let span_va = space.map(&mut io, &plan, span_request).unwrap().unwrap();
+    assert_eq!(span_va, MAILBOX_BYTES);
+    space.destroy_checked(&mut io, &plan).unwrap();
+    let (_, untouched) = heap_at_post_load();
+    assert_eq!(io.heap.free_ranges(), untouched.free_ranges());
+}
+
+#[test]
+fn small_map_rejects_pending_unmap_after_parent_posted_write_failure() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let (mut space, _) = huge_space_fixture(&mut io, &plan);
+    let big = Mapping {
+        address: 0,
+        bytes: GROUP,
+        page: PageSize::Big,
+        downward: false,
+        read_only: false,
+    };
+    let small = Mapping {
+        page: PageSize::Small,
+        bytes: PAGE,
+        ..big
+    };
+    space.map(&mut io, &plan, big).unwrap().unwrap();
+    let va = space.map(&mut io, &plan, small).unwrap().unwrap();
+
+    io.fail_flush_after_copy = Some(io.bar2_copy_calls + 2);
+    assert_eq!(
+        space.unmap_checked(&mut io, &plan, va),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert!(space
+        .tables
+        .iter()
+        .all(|table| table.small_detached_by.is_none()));
+    io.fail_flush_after_copy = None;
+    let writes = io.bar2_copy_calls;
+    assert_eq!(
+        space.map(&mut io, &plan, small),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert_eq!(io.bar2_copy_calls, writes);
+    assert_eq!(space.unmap_checked(&mut io, &plan, va), Ok(NvStatus::OK));
+    assert_eq!(space.map(&mut io, &plan, small), Ok(Ok(va)));
+}
+
+#[test]
+fn detached_small_table_teardown_skips_completed_release_when_bar2_drop_fails() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let (mut space, huge) = huge_space_fixture(&mut io, &plan);
+    let big_va = space
+        .map(
+            &mut io,
+            &plan,
+            Mapping {
+                address: 0,
+                bytes: GROUP,
+                page: PageSize::Big,
+                downward: false,
+                read_only: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let small_va = space
+        .map(
+            &mut io,
+            &plan,
+            Mapping {
+                address: GROUP,
+                bytes: PAGE,
+                page: PageSize::Small,
+                downward: false,
+                read_only: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+    let huge_va = space.map(&mut io, &plan, huge).unwrap().unwrap();
+
+    io.released.clear();
+    io.bar2_drops.clear();
+    io.fail_bar2_drop = true;
+    assert_eq!(
+        space.unmap_checked(&mut io, &plan, small_va),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert_eq!(io.released.len(), 1);
+    assert_eq!(io.bar2_drops.len(), 1);
+    let released_small = io.released[0];
+
+    assert_eq!(
+        space.unmap_checked(&mut io, &plan, huge_va),
+        Ok(NvStatus::OK)
+    );
+    assert_eq!(
+        space.unmap_checked(&mut io, &plan, huge_va),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert_eq!(io.bar2_drops.len(), 1);
+    assert_eq!(space.map(&mut io, &plan, huge), Ok(Ok(huge_va)));
+
+    io.fail_bar2_drop = false;
+    assert_eq!(
+        space.unmap_checked(&mut io, &plan, small_va),
+        Ok(NvStatus::OK)
+    );
+    assert_eq!(
+        io.released
+            .iter()
+            .filter(|&&addr| addr == released_small)
+            .count(),
+        1,
+        "retry must not release the already-freed small page level twice: {:?}",
+        io.released
+    );
+    assert_eq!(io.bar2_drops.len(), 2);
+
+    assert_eq!(
+        space.unmap_checked(&mut io, &plan, big_va),
+        Ok(NvStatus::OK)
+    );
+    space.destroy_checked(&mut io, &plan).unwrap();
+    let (_, untouched) = heap_at_post_load();
+    assert_eq!(io.heap.free_ranges(), untouched.free_ranges());
+}
+
+#[test]
+fn unlinked_directory_cannot_be_reused_after_failed_parent_pointer_write() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let mut space = Space::new(Inputs {
+        aperture: 1 << 30,
+        instance_block: plan.bar1_instance_block(),
+        mailbox: true,
+    });
+    space.instance_block_zero(&mut io, &plan).unwrap();
+    assert_eq!(space.init(&mut io, &plan), Ok(NvStatus::OK));
+    // In `new_directory`, `Self::level` performs 1 BAR2 page-table copy (`bar2_map`) before
+    // `Self::copy_run` writes the parent directory pointer into `lowest.bar2`.
+    io.fail_bar2_copy_at = Some(io.bar2_copy_calls + 1);
+    let request = Mapping {
+        address: 0,
+        bytes: SLOT,
+        page: PageSize::Huge,
+        downward: true,
+        read_only: false,
+    };
+    assert_eq!(
+        space.map(&mut io, &plan, request),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert!(space.directory_at(1).is_some());
+
+    io.fail_bar2_copy_at = None;
+    io.bar2.clear();
+    assert_eq!(
+        space.map(&mut io, &plan, request),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert!(
+        io.bar2.is_empty(),
+        "unlinked directory must not be reused: {:?}",
+        io.bar2
+    );
+
+    space.destroy(&mut io, &plan).unwrap();
+    let (_, untouched) = heap_at_post_load();
+    assert_eq!(io.heap.free_ranges(), untouched.free_ranges());
+}
+
+#[test]
+fn checked_unmap_of_another_range_preserves_incomplete_unmap() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let (mut space, mapping) = huge_space_fixture(&mut io, &plan);
+    let first = space.map(&mut io, &plan, mapping).unwrap().unwrap();
+    let second = space.map(&mut io, &plan, mapping).unwrap().unwrap();
+
+    io.fail_bar2_copy_at = Some(io.bar2_copy_calls + 1);
+    assert_eq!(
+        space.unmap_checked(&mut io, &plan, first),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    io.fail_bar2_copy_at = None;
+    assert_eq!(
+        space.unmap_checked(&mut io, &plan, second),
+        Ok(NvStatus::OK)
+    );
+
+    io.mmu_control = 0x8000;
+    let copies = io.bar2_copy_calls;
+    assert_eq!(
+        space.unmap(&mut io, &plan, first),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert_eq!(io.bar2_copy_calls, copies);
+    assert_eq!(
+        space.unmap_checked(&mut io, &plan, first),
+        Err(bar2_setup::TIMEOUT)
+    );
+    assert!(space.in_use());
+
+    io.mmu_control = 0x20_8001;
+    assert_eq!(space.unmap_checked(&mut io, &plan, first), Ok(NvStatus::OK));
+    assert!(!space.in_use());
+    space.destroy(&mut io, &plan).unwrap();
+}
+
+#[test]
+fn stock_teardown_rejects_pending_huge_checked_invalidation() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let (mut space, mapping) = huge_space_fixture(&mut io, &plan);
+    let va = space.map(&mut io, &plan, mapping).unwrap().unwrap();
+    let root = space.root();
+
+    io.mmu_control = 0x8000;
+    assert_eq!(
+        space.unmap_checked(&mut io, &plan, va),
+        Err(bar2_setup::TIMEOUT)
+    );
+    assert_eq!(
+        space.unmap(&mut io, &plan, va),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert_eq!(
+        space.destroy(&mut io, &plan),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert!(space.in_use());
+    assert_eq!(space.root(), root);
+
+    io.mmu_control = 0x20_8001;
+    assert_eq!(space.unmap_checked(&mut io, &plan, va), Ok(NvStatus::OK));
+    assert!(!space.in_use());
+    space.destroy(&mut io, &plan).unwrap();
+    let (_, untouched) = heap_at_post_load();
+    assert_eq!(io.heap.free_ranges(), untouched.free_ranges());
+}
+
+#[test]
+fn destroy_checked_commits_parent_clears_before_releasing_directory_and_upper_pages() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let (mut space, _) = huge_space_fixture(&mut io, &plan);
+    let small_va = space
+        .map(
+            &mut io,
+            &plan,
+            Mapping {
+                address: 0,
+                bytes: PAGE,
+                page: PageSize::Small,
+                downward: false,
+                read_only: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        space.unmap_checked(&mut io, &plan, small_va),
+        Ok(NvStatus::OK)
+    );
+
+    let dir_addr = space.directories[0].level.address;
+    let small_addr = space
+        .tables
+        .iter()
+        .find(|t| t.present && t.has_small)
+        .unwrap()
+        .small
+        .address;
+    let upper2_addr = space.upper[2].address;
+    let upper1_addr = space.upper[1].address;
+    let upper0_addr = space.upper[0].address;
+
+    io.released.clear();
+    // 1) Mailbox commit acks, then `clear_tables` parent clear times out before releasing small PT.
+    io.invalidate_ack_remaining = 1;
+    io.mmu_control_after_invalidate = Some(0x1_0000);
+    assert_eq!(
+        space.destroy_checked(&mut io, &plan),
+        Err(bar2_setup::TIMEOUT)
+    );
+    assert!(io.released.is_empty());
+
+    // 2) `clear_tables` commits and releases small PT (1), then `destroy_directories` parent clear
+    // times out before releasing the lowest directory page.
+    io.mmu_control = 0x20_8001;
+    io.invalidate_ack_remaining = 1;
+    io.mmu_control_after_invalidate = Some(0x1_0000);
+    assert_eq!(
+        space.destroy_checked(&mut io, &plan),
+        Err(bar2_setup::TIMEOUT)
+    );
+    assert_eq!(io.released, [small_addr]);
+
+    // 3) `destroy_directories` commits and releases directory (2), then upper_count == 3 parent
+    // clear times out before releasing `upper[2]`.
+    io.mmu_control = 0x20_8001;
+    io.invalidate_ack_remaining = 1;
+    io.mmu_control_after_invalidate = Some(0x1_0000);
+    assert_eq!(
+        space.destroy_checked(&mut io, &plan),
+        Err(bar2_setup::TIMEOUT)
+    );
+    assert_eq!(io.released, [small_addr, dir_addr]);
+
+    // New mappings must be rejected once checked destruction is incomplete, while checked destroy retry proceeds.
+    io.mmu_control = 0x20_8001;
+    assert_eq!(
+        space.map(
+            &mut io,
+            &plan,
+            Mapping {
+                address: 0,
+                bytes: SLOT,
+                page: PageSize::Huge,
+                downward: false,
+                read_only: false,
+            },
+        ),
+        Err(NvStatus::NOT_SUPPORTED)
+    );
+
+    // 4) Remaining upper parent clears commit and all levels (`small`, directory, 3 uppers) free.
+    space.destroy_checked(&mut io, &plan).unwrap();
+    assert_eq!(
+        io.released,
+        [small_addr, dir_addr, upper2_addr, upper1_addr, upper0_addr]
+    );
+    assert_eq!(space.root(), None);
+    let (_, untouched) = heap_at_post_load();
+    assert_eq!(io.heap.free_ranges(), untouched.free_ranges());
+
+    // Empty 256 MiB mailbox space: mailbox commit succeeds, directory clear commit times out.
+    let (mut empty_space, _) = huge_space_fixture(&mut io, &plan);
+    io.invalidate_ack_remaining = 1;
+    io.mmu_control_after_invalidate = Some(0x1_0000);
+    assert_eq!(
+        empty_space.destroy_checked(&mut io, &plan),
+        Err(bar2_setup::TIMEOUT)
+    );
+    io.mmu_control = 0x20_8001;
+    assert_eq!(
+        empty_space.map(
+            &mut io,
+            &plan,
+            Mapping {
+                address: 0,
+                bytes: SLOT,
+                page: PageSize::Huge,
+                downward: false,
+                read_only: false,
+            },
+        ),
+        Err(NvStatus::NOT_SUPPORTED)
+    );
+    empty_space.destroy_checked(&mut io, &plan).unwrap();
+    assert_eq!(io.heap.free_ranges(), untouched.free_ranges());
+}
+
+#[test]
+fn checked_instance_block_zero_waits_for_bar2_translation() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let inputs = Inputs {
+        aperture: 256 << 20,
+        instance_block: plan.bar1_instance_block(),
+        mailbox: true,
+    };
+
+    for mmu_control in [0x8000, 0x1_0000] {
+        let mut io = Recorder::new(heap);
+        let mut space = Space::new(inputs);
+        io.mmu_control = mmu_control;
+        let original_offset = io.next_bar2;
+        assert_eq!(
+            space.instance_block_zero_checked(&mut io, &plan),
+            Err(bar2_setup::TIMEOUT)
+        );
+        assert_eq!(io.bar2_fill_calls, 0);
+
+        io.mmu_control = 0x20_8001;
+        space.instance_block_zero_checked(&mut io, &plan).unwrap();
+        assert_eq!(io.bar2_fill_calls, 1);
+        assert_eq!(space.block, original_offset);
+        assert_eq!(io.next_bar2, original_offset + PAGE as u32);
+
+        let mut stock_io = Recorder::new(heap);
+        stock_io.mmu_control = mmu_control;
+        let mut stock_space = Space::new(inputs);
+        stock_space
+            .instance_block_zero(&mut stock_io, &plan)
+            .unwrap();
+        assert_eq!(stock_io.bar2_fill_calls, 1);
+        let original_offset = stock_space.block;
+        stock_io.mmu_control = 0x20_8001;
+        let start = stock_io.bar2.len();
+        assert_eq!(
+            stock_space.init_checked(&mut stock_io, &plan),
+            Ok(NvStatus::OK)
+        );
+        let writes = &stock_io.bar2[start..];
+        let fill = writes
+            .iter()
+            .position(|write| *write == format!("Z {original_offset:x} {PAGE:x}"))
+            .unwrap();
+        let fields = writes
+            .iter()
+            .position(|write| {
+                write.starts_with(&format!("W {:x} ", original_offset + VA_LIMIT_WORD))
+            })
+            .unwrap();
+        assert!(fill < fields);
+        assert_eq!(stock_space.block, original_offset);
+    }
+}
+
+#[test]
+fn checked_init_waits_for_bar2_translation_before_zeroing_a_level() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let inputs = Inputs {
+        aperture: 256 << 20,
+        instance_block: plan.bar1_instance_block(),
+        mailbox: true,
+    };
+
+    for (mmu_control, submitted) in [(0x8000, false), (0x1_0000, true)] {
+        let mut io = Recorder::new(heap);
+        let mut space = Space::new(inputs);
+        space.instance_block_zero_checked(&mut io, &plan).unwrap();
+        let failed_slot = io.next_bar2;
+        let fills = io.bar2_fill_calls;
+        io.bar0.clear();
+        io.mmu_control = mmu_control;
+
+        assert_eq!(space.init_checked(&mut io, &plan), Err(bar2_setup::TIMEOUT));
+        assert_eq!(io.bar2_fill_calls, fills);
+        assert_eq!(io.levels.len(), 1);
+        assert!(io.released.is_empty());
+        assert!(io.bar2_drops.is_empty());
+        assert_eq!(
+            space.failed_init_level,
+            Level {
+                address: io.levels[0],
+                bar2: failed_slot
+            }
+        );
+        assert_eq!(space.root(), None);
+        assert!(!space.needs_destroy());
+        assert_eq!(
+            io.bar0.iter().any(|event| event == "W 100cbc 80000005"),
+            submitted
+        );
+
+        assert_eq!(space.init_checked(&mut io, &plan), Err(bar2_setup::TIMEOUT));
+        assert_eq!(io.levels.len(), 1);
+        assert!(io.released.is_empty());
+        assert!(io.bar2_drops.is_empty());
+
+        io.mmu_control = 0x20_8001;
+        io.fail_release_level = true;
+        assert_eq!(
+            space.init_checked(&mut io, &plan),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(io.bar2_drops, [(failed_slot, PAGE as u32)]);
+        let writes = io.bar2_copy_calls;
+        io.fail_bar2_drop_offset = Some(failed_slot);
+        assert_eq!(
+            space.init_checked(&mut io, &plan),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(io.bar2_copy_calls, writes);
+        assert_eq!(io.bar2_drops.len(), 1);
+        io.fail_release_level = false;
+        assert_eq!(space.init_checked(&mut io, &plan), Ok(NvStatus::OK));
+        assert_eq!(io.released, [io.levels[0]]);
+        assert_eq!(io.bar2_drops, [(failed_slot, PAGE as u32)]);
+        space.destroy_checked(&mut io, &plan).unwrap();
+        assert_eq!(io.heap.free_ranges(), heap.free_ranges());
+    }
+
+    let mut io = Recorder::new(heap);
+    let mut space = Space::new(inputs);
+    io.next_bar2 = 0x8000_0000;
+    assert!(space.init_checked(&mut io, &plan).is_err());
+    assert_eq!(io.levels.len(), 1);
+    assert_eq!(io.released, io.levels);
+    assert_eq!(space.failed_init_level_state, FailedInitLevel::None);
+    assert_eq!(io.bar2_copy_calls, 0);
+
+    let mut io = Recorder::new(heap);
+    let mut space = Space::new(inputs);
+    space.instance_block_zero(&mut io, &plan).unwrap();
+    io.mmu_control = 0x8000;
+    assert_eq!(space.init(&mut io, &plan), Ok(NvStatus::OK));
+    assert!(io.bar2_fill_calls > 1);
+    space.destroy(&mut io, &plan).unwrap();
+    assert_eq!(io.heap.free_ranges(), heap.free_ranges());
+}
+
+#[test]
+fn checked_init_releases_an_unplaced_level_without_touching_bar2() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let inputs = Inputs {
+        aperture: 256 << 20,
+        instance_block: plan.bar1_instance_block(),
+        mailbox: false,
+    };
+
+    for release_fails in [false, true] {
+        let mut io = Recorder::new(heap);
+        io.fail_bar2_place = true;
+        io.fail_release_level = release_fails;
+        let mut space = Space::new(inputs);
+        assert_eq!(
+            space.init_checked(&mut io, &plan),
+            Err(crate::rmapi::status::NO_MEMORY)
+        );
+        assert_eq!(io.levels.len(), 1);
+        assert_eq!(io.released.len(), usize::from(!release_fails));
+        if release_fails {
+            assert_eq!(
+                space.init_checked(&mut io, &plan),
+                Err(NvStatus::INVALID_ARGUMENT)
+            );
+            assert_eq!(io.levels.len(), 1);
+        }
+
+        io.fail_release_level = false;
+        space
+            .release_failed_init_levels_after_bar2_retirement(&mut io)
+            .unwrap();
+        assert_eq!(io.released, io.levels);
+        assert!(io.bar2_drops.is_empty());
+        assert!(io.bar0.is_empty());
+        assert!(io.bar2.is_empty());
+        assert_eq!(io.heap.free_ranges(), heap.free_ranges());
+    }
+}
+
+#[test]
+fn checked_destroy_waits_after_a_submitted_bind_write_errors() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let mut space = Space::new(Inputs {
+        aperture: 256 << 20,
+        instance_block: plan.bar1_instance_block(),
+        mailbox: false,
+    });
+    io.fail_bar1_enable = true;
+    assert_eq!(space.init_checked(&mut io, &plan), Err(INVALID_STATE));
+    assert!(!space.is_bound());
+    assert_ne!(io.bar1_block & BAR1_BLOCK_ENABLE, 0);
+    let root = space.root().unwrap();
+
+    io.bind_status = BAR1_BIND_BUSY;
+    io.bind_timeout = bar2_setup::TIMEOUT;
+    assert_eq!(
+        space.destroy_checked(&mut io, &plan),
+        Err(bar2_setup::TIMEOUT)
+    );
+    assert_eq!(io.bar1_block & BAR1_BLOCK_ENABLE, 0);
+    assert!(!io.released.contains(&root));
+
+    io.bind_status = 0;
+    assert_eq!(space.destroy_checked(&mut io, &plan), Ok(()));
+    assert!(io.released.contains(&root));
+}
+
+#[test]
+fn checked_destroy_waits_after_an_unchecked_unbind_clears_the_claim() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let mut space = Space::new(Inputs {
+        aperture: 256 << 20,
+        instance_block: plan.bar1_instance_block(),
+        mailbox: false,
+    });
+    assert_eq!(space.init_checked(&mut io, &plan), Ok(NvStatus::OK));
+    let root = space.root().unwrap();
+
+    unbind(&mut io).unwrap();
+    space.unbound();
+    io.bind_status = BAR1_BIND_BUSY;
+    io.bind_timeout = bar2_setup::TIMEOUT;
+    assert_eq!(
+        space.destroy_checked(&mut io, &plan),
+        Err(bar2_setup::TIMEOUT)
+    );
+    assert!(!io.released.contains(&root));
+
+    io.bind_status = 0;
+    assert_eq!(space.destroy_checked(&mut io, &plan), Ok(()));
+    assert!(io.released.contains(&root));
+}
+
+#[test]
+fn checked_init_requires_bar1_enable_and_instance_readback() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let inputs = Inputs {
+        aperture: 256 << 20,
+        instance_block: plan.bar1_instance_block(),
+        mailbox: false,
+    };
+    let expected = bind_word(inputs.instance_block);
+    for (readback, error) in [
+        (Ok(expected & !BAR1_BLOCK_ENABLE), INVALID_STATE),
+        (Ok(expected ^ 1), INVALID_STATE),
+        (Ok(0xbadf_1230), INVALID_STATE),
+        (Ok(u32::MAX), INVALID_STATE),
+        (Err(NvStatus::INVALID_ARGUMENT), NvStatus::INVALID_ARGUMENT),
+    ] {
+        let mut io = Recorder::new(heap);
+        io.bar1_block_read = Some(readback);
+        let mut space = Space::new(inputs);
+        space.instance_block_zero_checked(&mut io, &plan).unwrap();
+        assert_eq!(space.init_checked(&mut io, &plan), Err(error));
+        let root = space.root().unwrap();
+        assert!(space.is_bound());
+        assert!(!io.released.contains(&root));
+        assert_eq!(
+            space.init_checked(&mut io, &plan),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+
+        space.destroy_checked(&mut io, &plan).unwrap();
+        assert!(io.released.contains(&root));
+        assert!(!space.is_bound());
+        assert_eq!(io.heap.free_ranges(), heap.free_ranges());
+    }
+}
+
+#[test]
+fn checked_init_retries_only_unfinished_cleanup_of_an_unpublished_level() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let inputs = Inputs {
+        aperture: 256 << 20,
+        instance_block: plan.bar1_instance_block(),
+        mailbox: true,
+    };
+    let invalid_offset = 0x8000_0000;
+    let invalid_slot = (invalid_offset, PAGE as u32);
+
+    for (release_fails, drop_fails) in [(true, false), (false, true), (true, true)] {
+        let retries = usize::from(drop_fails);
+        let mut io = Recorder::new(heap);
+        let mut space = Space::new(inputs);
+        io.next_bar2 = invalid_offset;
+        io.fail_release_level = release_fails;
+        io.fail_bar2_drop_offset = drop_fails.then_some(invalid_offset);
+        assert!(space.init_checked(&mut io, &plan).is_err());
+        assert_eq!(io.released.len(), usize::from(!release_fails));
+        assert_eq!(io.bar2_drops, [invalid_slot]);
+        assert!(io.bar0.is_empty());
+        assert_eq!(io.bar2_copy_calls, 0);
+
+        assert!(space.init_checked(&mut io, &plan).is_err());
+        assert_eq!(io.levels.len(), 1);
+        assert_eq!(io.released.len(), usize::from(!release_fails));
+        assert_eq!(io.bar2_drops, [invalid_slot; 2][..1 + retries]);
+        assert!(io.bar0.is_empty());
+
+        io.fail_release_level = false;
+        io.fail_bar2_drop_offset = None;
+        space
+            .release_failed_init_levels_after_bar2_retirement(&mut io)
+            .unwrap();
+        assert_eq!(io.released, io.levels);
+        assert_eq!(io.bar2_drops, [invalid_slot; 3][..1 + 2 * retries]);
+        assert!(io.bar0.is_empty());
+        assert_eq!(io.heap.free_ranges(), heap.free_ranges());
+    }
+}
+
+#[test]
+fn checked_init_retains_root_when_second_level_placement_stalls() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let mut space = Space::new(Inputs {
+        aperture: 256 << 20,
+        instance_block: plan.bar1_instance_block(),
+        mailbox: true,
+    });
+    space.instance_block_zero_checked(&mut io, &plan).unwrap();
+    let root_slot = io.next_bar2;
+    io.stall_on_invalidate = Some(io.invalidate_commands + 1);
+    assert_eq!(space.init_checked(&mut io, &plan), Err(bar2_setup::TIMEOUT));
+    let (root, second) = (io.levels[0], io.levels[1]);
+    assert_eq!(space.root(), Some(root));
+    assert!(io.released.is_empty());
+
+    io.mmu_control = 0x1_0000;
+    assert_eq!(space.init_checked(&mut io, &plan), Err(bar2_setup::TIMEOUT));
+    assert!(io.released.is_empty());
+    assert!(io.bar2_drops.is_empty());
+
+    io.mmu_control = 0x20_8001;
+    assert_eq!(space.init_checked(&mut io, &plan), Ok(NvStatus::OK));
+    assert_eq!(io.released, [second, root]);
+    assert_eq!(
+        io.bar2_drops,
+        [
+            (root_slot + PAGE as u32, PAGE as u32),
+            (root_slot, PAGE as u32)
+        ]
+    );
+    space.destroy_checked(&mut io, &plan).unwrap();
+    assert_eq!(io.heap.free_ranges(), heap.free_ranges());
+}
+
+#[test]
+fn mailbox_invalidate_timeout_requires_checked_destroy() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let mut space = Space::new(Inputs {
+        aperture: 256 << 20,
+        instance_block: plan.bar1_instance_block(),
+        mailbox: true,
+    });
+    space.instance_block_zero_checked(&mut io, &plan).unwrap();
+    io.stall_on_invalidate = Some(io.invalidate_commands + 4);
+    assert_eq!(space.init_checked(&mut io, &plan), Err(bar2_setup::TIMEOUT));
+    assert!(space.needs_destroy());
+    assert_eq!(
+        space.destroy(&mut io, &plan),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert!(io.released.is_empty());
+    io.mmu_control = 0x20_8001;
+    space.destroy_checked(&mut io, &plan).unwrap();
+    assert_eq!(io.heap.free_ranges(), heap.free_ranges());
+}
+
+#[test]
+fn checked_destroy_validates_bar1_block_before_disabling() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let mut space = Space::new(Inputs {
+        aperture: 256 << 20,
+        instance_block: plan.bar1_instance_block(),
+        mailbox: false,
+    });
+    assert_eq!(space.init_checked(&mut io, &plan), Ok(NvStatus::OK));
+    let root = space.root().unwrap();
+
+    for invalid in [0xbad0_0000, 0xbadf_1230, u32::MAX] {
+        io.bar0.clear();
+        io.bar1_block_read = Some(Ok(invalid));
+        assert_eq!(space.destroy_checked(&mut io, &plan), Err(INVALID_STATE));
+        assert!(!io.bar0.iter().any(|event| event.starts_with("W 1704 ")));
+        assert!(space.is_bound());
+        assert!(!io.released.contains(&root));
+    }
+
+    io.bar0.clear();
+    io.bar1_block_read = Some(Ok(0xf123_4567));
+    assert_eq!(space.destroy_checked(&mut io, &plan), Ok(()));
+    assert!(io.bar0.iter().any(|event| event == "W 1704 41234567"));
+    assert!(io.released.contains(&root));
+}
+
+#[test]
+fn stock_init_uses_bind_busy_bits_for_pri_status() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let mut space = Space::new(Inputs {
+        aperture: 256 << 20,
+        instance_block: plan.bar1_instance_block(),
+        mailbox: false,
+    });
+    io.bind_status = 0xbad0_0000;
+    assert_eq!(space.init(&mut io, &plan), Ok(NvStatus::OK));
+    assert!(space.is_bound());
+    space.destroy(&mut io, &plan).unwrap();
+    unbind(&mut io).unwrap();
+}
+
+#[test]
+fn checked_bind_and_destroy_reject_pri_status_and_keep_the_root() {
+    use crate::rmapi::status::INVALID_STATE;
+
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let inputs = Inputs {
+        aperture: 256 << 20,
+        instance_block: plan.bar1_instance_block(),
+        mailbox: false,
+    };
+    for invalid in [0xbad0_0000, 0xbadf_1230, u32::MAX] {
+        let mut io = Recorder::new(heap);
+        let mut space = Space::new(inputs);
+        space.instance_block_zero_checked(&mut io, &plan).unwrap();
+        io.bind_status = invalid;
+        assert_eq!(space.init_checked(&mut io, &plan), Err(INVALID_STATE));
+        let root = space.root().unwrap();
+        assert!(space.is_bound());
+
+        assert_eq!(space.destroy_checked(&mut io, &plan), Err(INVALID_STATE));
+        assert_eq!(space.root(), Some(root));
+        assert!(space.is_bound());
+        assert!(!io.released.contains(&root));
+
+        io.bind_status = 0xc;
+        assert_eq!(space.destroy_checked(&mut io, &plan), Ok(()));
+        assert_eq!(space.root(), None);
+        assert!(!space.is_bound());
+        assert_eq!(io.heap.free_ranges(), heap.free_ranges());
+    }
+}
+
+#[test]
+fn init_checked_preserves_root_and_binding_on_bind_timeout_while_stock_init_destroys() {
+    struct BindTimeoutIo {
+        inner: Recorder,
+        bound: bool,
+        busy: bool,
+    }
+    impl bar2_setup::Io for BindTimeoutIo {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            match offset {
+                BIND_STATUS => Ok(if self.busy { 3 } else { 0 }),
+                BAR1_BLOCK => Ok(if self.bound { 0x8000_0100 } else { 0x100 }),
+                _ => self.inner.read32(offset),
+            }
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            if offset == BAR1_BLOCK {
+                self.bound = value & 0x8000_0000 != 0;
+            }
+            self.inner.write32(offset, value)
+        }
+        fn bar2_read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            self.inner.bar2_read32(offset)
+        }
+        fn bar2_write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.inner.bar2_write32(offset, value)
+        }
+        fn write_combine_flush(&mut self) {
+            self.inner.write_combine_flush();
+        }
+        fn timeout_start(&mut self, wait: Wait) {
+            self.inner.timeout_start(wait);
+        }
+        fn timeout_check(&mut self, wait: Wait) -> NvStatus {
+            self.inner.timeout_check(wait)
+        }
+        fn l2_invalidate_evict(&mut self, flags: u32) -> Result<(), NvStatus> {
+            self.inner.l2_invalidate_evict(flags)
+        }
+    }
+    impl Io for BindTimeoutIo {
+        fn bar2_copy_to(&mut self, offset: u32, bytes: &[u8]) -> Result<(), NvStatus> {
+            self.inner.bar2_copy_to(offset, bytes)
+        }
+        fn bar2_fill(&mut self, offset: u32, value: u8, bytes: u32) -> Result<(), NvStatus> {
+            self.inner.bar2_fill(offset, value, bytes)
+        }
+        fn bar2_write64(&mut self, offset: u32, value: u64) -> Result<(), NvStatus> {
+            self.inner.bar2_write64(offset, value)
+        }
+        fn allocate_level(
+            &mut self,
+            request: LevelRequest,
+        ) -> Result<Result<u64, NvStatus>, NvStatus> {
+            self.inner.allocate_level(request)
+        }
+        fn release_level(&mut self, address: u64) -> Result<(), NvStatus> {
+            self.inner.release_level(address)
+        }
+        fn bar2_place(&mut self, address: u64, bytes: u32) -> Result<u32, NvStatus> {
+            self.inner.bar2_place(address, bytes)
+        }
+        fn bar2_drop(&mut self, offset: u32, bytes: u32) -> Result<(), NvStatus> {
+            self.inner.bar2_drop(offset, bytes)
+        }
+        fn bind_timeout_start(&mut self) {}
+        fn bind_timeout_check(&mut self) -> NvStatus {
+            bar2_setup::TIMEOUT
+        }
+    }
+
+    let plan = v100_plan();
+    let (_, untouched) = heap_at_post_load();
+    let inputs = Inputs {
+        aperture: 256 << 20,
+        instance_block: plan.bar1_instance_block(),
+        mailbox: true,
+    };
+
+    // Stock `init` keeps its parity behavior: calls stock `destroy` and clears `root` even if
+    // the invalidate queue is stalled.
+    let mut stock_io = BindTimeoutIo {
+        inner: Recorder::new(untouched),
+        bound: false,
+        busy: true,
+    };
+    stock_io.inner.mmu_control = 0x1_0000;
+    let mut stock_space = Space::new(inputs);
+    stock_space
+        .instance_block_zero(&mut stock_io, &plan)
+        .unwrap();
+    assert_eq!(
+        stock_space.init(&mut stock_io, &plan),
+        Ok(bar2_setup::TIMEOUT)
+    );
+    assert_eq!(stock_space.root(), None);
+    assert_eq!(stock_io.inner.heap.free_ranges(), untouched.free_ranges());
+
+    // Checked `init_checked` returns timeout on invalidate queue stall or bind timeout while
+    // preserving root & binding so checked teardown can retry and confirm invalidation.
+    let mut checked_io = BindTimeoutIo {
+        inner: Recorder::new(untouched),
+        bound: false,
+        busy: true,
+    };
+    checked_io.inner.mmu_control = 0x20_8001;
+    let mut checked_space = Space::new(inputs);
+    checked_space
+        .instance_block_zero(&mut checked_io, &plan)
+        .unwrap();
+    assert_eq!(
+        checked_space.init_checked(&mut checked_io, &plan),
+        Ok(bar2_setup::TIMEOUT)
+    );
+    assert!(checked_space.root().is_some());
+    assert!(checked_space.is_bound());
+    assert!(checked_io.bound);
+    assert_eq!(
+        checked_space.init_checked(&mut checked_io, &plan),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert_eq!(
+        checked_space.map(
+            &mut checked_io,
+            &plan,
+            Mapping {
+                address: 0,
+                bytes: SLOT,
+                page: PageSize::Huge,
+                downward: false,
+                read_only: false,
+            },
+        ),
+        Err(NvStatus::NOT_SUPPORTED)
+    );
+    let root = checked_space.root();
+    checked_io.inner.mmu_control = 0x8000;
+    assert_eq!(
+        checked_space.destroy(&mut checked_io, &plan),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert_eq!(
+        checked_space.destroy_checked(&mut checked_io, &plan),
+        Err(bar2_setup::TIMEOUT)
+    );
+    assert_eq!(checked_space.root(), root);
+    assert!(checked_io.inner.released.is_empty());
+
+    checked_io.inner.mmu_control = 0x20_8001;
+    checked_io.inner.bar0.clear();
+    assert_eq!(
+        checked_space.destroy_checked(&mut checked_io, &plan),
+        Err(bar2_setup::TIMEOUT)
+    );
+    assert_eq!(checked_space.root(), root);
+    assert!(!checked_io.inner.released.contains(&root.unwrap()));
+    assert!(!checked_io.bound);
+    checked_io.busy = false;
+    assert_eq!(
+        checked_space.destroy_checked(&mut checked_io, &plan),
+        Ok(())
+    );
+    assert!(checked_io
+        .inner
+        .bar0
+        .iter()
+        .any(|event| event == "W 100cbc 800000c5"));
+    assert!(!checked_io.bound);
+    assert_eq!(checked_space.root(), None);
+    assert!(!checked_space.is_bound());
+    assert_eq!(checked_io.inner.heap.free_ranges(), untouched.free_ranges());
+
+    // Confirmed `init_checked` preserves the fast path and permits `map`.
+    let mut ok_io = Recorder::new(untouched);
+    let mut ok_space = Space::new(inputs);
+    ok_space.instance_block_zero(&mut ok_io, &plan).unwrap();
+    assert_eq!(ok_space.init_checked(&mut ok_io, &plan), Ok(NvStatus::OK));
+    let levels_after_init = ok_io.levels.len();
+    assert_eq!(ok_space.init_checked(&mut ok_io, &plan), Ok(NvStatus::OK));
+    assert_eq!(ok_io.levels.len(), levels_after_init);
+    assert!(ok_space
+        .map(
+            &mut ok_io,
+            &plan,
+            Mapping {
+                address: 0,
+                bytes: SLOT,
+                page: PageSize::Huge,
+                downward: false,
+                read_only: false,
+            },
+        )
+        .unwrap()
+        .is_ok());
+    ok_space.destroy_checked(&mut ok_io, &plan).unwrap();
+    assert_eq!(ok_io.heap.free_ranges(), untouched.free_ranges());
+}
+
+#[test]
+fn stock_bar1_bind_does_not_satisfy_checked_initialization() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let mut space = Space::new(Inputs {
+        aperture: 256 << 20,
+        instance_block: plan.bar1_instance_block(),
+        mailbox: true,
+    });
+    space.instance_block_zero(&mut io, &plan).unwrap();
+    io.mmu_control = 0x1_0000;
+    assert_eq!(space.init(&mut io, &plan), Ok(NvStatus::OK));
+    assert_eq!(
+        space.init_checked(&mut io, &plan),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+
+    io.mmu_control = 0x20_8001;
+    space.destroy_checked(&mut io, &plan).unwrap();
+    unbind(&mut io).unwrap();
+    space.unbound();
+    assert_eq!(space.init_checked(&mut io, &plan), Ok(NvStatus::OK));
+    let writes = (io.bar0.len(), io.bar2.len(), io.levels.len());
+    assert_eq!(space.init_checked(&mut io, &plan), Ok(NvStatus::OK));
+    assert_eq!((io.bar0.len(), io.bar2.len(), io.levels.len()), writes);
+}
+
+#[test]
+fn incomplete_directory_after_sparse_suffix_failure_is_not_reused_and_tears_down() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let mut space = Space::new(Inputs {
+        aperture: 1 << 30,
+        instance_block: plan.bar1_instance_block(),
+        mailbox: true,
+    });
+    space.instance_block_zero(&mut io, &plan).unwrap();
+    assert_eq!(space.init_checked(&mut io, &plan), Ok(NvStatus::OK));
+
+    let prefix_slots = SLOTS - 2;
+    io.fail_bar2_copy_at = Some(io.bar2_copy_calls + 2 + prefix_slots);
+    let request = Mapping {
+        address: 0,
+        bytes: SLOT,
+        page: PageSize::Huge,
+        downward: true,
+        read_only: false,
+    };
+    assert_eq!(
+        space.map(&mut io, &plan, request),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    let dir_idx = space
+        .directory_at(1)
+        .expect("directory preserved for teardown");
+    assert!(!space.directories[dir_idx].reusable);
+
+    io.fail_bar2_copy_at = None;
+    io.bar2.clear();
+    assert_eq!(
+        space.map(
+            &mut io,
+            &plan,
+            Mapping {
+                bytes: 2 * SLOT,
+                ..request
+            }
+        ),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert!(
+        io.bar2.is_empty(),
+        "incomplete directory must not be reused: {:?}",
+        io.bar2
+    );
+
+    space.destroy_checked(&mut io, &plan).unwrap();
+    let (_, untouched) = heap_at_post_load();
+    assert_eq!(io.heap.free_ranges(), untouched.free_ranges());
+}
+
+#[test]
+fn checked_teardown_latch_blocks_stock_destroy_after_parent_write_failure_post_mailbox_commit() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let (mut space, _) = huge_space_fixture(&mut io, &plan);
+
+    // Let the mailbox commit succeed, then fail the directory's parent pointer clear.
+    io.fail_bar2_fill_at = Some(io.bar2_fill_calls + 1);
+    assert_eq!(
+        space.destroy_checked(&mut io, &plan),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    io.fail_bar2_fill_at = None;
+    assert_eq!(
+        space.destroy(&mut io, &plan),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert!(space.root().is_some());
+
+    space.destroy_checked(&mut io, &plan).unwrap();
+    let (_, untouched) = heap_at_post_load();
+    assert_eq!(io.heap.free_ranges(), untouched.free_ranges());
+}
+
+#[test]
+fn destroy_directories_skips_slot_scan_and_bar2_writes_when_already_released() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let (mut space, _) = huge_space_fixture(&mut io, &plan);
+    let dir = space.directories[0].level;
+    let lowest = space.upper[2];
+
+    io.released.clear();
+    io.bar2_drops.clear();
+    io.fail_bar2_drop_at = Some(io.bar2_drop_calls);
+    assert_eq!(
+        space.destroy_checked(&mut io, &plan),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert_eq!(io.released, [dir.address]);
+    assert!(space.directories[0].present && space.directories[0].released);
+
+    io.bar2.clear();
+    io.released.clear();
+    io.bar2_drops.clear();
+    io.fail_bar2_drop_at = None;
+    space.destroy_checked(&mut io, &plan).unwrap();
+
+    // Retry must go straight to `bar2_drop(dir.bar2)` without scanning slots or touching `dir.bar2`
+    // or rewriting `lowest.bar2` for the already-released directory.
+    assert!(
+        !io.bar2
+            .iter()
+            .any(|op| op.starts_with(&format!("Z {:x} ", dir.bar2))),
+        "released directory must not be zero-filled through BAR2 on retry: {:?}",
+        io.bar2
+    );
+    assert!(
+        !io.bar2
+            .iter()
+            .any(|op| op.starts_with(&format!("Z {:x} ", lowest.bar2))),
+        "released directory must not re-clear parent slot in lowest.bar2 on retry: {:?}",
+        io.bar2
+    );
+    assert_eq!(io.bar2_drops[0], (dir.bar2, PAGE as u32));
+    assert!(!io.released.contains(&dir.address));
+    let (_, untouched) = heap_at_post_load();
+    assert_eq!(io.heap.free_ranges(), untouched.free_ranges());
+}
+
+#[test]
+fn destroy_checked_records_upper_and_root_releases_before_retryable_bar2_drop() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let (mut space, _) = huge_space_fixture(&mut io, &plan);
+    let dir_addr = space.directories[0].level.address;
+    let upper2 = space.upper[2];
+    let upper1 = space.upper[1];
+    let upper0 = space.upper[0];
+
+    io.released.clear();
+    io.bar2_drops.clear();
+
+    // 1) Directory drops cleanly; fail on `upper[2]`'s `bar2_drop` after `release_level(upper[2])`.
+    io.fail_bar2_drop_at = Some(io.bar2_drop_calls + 1);
+    assert_eq!(
+        space.destroy_checked(&mut io, &plan),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert_eq!(io.released, [dir_addr, upper2.address]);
+    assert_eq!(space.root(), Some(upper0.address));
+
+    // 2) Retry `upper[2]` drop (no duplicate `release_level` and no re-running `destroy_directories`);
+    //    then fail on `upper[1]`'s `bar2_drop` after `release_level(upper[1])`.
+    io.bar2.clear();
+    io.fail_bar2_drop_at = Some(io.bar2_drop_calls + 1);
+    assert_eq!(
+        space.destroy_checked(&mut io, &plan),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert_eq!(io.released, [dir_addr, upper2.address, upper1.address]);
+    assert_eq!(space.root(), Some(upper0.address));
+    assert!(
+        !io.bar2
+            .iter()
+            .any(|op| op.starts_with(&format!("Z {:x} ", upper2.bar2))),
+        "released upper[2] must not be accessed by destroy_directories on retry: {:?}",
+        io.bar2
+    );
+
+    // 3) Retry `upper[1]` drop, then fail on root `upper[0]`'s `bar2_drop` after `release_level(upper[0])`.
+    io.fail_bar2_drop_at = Some(io.bar2_drop_calls + 1);
+    assert_eq!(
+        space.destroy_checked(&mut io, &plan),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert_eq!(
+        io.released,
+        [dir_addr, upper2.address, upper1.address, upper0.address]
+    );
+    assert_eq!(space.root(), None);
+
+    // 4) Final retry drops root cleanly without releasing `upper[0]` a second time.
+    io.fail_bar2_drop_at = None;
+    space.destroy_checked(&mut io, &plan).unwrap();
+    assert_eq!(
+        io.released,
+        [dir_addr, upper2.address, upper1.address, upper0.address]
+    );
+    assert_eq!(space.root(), None);
+    let (_, untouched) = heap_at_post_load();
+    assert_eq!(io.heap.free_ranges(), untouched.free_ranges());
+}
+
+#[test]
+fn checked_teardown_keeps_ownership_until_piece_bar2_drop_succeeds() {
+    let plan = v100_plan();
+    let (_, untouched) = heap_at_post_load();
+    let mut io = Recorder::new(untouched);
+    let (mut space, _) = huge_space_fixture(&mut io, &plan);
+    let va = space
+        .map(
+            &mut io,
+            &plan,
+            Mapping {
+                address: 0,
+                bytes: GROUP,
+                page: PageSize::Big,
+                downward: false,
+                read_only: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(space.unmap_checked(&mut io, &plan, va), Ok(NvStatus::OK));
+    assert_ne!(space.pieces.mapped, 0);
+    let piece = space.pieces.mapped.trailing_zeros() as usize;
+    let offset = space.pieces.bar2[piece];
+    io.fail_bar2_drop_offset = Some(offset);
+    assert_eq!(
+        space.destroy_checked(&mut io, &plan),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert_eq!(space.root(), None);
+    assert!(space.needs_destroy());
+    assert_eq!(io.bar2_drops.last(), Some(&(offset, PAGE as u32)));
+
+    io.fail_bar2_drop_offset = None;
+    io.bar2_drops.clear();
+    space.destroy_checked(&mut io, &plan).unwrap();
+    assert_eq!(io.bar2_drops, [(offset, PAGE as u32)]);
+    assert!(!space.needs_destroy());
+    assert_eq!(io.heap.free_ranges(), untouched.free_ranges());
 }

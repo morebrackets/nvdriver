@@ -232,11 +232,39 @@ restore_module() {
     esac
 }
 
+bind_nvidia_rs() {
+    local driver=/sys/bus/pci/drivers/nvidia_rs
+    if [ ! -e "${driver}/${PCI_BDF}" ]; then
+        if ! echo "${PCI_BDF}" > "${driver}/bind" || [ ! -e "${driver}/${PCI_BDF}" ]; then
+            echo "error: failed to bind ${PCI_BDF} to nvidia_rs" >&2
+            return 1
+        fi
+    fi
+}
+
+wait_nvidia_rs_unloadable() {
+    local module=/sys/module/nvidia_rs
+    local deadline=$((SECONDS + 60)) refcnt
+    while :; do
+        if [ ! -e "${module}" ]; then
+            return 0
+        fi
+        if read -r refcnt 2>/dev/null < "${module}/refcnt" && [ "${refcnt}" = 0 ] &&
+            [ -d "${module}/holders" ] && ! compgen -G "${module}/holders/*" > /dev/null; then
+            return 0
+        fi
+        if [ "${SECONDS}" -ge "${deadline}" ]; then
+            return 1
+        fi
+        sleep 1
+    done
+}
+
 rollback_teardown() {
     local reason="$1"
     echo "error: teardown failed (${reason}); restoring removed modules..." >&2
-    if [ "${UNBOUND_NVIDIA_RS}" -eq 1 ] && [ ! -e "/sys/bus/pci/drivers/nvidia_rs/${PCI_BDF}" ]; then
-        echo "${PCI_BDF}" > /sys/bus/pci/drivers/nvidia_rs/bind 2>/dev/null || true
+    if [ "${UNBOUND_NVIDIA_RS}" -eq 1 ] && ! bind_nvidia_rs; then
+        exit 1
     fi
     local i
     for (( i=${#REMOVED_MODS[@]}-1; i>=0; i-- )); do
@@ -278,9 +306,12 @@ if [ -e "/sys/bus/pci/drivers/nvidia_rs/${PCI_BDF}" ]; then
         rollback_teardown "unbind ${PCI_BDF}"
     fi
     UNBOUND_NVIDIA_RS=1
+    if ! wait_nvidia_rs_unloadable; then
+        rollback_teardown "nvidia_rs still pinned after 60 seconds"
+    fi
 fi
 
-if lsmod | awk '{print $1}' | grep -qx "nvidia_rs"; then
+if [ -e /sys/module/nvidia_rs ]; then
     if ! rmmod nvidia_rs; then
         rollback_teardown "rmmod nvidia_rs"
     fi
@@ -303,13 +334,7 @@ insmod "${MOD_DIR}/nvidia_rs.ko" \
     gsp_abi=580 \
     driver_version="${DRIVER_VER}"
 
-if [ ! -e "/sys/bus/pci/drivers/nvidia_rs/${PCI_BDF}" ]; then
-    echo "${PCI_BDF}" > /sys/bus/pci/drivers/nvidia_rs/bind 2>/dev/null || true
-fi
-if [ ! -e "/sys/bus/pci/drivers/nvidia_rs/${PCI_BDF}" ]; then
-    echo "error: failed to bind ${PCI_BDF} to nvidia_rs" >&2
-    exit 1
-fi
+bind_nvidia_rs
 
 chmod 0666 /dev/nvidiactl /dev/nvidia0 2>/dev/null || true
 if [ -e /dev/nvidia-rs-uvm ] && [ ! -e /dev/nvidia-uvm ]; then

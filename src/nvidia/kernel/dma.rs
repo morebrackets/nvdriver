@@ -65,13 +65,6 @@ unsafe extern "C" {
     fn nv_rs_dma_context_force_close(ctx: *mut c_void, freed: *mut u32) -> i32;
     fn nv_rs_dma_context_leaked(ctx: *mut c_void);
     fn nv_rs_dma_context_abandon_pci(ctx: *mut c_void) -> i32;
-    fn nv_rs_dma_context_reclaim_abandoned(
-        ctx: *mut c_void,
-        isolation_verified: bool,
-        freed: *mut u32,
-    ) -> i32;
-    fn nv_rs_dma_retained_context_count() -> u32;
-    fn nv_rs_dma_retained_bytes() -> u64;
     fn nv_rs_dma_allocate(
         ctx: *mut c_void,
         bytes: u64,
@@ -317,54 +310,14 @@ impl LinuxDma {
     /// Quarantines a PCI-owned DMA context: keeps all live allocations mapped in
     /// physical memory while dropping the `nv_rs_pci` lease after verifying
     /// PCIe DMA quiescence so unbind/rmmod can release BAR0 cleanly (#739).
-    /// Returns `Err` and retains the context handle if quiescence fails or the
-    /// global retained-DMA cap (#1038) is exhausted.
+    /// Returns `Err` and retains the context handle if quiescence fails. The
+    /// retention budget never fails this call; it is enforced when contexts are
+    /// created and this abandonment keeps its token (#1038).
     pub fn abandon_pci(&mut self) -> Result<(), BackendError> {
         let context = self.context()?;
         status(unsafe { nv_rs_dma_context_abandon_pci(context) })?;
         self.context = None;
         Ok(())
-    }
-    /// Same as [`Self::abandon_pci`], but retains the Rust handle so the owner
-    /// can later invoke [`Self::reclaim_abandoned`] once permanent device
-    /// isolation or a confirmed Falcon stop is proven (#1038).
-    #[allow(dead_code)]
-    pub fn abandon_pci_reclaimable(&mut self) -> Result<(), BackendError> {
-        let context = self.context()?;
-        status(unsafe { nv_rs_dma_context_abandon_pci(context) })
-    }
-    /// Reclaims coherent allocations from a previously abandoned DMA context
-    /// once permanent device isolation or a confirmed Falcon stop is verified
-    /// (#1038). Fails closed with `-EBUSY` when `isolation_verified` is false.
-    /// # Safety
-    /// When `isolation_verified` is true, the caller must have established that
-    /// no hardware agent can master DMA to any backing of this context again.
-    #[allow(dead_code)]
-    pub unsafe fn reclaim_abandoned(
-        &mut self,
-        isolation_verified: bool,
-    ) -> Result<u32, BackendError> {
-        unsafe {
-            let context = self.context()?;
-            let mut freed = 0;
-            status(nv_rs_dma_context_reclaim_abandoned(
-                context,
-                isolation_verified,
-                &mut freed,
-            ))?;
-            self.context = None;
-            Ok(freed)
-        }
-    }
-    /// Number of abandoned DMA contexts currently holding retained allocations (#1038).
-    #[allow(dead_code)]
-    pub fn retained_context_count() -> u32 {
-        unsafe { nv_rs_dma_retained_context_count() }
-    }
-    /// Total coherent bytes retained across abandoned DMA contexts (#1038).
-    #[allow(dead_code)]
-    pub fn retained_bytes() -> u64 {
-        unsafe { nv_rs_dma_retained_bytes() }
     }
     /// Frees every allocation the context still holds and closes it; returns
     /// how many were freed. For a context whose `close` failed.

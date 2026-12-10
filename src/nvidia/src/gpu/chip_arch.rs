@@ -127,6 +127,113 @@ impl ArchFamily {
     pub const fn uses_gsp_rm(self) -> bool {
         !self.is_pre_gsp()
     }
+
+    /// Returns `true` for pre-Hopper families (`Maxwell1`..=`Ada`) where single-MSI requires
+    /// an explicit BAR0 config-space mirror write (`NV_PCFG + NV_XVE_CYA_2`, `0x0008_8704 = 0`)
+    /// to re-arm the XVE MSI latch after each interrupt.
+    ///
+    /// Matches `ogkm-580.178.04`:
+    /// - `g_kernel_bif_nvoc.c:261-271` (`PDB_PROP_KBIF_USE_CONFIG_SPACE_TO_REARM_MSI`:
+    ///   `NV_FALSE` on `GH100 | GB100..GB20C`, `NV_TRUE` default on `TU102..AD107` and earlier)
+    /// - `g_kernel_bif_nvoc.c:597-599` (`kbifRearmMSI` -> `kbifRearmMSI_GM107` on `TU102..AD107`)
+    /// - `kernel_bif_gm107.c:136-151` (`osGpuWriteReg032(pGpu, DEVICE_BASE(NV_PCFG) + NV_XVE_CYA_2, 0)`)
+    /// - `unix_intr.c:586-596` (`osIsr` unconditionally calls `kbifCheckAndRearmMSI`)
+    pub const fn uses_config_space_msi_rearm(self) -> bool {
+        matches!(
+            self,
+            Self::Maxwell1
+                | Self::Maxwell2
+                | Self::Pascal
+                | Self::Volta
+                | Self::Turing
+                | Self::Ampere
+                | Self::Ada
+        )
+    }
+
+    /// Returns `true` for `GA100+` GSP-RM families (`Ampere`, `Ada`, `Hopper`, `Blackwell1`,
+    /// `Blackwell2`, `Rubin`) that implement `NV_PGSP + NV_PFALCON_FALCON_INTR_RETRIGGER(0)`
+    /// (`0x11_03e8`). Turing (`TU102..TU117`) and pre-GSP families do not have this register.
+    ///
+    /// Matches `ogkm-580.178.04` `g_kernel_falcon_nvoc.c:645-649` (`kflcnIntrRetrigger_b3696a`
+    /// no-op stub on `TU102..TU117`; `kflcnIntrRetrigger_GA100` on `GA100+`).
+    pub const fn has_gsp_intr_retrigger(self) -> bool {
+        matches!(
+            self,
+            Self::Ampere
+                | Self::Ada
+                | Self::Hopper
+                | Self::Blackwell1
+                | Self::Blackwell2
+                | Self::Rubin
+        )
+    }
+}
+
+/// Single-MSI interrupt rearm and GSP Falcon retrigger policy for `ga10x_events`.
+///
+/// Valid all-zero (`rearm_msi: false`, `gsp_retrigger: false`), matching the all-zero
+/// initialization invariant of kernel `Events` storage.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GspSingleMsiPolicy {
+    /// Write `NV_PCFG + NV_XVE_CYA_2` (`0x0008_8704 = 0`) to rearm single-MSI
+    /// (`ogkm-580.178.04` `kernel_bif_gm107.c:136-151`, `unix_intr.c:586-596`).
+    pub rearm_msi: bool,
+    /// Write `NV_PGSP + NV_PFALCON_FALCON_INTR_RETRIGGER(0)` (`0x11_03e8 = 1`) after
+    /// clearing GSP `SWGEN0`/`HALT` (`ogkm-580.178.04` `g_kernel_falcon_nvoc.c:645-649`).
+    pub gsp_retrigger: bool,
+}
+
+impl GspSingleMsiPolicy {
+    /// Resolves the policy from an optional [`ArchFamily`]. Unknown families default to both
+    /// flags `false`.
+    pub const fn for_arch(arch: Option<ArchFamily>) -> Self {
+        match arch {
+            Some(a) => Self {
+                rearm_msi: a.uses_config_space_msi_rearm(),
+                gsp_retrigger: a.has_gsp_intr_retrigger(),
+            },
+            None => Self {
+                rearm_msi: false,
+                gsp_retrigger: false,
+            },
+        }
+    }
+
+    /// Resolves the policy directly from a decoded [`BootId`].
+    pub const fn for_boot_id(boot_id: &BootId) -> Self {
+        Self::for_arch(boot_id.arch_family())
+    }
+
+    /// Constrains `rearm_msi` to single-MSI mode (`nv_rs_irq_mode(irq) == MSI`), matching
+    /// `ogkm-580.178.04` `kernel_bif.c:502-527` (`kbifCheckAndRearmMSI` only rearms XVE
+    /// `NV_XVE_CYA_2` when single-MSI is active, never on MSI-X such as GA100 or INTx).
+    /// `gsp_retrigger` is a GSP Falcon register policy and remains gated only by architecture.
+    pub const fn with_single_msi(self, single_msi: bool) -> Self {
+        Self {
+            rearm_msi: self.rearm_msi && single_msi,
+            gsp_retrigger: self.gsp_retrigger,
+        }
+    }
+
+    /// Whether the single-MSI top-half ISR must write `NV_PCFG + NV_XVE_CYA_2 = 0` before
+    /// returning, including on the `got == 0` early-return path
+    /// (`ogkm-580.178.04` `unix_intr.c:586-596`, `kernel_bif.c:502-527`).
+    pub const fn should_rearm_msi_on_isr_exit(self, _got: u32) -> bool {
+        self.rearm_msi
+    }
+
+    /// Whether unmasking single-MSI interrupts must write `NV_PCFG + NV_XVE_CYA_2 = 0` after
+    /// `TOP_EN_SET` to clear any pre-existing XVE MSI latch from boot or firmware.
+    pub const fn should_rearm_msi_on_unmask(self) -> bool {
+        self.rearm_msi
+    }
+
+    /// Whether acknowledging GSP Falcon `SWGEN0`/`HALT` bits (`ack != 0`) must also pulse
+    /// `NV_PGSP + NV_PFALCON_FALCON_INTR_RETRIGGER(0)` (`0x11_03e8 = 1`).
+    pub const fn should_retrigger_gsp(self, ack: u32) -> bool {
+        ack != 0 && self.gsp_retrigger
+    }
 }
 
 /// GPU MMU page-table format version.
@@ -591,5 +698,188 @@ mod tests {
         assert_eq!(t264.mmu_format, MmuFormat::Ver3);
         assert!(!t264.gsp_default);
         assert!(tegra_soc_profile_for_boot0(0x0000_0000).is_none());
+    }
+
+    #[test]
+    fn uses_config_space_msi_rearm_matches_ogkm_580() {
+        // Pre-Hopper families (`g_kernel_bif_nvoc.c:261-271, 597-599`; `kernel_bif_gm107.c:136-151`).
+        for family in [
+            ArchFamily::Maxwell1,
+            ArchFamily::Maxwell2,
+            ArchFamily::Pascal,
+            ArchFamily::Volta,
+            ArchFamily::Turing,
+            ArchFamily::Ampere,
+            ArchFamily::Ada,
+        ] {
+            assert!(
+                family.uses_config_space_msi_rearm(),
+                "{family:?} must use config-space MSI rearm (0x88704 = 0)"
+            );
+        }
+        // Hopper / Blackwell / Rubin (`PDB_PROP_KBIF_USE_CONFIG_SPACE_TO_REARM_MSI == NV_FALSE`).
+        for family in [
+            ArchFamily::Hopper,
+            ArchFamily::Blackwell1,
+            ArchFamily::Blackwell2,
+            ArchFamily::Rubin,
+        ] {
+            assert!(
+                !family.uses_config_space_msi_rearm(),
+                "{family:?} must NOT use legacy XVE config-space MSI rearm"
+            );
+        }
+        // Cross-check every 580.178.04 discrete chip tuple in `hardware::CHIPS`.
+        for chip in &hardware::CHIPS {
+            if chip.architecture == 0 || chip.soc != 0 {
+                continue;
+            }
+            let family = ArchFamily::from_boot42_arch(chip.architecture).unwrap();
+            // Note: Ada is arch 0x19 while Hopper is 0x18; pre-Hopper + Ada use 0x88704.
+            let expected = chip.architecture <= 0x17 || chip.architecture == 0x19;
+            assert_eq!(
+                family.uses_config_space_msi_rearm(),
+                expected,
+                "arch={:#x} impl={:#x} ({family:?})",
+                chip.architecture,
+                chip.implementation
+            );
+        }
+        // Explicit representative BootIds: TU106, GA100, GA102, AD102, AD107 vs GH100, GB100, GB202, GB205.
+        for boot42 in [
+            0x1620_00a1, // TU102
+            0x1660_00a1, // TU106
+            0x1670_00a1, // TU117
+            0x1700_00a1, // GA100
+            0x1720_00a1, // GA102
+            0x1770_00a1, // GA107
+            0x1920_00a1, // AD102
+            0x1970_00a1, // AD107
+        ] {
+            let id = BootId::decode(boot42, boot42);
+            assert!(id.arch_family().unwrap().uses_config_space_msi_rearm());
+        }
+        for boot42 in [
+            0x1800_00a1, // GH100
+            0x1a00_00a1, // GB100
+            0x1ab0_00a1, // GB10B
+            0x1b20_00a1, // GB202
+            0x1b50_00a1, // GB205
+            0x1bc0_00a1, // GB20C
+        ] {
+            let id = BootId::decode(boot42, boot42);
+            assert!(!id.arch_family().unwrap().uses_config_space_msi_rearm());
+        }
+    }
+
+    #[test]
+    fn has_gsp_intr_retrigger_matches_ogkm_580() {
+        // Pre-GSP and Turing (`g_kernel_falcon_nvoc.c:645-649` -> `kflcnIntrRetrigger_b3696a`).
+        for family in [
+            ArchFamily::Maxwell1,
+            ArchFamily::Maxwell2,
+            ArchFamily::Pascal,
+            ArchFamily::Volta,
+            ArchFamily::Turing,
+        ] {
+            assert!(
+                !family.has_gsp_intr_retrigger(),
+                "{family:?} must NOT write GA100+ GSP_INTR_RETRIGGER (0x1103e8)"
+            );
+        }
+        // GA100+ (`g_kernel_falcon_nvoc.c:645-653` -> `kflcnIntrRetrigger_GA100`).
+        for family in [
+            ArchFamily::Ampere,
+            ArchFamily::Ada,
+            ArchFamily::Hopper,
+            ArchFamily::Blackwell1,
+            ArchFamily::Blackwell2,
+            ArchFamily::Rubin,
+        ] {
+            assert!(
+                family.has_gsp_intr_retrigger(),
+                "{family:?} must enable GA100+ GSP_INTR_RETRIGGER (0x1103e8)"
+            );
+        }
+        // Cross-check every 580.178.04 discrete chip tuple in `hardware::CHIPS`.
+        for chip in &hardware::CHIPS {
+            if chip.architecture == 0 || chip.soc != 0 {
+                continue;
+            }
+            let family = ArchFamily::from_boot42_arch(chip.architecture).unwrap();
+            let expected = chip.architecture >= 0x17;
+            assert_eq!(
+                family.has_gsp_intr_retrigger(),
+                expected,
+                "arch={:#x} impl={:#x} ({family:?})",
+                chip.architecture,
+                chip.implementation
+            );
+        }
+    }
+
+    #[test]
+    fn gsp_single_msi_policy_covers_unmask_spurious_and_gsp_retrigger() {
+        // Safe all-zero / unknown-chip default.
+        let unknown = GspSingleMsiPolicy::for_boot_id(&BootId::decode(0, 0));
+        assert_eq!(unknown, GspSingleMsiPolicy::default());
+        assert!(!unknown.should_rearm_msi_on_unmask());
+        assert!(!unknown.should_rearm_msi_on_isr_exit(0));
+        assert!(!unknown.should_rearm_msi_on_isr_exit(1));
+        assert!(!unknown.should_retrigger_gsp(0x40));
+
+        // Turing (TU106): must rearm single-MSI on unmask, normal exit, AND `got == 0`,
+        // and must NEVER write unmapped GA100+ `GSP_INTR_RETRIGGER`.
+        let tu106 = GspSingleMsiPolicy::for_boot_id(&BootId::decode(0x1660_00a1, 0x1660_00a1));
+        assert!(tu106.rearm_msi);
+        assert!(!tu106.gsp_retrigger);
+        assert!(tu106.should_rearm_msi_on_unmask());
+        assert!(tu106.should_rearm_msi_on_isr_exit(0));
+        assert!(tu106.should_rearm_msi_on_isr_exit(1 << 0));
+        assert!(tu106.should_rearm_msi_on_isr_exit(1 << 11));
+        assert!(!tu106.should_retrigger_gsp(0));
+        assert!(!tu106.should_retrigger_gsp(0x40));
+        assert!(!tu106.should_retrigger_gsp(0x50));
+
+        // Ampere (GA102) & Ada (AD102): rearm single-MSI on all paths AND retrigger GSP on ack.
+        for boot42 in [0x1720_00a1, 0x1920_00a1] {
+            let pol = GspSingleMsiPolicy::for_boot_id(&BootId::decode(boot42, boot42));
+            assert!(pol.rearm_msi);
+            assert!(pol.gsp_retrigger);
+            assert!(pol.should_rearm_msi_on_unmask());
+            assert!(pol.should_rearm_msi_on_isr_exit(0));
+            assert!(pol.should_rearm_msi_on_isr_exit(1 << 11));
+            assert!(!pol.should_retrigger_gsp(0));
+            assert!(pol.should_retrigger_gsp(0x40));
+            assert!(pol.should_retrigger_gsp(0x10));
+        }
+
+        // Hopper (GH100) & Blackwell (GB202): TOP_EN retrigger only (no 0x88704 write),
+        // with GA100+ GSP Falcon retrigger enabled.
+        for boot42 in [0x1800_00a1, 0x1b20_00a1] {
+            let pol = GspSingleMsiPolicy::for_boot_id(&BootId::decode(boot42, boot42));
+            assert!(!pol.rearm_msi);
+            assert!(pol.gsp_retrigger);
+            assert!(!pol.should_rearm_msi_on_unmask());
+            assert!(!pol.should_rearm_msi_on_isr_exit(0));
+            assert!(!pol.should_rearm_msi_on_isr_exit(1 << 0));
+            assert!(!pol.should_retrigger_gsp(0));
+            assert!(pol.should_retrigger_gsp(0x40));
+        }
+
+        // Non-single-MSI modes (MSI-X such as GA100 or legacy INTx) must suppress XVE
+        // single-MSI rearm while preserving the architecture-gated GSP Falcon retrigger.
+        let ga100_msix = GspSingleMsiPolicy::for_boot_id(&BootId::decode(0x1700_00a1, 0x1700_00a1))
+            .with_single_msi(false);
+        assert!(!ga100_msix.rearm_msi);
+        assert!(ga100_msix.gsp_retrigger);
+        assert!(!ga100_msix.should_rearm_msi_on_unmask());
+        assert!(!ga100_msix.should_rearm_msi_on_isr_exit(0));
+        assert!(ga100_msix.should_retrigger_gsp(0x40));
+
+        let tu106_intx = tu106.with_single_msi(false);
+        assert!(!tu106_intx.rearm_msi);
+        assert!(!tu106_intx.gsp_retrigger);
+        assert_eq!(tu106.with_single_msi(true), tu106);
     }
 }

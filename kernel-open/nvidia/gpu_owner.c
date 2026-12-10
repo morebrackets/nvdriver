@@ -20,6 +20,7 @@
 #include <linux/miscdevice.h>
 #include <linux/version.h>
 #include <linux/firmware.h>
+#include <crypto/hash.h>
 #include "firmware_store.h"
 #include "pci_adapter.h"
 #include "gpu_owner.h"
@@ -70,6 +71,73 @@ static bool hardware_inventory;
 module_param(hardware_inventory, bool, 0400);
 MODULE_PARM_DESC(hardware_inventory, "Log a read-only register inventory at first open");
 bool nv_rs_hardware_inventory(void) { return hardware_inventory; }
+/* Diagnostic capture only: do not change firmware admission or startup on
+ * missing crypto support, allocation failure, or digest failure. */
+static bool firmware_provenance;
+module_param(firmware_provenance, bool, 0400);
+MODULE_PARM_DESC(firmware_provenance, "Record staged firmware SHA-256 and observed startup facts (default: 0)");
+static atomic64_t provenance_attempt = ATOMIC64_INIT(0);
+
+u64 nv_rs_provenance_begin(struct nv_rs_pci *pci, u64 generation);
+u64 nv_rs_provenance_begin(struct nv_rs_pci *pci, u64 generation)
+{
+    u64 attempt;
+    if (!firmware_provenance || !pci)
+        return 0;
+    attempt = (u64)atomic64_inc_return(&provenance_attempt);
+    if (!attempt)
+        return 0;
+    dev_info(nv_rs_pci_device(pci),
+             "provenance v1 begin attempt=%llu generation=%llu\n",
+             (unsigned long long)attempt, (unsigned long long)generation);
+    return attempt;
+}
+
+/* The caller holds the original loader handle and invokes this only after
+ * successful staging. This hashes the requested container, not transformed
+ * DMA contents, and does not assert signature or physical qualification. */
+void nv_rs_provenance_staged(struct nv_rs_pci *pci, u64 attempt, u32 role,
+                            const void *handle, const u8 *version, u32 version_len);
+void nv_rs_provenance_staged(struct nv_rs_pci *pci, u64 attempt, u32 role,
+                            const void *handle, const u8 *version, u32 version_len)
+{
+    const struct firmware *fw = handle;
+    u8 digest[32];
+    int error = -EOPNOTSUPP;
+    if (!attempt || !pci || !fw || !version || !version_len || version_len > 32 ||
+        role > 1 || !fw->data || !fw->size)
+        return;
+#if IS_REACHABLE(CONFIG_CRYPTO_HASH)
+    if (fw->size <= UINT_MAX) {
+        struct crypto_shash *tfm = crypto_alloc_shash("sha256", 0, 0);
+        if (IS_ERR(tfm)) {
+            error = PTR_ERR(tfm);
+        } else {
+            struct shash_desc *desc = kmalloc(sizeof(*desc) + crypto_shash_descsize(tfm), GFP_KERNEL);
+            if (!desc) {
+                error = -ENOMEM;
+            } else {
+                desc->tfm = tfm;
+                error = crypto_shash_digest(desc, fw->data, (unsigned int)fw->size, digest);
+                kfree(desc);
+            }
+            crypto_free_shash(tfm);
+        }
+    } else {
+        error = -EOVERFLOW;
+    }
+#endif
+    if (error) {
+        dev_info(nv_rs_pci_device(pci),
+                 "provenance v1 staged attempt=%llu role=%u version=%.*s size=%zu digest_error=%d\n",
+                 (unsigned long long)attempt, role, (int)version_len, version, fw->size, error);
+    } else {
+        dev_info(nv_rs_pci_device(pci),
+                 "provenance v1 staged attempt=%llu role=%u version=%.*s size=%zu sha256=%*phN\n",
+                 (unsigned long long)attempt, role, (int)version_len, version, fw->size, 32, digest);
+    }
+}
+
 static bool open_trace;
 module_param(open_trace, bool, 0644);
 MODULE_PARM_DESC(open_trace, "Print first-open/remove path trace lines for bring-up diagnostics (default: 0)");
@@ -1147,6 +1215,17 @@ void nv_rs_gsp_falcon_stop_error(struct nv_rs_pci *pci, u32 status)
 {
     dev_err(nv_rs_pci_device(pci), "GSP Falcon stop failed (NvStatus 0x%08x)\n", status);
 }
+void nv_rs_legacy_fw_log(struct nv_rs_pci *pci, const char *what, int err)
+{
+    struct device *dev = pci ? nv_rs_pci_device(pci) : NULL;
+
+    if (!what)
+        what = "";
+    if (dev)
+        dev_err(dev, "%s: %d\n", what, err);
+    else
+        pr_err("nvidia_rs: %s: %d\n", what, err);
+}
 void nv_rs_open_trace(const char *where)
 {
     if (!READ_ONCE(open_trace))
@@ -1267,13 +1346,8 @@ int nv_rs_gpu_owner_queue_init(void)
 }
 void nv_rs_gpu_owner_queue_destroy(void)
 {
-    /* External GPU leases pin this module, but the driver's base reference
-     * must not: idle bound devices still need to reach PCI remove at unload.
-     * PCI unregister has stopped new owners before this call. Retained base
-     * cleanup can still have a delayed timer during MODULE_STATE_GOING, so
-     * wait for owners before destroying the queue; destroy_workqueue alone
-     * cannot drain delayed work whose timer has not yet queued the work.
-     * The final destroy also joins a worker finishing after the zero wakeup. */
+    /* DMA ownership pins the module until the PCI lease retires. Join owners
+     * finishing after their final put, including delayed Rust cleanup. */
     if (cleanup_queue) {
         wait_event(owner_wait, atomic_read(&pending_owners) == 0);
         destroy_workqueue(cleanup_queue);

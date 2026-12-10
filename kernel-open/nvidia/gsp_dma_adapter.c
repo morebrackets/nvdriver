@@ -392,8 +392,8 @@ int nv_rs_gsp_pci_info(struct nv_rs_pci *pci, struct nv_rs_gsp_pci_info *out)
 
 	memset(out, 0, sizeof(*out));
 	out->bar0_phys = pci_resource_start(pdev, 0);
-	out->bar1_phys = pci_resource_start(pdev, 1);
-	out->bar2_phys = pci_resource_start(pdev, 3);
+	out->bar1_phys = pci_resource_start(pdev, nv_rs_pci_bar_index(pdev, 1));
+	out->bar2_phys = pci_resource_start(pdev, nv_rs_pci_bar_index(pdev, 2));
 	out->max_user_va = TASK_SIZE_MAX;
 	out->host_page_size = PAGE_SIZE;
 	out->domain = pdev->bus ? (u32)pci_domain_nr(pdev->bus) : 0;

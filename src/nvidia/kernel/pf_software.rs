@@ -348,6 +348,9 @@ impl PfSoftware {
         if self.closed || self.constructed.is_none() {
             return Err(-19);
         }
+        if self.buffers[0].bytes < pf_construct::REQUIRED_IMAGE_BYTES {
+            return Err(-19);
+        }
         let pointer = self.buffers[0].pointer.ok_or(-19)?;
         Ok(read(unsafe {
             core::slice::from_raw_parts(pointer.as_ptr(), self.buffers[0].bytes)

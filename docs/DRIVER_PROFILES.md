@@ -130,6 +130,21 @@ Then: `python3 tools/driver_profile.py generate --check` (also run by `make chec
 Rust files do not match its data and report, e.g. after a `report` or `add` that stopped before `generate` ended),
 `cargo test --workspace`, `make modules`, and the full gate `sh tools/validate_all.sh` (every step, the `live` one
 included: AGENTS.md section 1.4). The offline gate `prepare` runs (`validate_all.sh --offline`) does not replace it.
+The offline gate includes EDU guest boots. Before running `prepare`, install BusyBox
+(the initramfs builder prefers `busybox.static` when available) and ensure
+`qemu-system-x86_64`, `flock` (util-linux or BusyBox), `ldd`, `cpio`, and `gzip` are on PATH.
+Package names depend on the distribution. The initramfs builder requires `ldd`
+even when BusyBox is static.
+
+The guest boots use KVM by default. The current user needs read/write access to
+`/dev/kvm` (for example, via the `kvm` group), or authorization to run QEMU
+non-interactively via the existing `sudo -n -u <user> -g kvm` fallback.
+For software emulation without KVM, set `NV_RS_VM_ACCEL=tcg` when running `prepare`.
+Both acceleration modes also need a non-empty kernel image matching the guest module build.
+The initramfs builder tries `/usr/lib/modules/$(uname -r)/vmlinuz`, then
+`/boot/vmlinuz-$(uname -r)` if readable, and otherwise uses `sudo -n cat` for the latter.
+If those paths are unavailable or unreadable, set `NV_RS_VMLINUZ` to a readable matching image.
+
 Only then a trial on the card: `bash tools/ada_single_gpu_trial.sh prepare` on the stock driver of the release, then
 `sudo GSP_RM=<release> bash tools/ada_single_gpu_trial.sh run` (one AD10x GPU; the script's header says what it does
 and needs before it touches the card). With the default `NO_REBOOT=0` the script restarts the machine through sysrq

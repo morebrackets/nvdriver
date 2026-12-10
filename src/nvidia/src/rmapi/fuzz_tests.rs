@@ -128,9 +128,12 @@ fn setup() -> (Box<Node>, [u32; 4]) {
     (node, [client, device, sub, bin])
 }
 
-/// One RM_CONTROL escape. Returns (escape result, status, params after).
+/// One RM_CONTROL escape, lazily filling `params` only when `prepare` requests `Step::Copy`.
+/// Callers must overwrite every byte of the slice passed to `fill_payload` because `params`
+/// may retain bytes from prior calls.
+/// Returns `(escape result, status, copied param length in `params`)`.
 #[allow(clippy::too_many_arguments)]
-fn control(
+fn control_with_buf(
     node: &mut Node,
     client: u32,
     object: u32,
@@ -138,8 +141,9 @@ fn control(
     flags: u32,
     size: u32,
     nonnull: bool,
-    payload: &[u8],
-) -> (i32, u32, Vec<u8>) {
+    params: &mut Vec<u8>,
+    fill_payload: impl FnOnce(&mut [u8]),
+) -> (i32, u32, usize) {
     let mut top = [0u8; 0x20];
     top[0..4].copy_from_slice(&client.to_le_bytes());
     top[4..8].copy_from_slice(&object.to_le_bytes());
@@ -156,20 +160,53 @@ fn control(
         escape: escape::RM_CONTROL,
         control_node: true,
     };
-    let mut params = Vec::new();
-    let result = match node.prepare(&call, &mut top) {
-        Step::Finish(r) => r,
+    let (result, out_len) = match node.prepare(&call, &mut top) {
+        Step::Finish(r) => (r, 0),
         Step::Copy { len, .. } => {
             assert!(len <= MAX_PARAMS, "copy plan {len:#x} above the cap");
-            params = payload.to_vec();
             params.resize(len, 0);
+            fill_payload(&mut params[..len]);
             let mut writes = UserWrites::default();
             let r = node.execute(&call, &mut top, &mut params[..len], &mut writes);
             assert!(writes.count <= writes.writes.len());
-            r
+            (r, len)
         }
     };
-    (result, word(&top, 28), params)
+    (result, word(&top, 28), out_len)
+}
+
+/// One RM_CONTROL escape. Returns (escape result, status, params after).
+#[allow(clippy::too_many_arguments)]
+fn control(
+    node: &mut Node,
+    client: u32,
+    object: u32,
+    cmd: u32,
+    flags: u32,
+    size: u32,
+    nonnull: bool,
+    payload: &[u8],
+) -> (i32, u32, Vec<u8>) {
+    let mut params = Vec::new();
+    let (result, st, out_len) = control_with_buf(
+        node,
+        client,
+        object,
+        cmd,
+        flags,
+        size,
+        nonnull,
+        &mut params,
+        |dst| {
+            let n = dst.len().min(payload.len());
+            dst[..n].copy_from_slice(&payload[..n]);
+            if n < dst.len() {
+                dst[n..].fill(0);
+            }
+        },
+    );
+    params.truncate(out_len);
+    (result, st, params)
 }
 
 fn defined(status: u32) -> bool {
@@ -188,6 +225,7 @@ fn sweep(seed: u64, iterations: usize) -> (u64, Vec<String>) {
     let mut rng = Rng(seed);
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     let mut failures = Vec::new();
+    let mut params_buf = Vec::new();
     let mut commands: Vec<(u32, u32)> = METHODS.iter().map(|m| (m.id, m.param_size)).collect();
     commands.dedup();
     // Commands outside the table too (unknown, null, deprecated converters).
@@ -207,12 +245,6 @@ fn sweep(seed: u64, iterations: usize) -> (u64, Vec<String>) {
             for size in sizes {
                 // Rounds 0 and 1 are the zero and 0xff payloads, then `iterations` random ones.
                 for round in 0..iterations.saturating_add(2) {
-                    let mut payload = vec![0u8; size.min(MAX_PARAMS)];
-                    match round {
-                        0 => {}
-                        1 => payload.fill(0xff),
-                        _ => rng.fill(&mut payload),
-                    }
                     let nonnull = size != 0 || rng.next().is_multiple_of(8);
                     let flags = if rng.next().is_multiple_of(16) {
                         rng.next() as u32
@@ -220,7 +252,7 @@ fn sweep(seed: u64, iterations: usize) -> (u64, Vec<String>) {
                         0
                     };
                     let outcome = catch_unwind(AssertUnwindSafe(|| {
-                        control(
+                        control_with_buf(
                             &mut node,
                             objects[0],
                             object,
@@ -228,11 +260,16 @@ fn sweep(seed: u64, iterations: usize) -> (u64, Vec<String>) {
                             flags,
                             size as u32,
                             nonnull,
-                            &payload,
+                            &mut params_buf,
+                            |buf| match round {
+                                0 => buf.fill(0),
+                                1 => buf.fill(0xff),
+                                _ => rng.fill(buf),
+                            },
                         )
                     }));
                     match outcome {
-                        Ok((result, st, out)) => {
+                        Ok((result, st, out_len)) => {
                             if !defined(st) {
                                 failures.push(format!(
                                     "{cmd:#x} obj{index} size {size}: status {st:#x}"
@@ -240,7 +277,7 @@ fn sweep(seed: u64, iterations: usize) -> (u64, Vec<String>) {
                             }
                             fnv(&mut hash, &result.to_le_bytes());
                             fnv(&mut hash, &st.to_le_bytes());
-                            fnv(&mut hash, &out);
+                            fnv(&mut hash, &params_buf[..out_len]);
                         }
                         Err(_) => failures.push(format!(
                             "{cmd:#x} obj{index} size {size} round {round} flags {flags:#x}: PANIC"

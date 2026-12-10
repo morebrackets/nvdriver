@@ -40,6 +40,7 @@ class TestBridgeConformanceVersionGate(unittest.TestCase):
             report_path = tmp / "report.json"
 
             ffi_syms = {f"nv_rs_uvm_iface_fn{i}" for i in range(76)}
+            ffi_syms.update(uvm.REQUIRED_BRIDGE_HELPERS)
             symvers_map = {s: "0x11111111" for s in ffi_syms}
 
             def fake_run(*args: str) -> str:

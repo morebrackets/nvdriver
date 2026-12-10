@@ -202,19 +202,9 @@ for irq_mode in 2 4; do
         echo NV_RS_VM_MODULE_FAIL_$irq_mode
     fi
 done
-sync
-# Some busybox builds (Void Linux's, static and dynamic) have no poweroff applet: power off through the kernel
-# instead, and keep init alive while it happens (an exiting init panics the guest, which fails the run). A request
-# that cannot be made, or a guest still running 10 s after it, is reported (NV_RS_VM_FAIL fails the run) and init
-# exits: the panic ends the guest at once (panic=-1, QEMU -no-reboot) instead of at the launcher's timeout.
-if poweroff -f 2>/dev/null || echo o > /proc/sysrq-trigger; then
-    i=0
-    while [ "$i" -lt 10 ]; do sleep 1; i=$((i + 1)); done
-    echo "NV_RS_VM_FAIL_POWEROFF: guest still running 10 s after the power-off request"
-else
-    echo "NV_RS_VM_FAIL_POWEROFF: no poweroff applet and /proc/sysrq-trigger not writable"
-fi
 INIT
+cat "$ROOT/tools/vm/guest_poweroff.sh" >> "$FS/init"
+echo guest_poweroff >> "$FS/init"
 chmod +x "$FS/init"
 # Check each writer before publishing either boot file. A POSIX pipeline only
 # returns the last command's status, so gzip can hide a failed archive build.

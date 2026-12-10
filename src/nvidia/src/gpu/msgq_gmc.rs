@@ -41,6 +41,12 @@ pub const fn gsp_msgq_tail(i: u32) -> u32 {
 pub trait Regs {
     fn read(&mut self, reg: u32) -> u32;
     fn write(&mut self, reg: u32, value: u32);
+    /// Fallible register write for hosts whose BAR0 write can be refused before hitting hardware
+    /// (e.g., PCI device removed or suspend-revoked). Returns `true` when the write was issued.
+    fn try_write(&mut self, reg: u32, value: u32) -> bool {
+        self.write(reg, value);
+        true
+    }
 }
 
 /// `msgqTxHeader`
@@ -303,7 +309,8 @@ impl Msgq {
         )
     }
 
-    /// `msgqTxSubmitBuffers`
+    /// `msgqTxSubmitBuffers`. Returns `-2` (leaving `tx_write_ptr` and `tx_free` unchanged) when
+    /// [`Regs::try_write`] confirms the head-register write was refused before reaching hardware.
     pub fn tx_submit(&mut self, regs: &mut impl Regs, n: u32) -> i32 {
         if !self.tx_linked {
             return -1;
@@ -311,8 +318,11 @@ impl Msgq {
         if n > self.tx_free && n > self.tx_free_space(regs) {
             return -1;
         }
-        self.tx_write_ptr = self.tx_write_ptr.wrapping_add(n);
-        regs.write(self.reg_tx_head, self.tx_write_ptr);
+        let next = self.tx_write_ptr.wrapping_add(n);
+        if !regs.try_write(self.reg_tx_head, next) {
+            return -2;
+        }
+        self.tx_write_ptr = next;
         self.tx_free = self.tx_free.wrapping_sub(n);
         0
     }
@@ -432,6 +442,8 @@ pub enum QueueError {
     Generic,
     /// nvdriver only: a copy to or from the queue memory failed (`QueueMem`); nothing was published or consumed.
     Memory,
+    /// nvdriver only: the command-head BAR0 write was refused before publishing; queue pointers are unchanged.
+    RegWrite,
 }
 
 impl QueueError {
@@ -442,7 +454,7 @@ impl QueueError {
             QueueError::InvalidState => 0x40,
             QueueError::NotReady => 0x55,
             QueueError::InvalidData => 0x25,
-            QueueError::Generic | QueueError::Memory => 0xffff,
+            QueueError::Generic | QueueError::Memory | QueueError::RegWrite => 0xffff,
         }
     }
 }
@@ -497,10 +509,11 @@ pub fn send_command(
             return Err(QueueError::Memory);
         }
     }
-    if q.tx_submit(regs, n) != 0 {
-        return Err(QueueError::InvalidState);
+    match q.tx_submit(regs, n) {
+        0 => Ok(()),
+        -2 => Err(QueueError::RegWrite),
+        _ => Err(QueueError::InvalidState),
     }
-    Ok(())
 }
 
 /// `GspMsgQueueReceiveStatus` (`message_queue_cpu.c:634`): copies the next status record into `staging`

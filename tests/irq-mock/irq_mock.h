@@ -31,6 +31,19 @@ struct mutex {int unused;};
 static void mutex_init(struct mutex*m){(void)m;}
 static void mutex_lock(struct mutex*m){(void)m;}
 static void mutex_unlock(struct mutex*m){(void)m;}
+/* This standalone host fixture cannot use the kernel spinlock header. */
+typedef struct { bool locked; } spinlock_t;
+static void spin_lock_init(spinlock_t *lock) { lock->locked = false; }
+#define spin_lock_irqsave(lock, flags) do { \
+    assert(!(lock)->locked); \
+    (lock)->locked = true; \
+    (flags) = 0; \
+} while (0)
+#define spin_unlock_irqrestore(lock, flags) do { \
+    assert((lock)->locked); \
+    (lock)->locked = false; \
+    (void)(flags); \
+} while (0)
 struct device {int unused;};
 struct pci_dev {struct device dev;bool msix_enabled,msi_enabled;};
 struct nv_rs_pci {struct pci_dev pdev;bool removed;int refs;};

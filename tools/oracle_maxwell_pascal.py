@@ -445,6 +445,8 @@ class MmioHooks:
     def __init__(self, emu: Emulator) -> None:
         self.writes: list[tuple[int, int]] = []
         self.ops: list[tuple[str, int, int]] = []
+        # Values returned by successive register reads; 0 once exhausted.
+        self.read_values: list[int] = []
 
         def on_wr32(args):
             reg = args[3] & 0xFFFF_FFFF
@@ -456,7 +458,7 @@ class MmioHooks:
         def on_rd32(args):
             reg = args[3] & 0xFFFF_FFFF
             self.ops.append(("R", reg, 0))
-            return 0
+            return self.read_values.pop(0) if self.read_values else 0
 
         def on_zero(_args):
             return 0
@@ -479,6 +481,7 @@ class MmioHooks:
     def clear(self) -> None:
         self.writes.clear()
         self.ops.clear()
+        self.read_values.clear()
 
 
 def check_tlb_invalidate_mmio_maxwell_vs_pascal(emu: Emulator, hooks: MmioHooks) -> dict:
@@ -505,6 +508,53 @@ def check_tlb_invalidate_mmio_maxwell_vs_pascal(emu: Emulator, hooks: MmioHooks)
         diffs.append(f"_nv040941rm (Pascal) MMIO: got {hooks.writes}, expected {exp_pascal}")
 
     return {"name": "tlb_invalidate_mmio_maxwell_vs_pascal", "passed": not diffs, "diffs": diffs}
+
+
+def check_tlb_invalidate_completion_poll(emu: Emulator, hooks: MmioHooks) -> dict:
+    """`_nv040663rm` (the Maxwell/Pascal invalidate trigger, HAL slot 0x168) writes `0x100cbc`,
+    then reads `NV_PFB_PRI_MMU_CTRL` (`0x100c80`) until bit 15 (`PRI_FIFO_EMPTY`) is SET.
+    `_nv040639rm` (slot 0x160, called first) waits for bits 23:16 (`PRI_FIFO_SPACE`) to be
+    nonzero. The Maxwell encoder must poll the same polarity, or every flush runs out on an
+    idle MMU."""
+    diffs: list[str] = []
+    gpu = _alloc_zero(emu, 0x6000)
+    gmmu = _alloc_zero(emu, 0x1000)
+    params = _alloc_zero(emu, 0x40)
+    # Invalidate word at +0x10 (written to 0x100cbc as is); bit 1 (ALL_PDB) also skips
+    # the per-PDB register write (the slot 0x170 call).
+    emu.cpu.mem_write(params + 0x10, struct.pack("<I", 0x2))
+    # With +0x915 set (and +0x917/+0x918/+0x926 clear) a not-yet-ready read goes through
+    # the timeout helper `_nv059505rm` and polls again, instead of returning 0xf.
+    emu.cpu.mem_write(gpu + 0x915, b"\x01")
+
+    idle = 0x0010_8000  # PRI_FIFO_SPACE nonzero, PRI_FIFO_EMPTY set
+    emu.install("_nv059505rm", lambda _a: 0)
+    emu.install("_nv049819rm", lambda _a: 0)
+
+    # Busy for three reads (bit 15 clear), then idle.
+    hooks.clear()
+    hooks.read_values[:] = [0x0010_0000, 0x0010_0000, 0x0010_0000, idle]
+    status = emu.call("_nv040663rm", gpu, gmmu, params) & 0xFFFF_FFFF
+    reads = [op for op in hooks.ops if op[0] == "R"]
+    if status != 0 or len(reads) != 4 or hooks.writes != [(0x100CBC, 0x2)]:
+        diffs.append(f"_nv040663rm: status {status:#x}, reads {len(reads)}, writes {hooks.writes}")
+    if any(op[1] != 0x100C80 for op in reads):
+        diffs.append(f"_nv040663rm: read a register other than 0x100c80: {reads}")
+
+    # _nv040639rm: no FIFO space for two reads (bit 15 set does not count), then space.
+    hooks.clear()
+    hooks.read_values[:] = [0x0000_8000, 0x0000_8000, idle]
+    status = emu.call("_nv040639rm", gpu, gmmu, params) & 0xFFFF_FFFF
+    reads = [op for op in hooks.ops if op[0] == "R"]
+    if status != 0 or len(reads) != 3 or hooks.writes:
+        diffs.append(f"_nv040639rm: status {status:#x}, reads {len(reads)}, writes {hooks.writes}")
+
+    # The Maxwell encoder must wait for the same bit with the same polarity.
+    text = (ROOT / "src/nvidia/src/gpu/legacy_hal.rs").read_text()
+    maxwell = text.split("pub mod mmu_v1 {", 1)[-1].split("pub mod mmu_v2_pascal {", 1)[0]
+    if "expect: MMU_CTRL_PRI_FIFO_EMPTY," not in maxwell:
+        diffs.append("legacy_hal.rs: the Maxwell invalidate poll must expect PRI_FIFO_EMPTY set")
+    return {"name": "tlb_invalidate_completion_poll", "passed": not diffs, "diffs": diffs}
 
 
 def check_pascal_fault_buffer_intr_mmio(emu: Emulator, hooks: MmioHooks) -> dict:
@@ -689,6 +739,8 @@ def run_checks(
         check_pascal_fault_buffer_intr_mmio(emu, hooks),
         check_acr_hal_and_pmu_reset(emu, hooks),
         check_fifo_runlist_and_ccsr_mmio(emu, hooks),
+        # Last: installs fixtures on the timeout/yield helpers for the rest of `emu`.
+        check_tlb_invalidate_completion_poll(emu, hooks),
     ]
     return results
 

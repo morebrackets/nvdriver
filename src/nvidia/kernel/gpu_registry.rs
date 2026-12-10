@@ -116,6 +116,17 @@ pub fn key_for(lease: &GpuLease) -> Result<Key, i32> {
         })
         .ok_or(-19)
 }
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn generation_for_pci(pci: *mut c_void) -> Option<u64> {
+    Locked::acquire()
+        .state()
+        .slots
+        .iter()
+        .find(|slot| !slot.gpu.is_null() && slot.pci == pci)
+        .map(|slot| slot.generation)
+}
+
 /// # Safety
 /// Caller executes in an active module context and obeys GpuLease's final-Drop
 /// context contract. In IRQ context a separately retained registration owner

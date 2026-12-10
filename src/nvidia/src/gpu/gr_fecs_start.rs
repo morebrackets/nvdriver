@@ -343,21 +343,38 @@ fn fecs_slot_90<S: Io>(io: &mut S, outcome: &mut Outcome) -> Result<(), Error> {
 
 /// Graphics+d80 `_nv033724rm`.
 fn clamp<S: Io>(io: &mut S, chip: &Chip, buffers: &mut Buffers) -> Result<(), Error> {
-    if chip.id_1e == 0 {
+    if !clamp_buffers(chip, buffers) {
         return provider(io.assertion(0x194));
     }
+    Ok(())
+}
+
+/// Graphics+d80 `_nv033724rm` (GV100) on the GRinfo words. Returns false, with the words
+/// unchanged, where the original asserts (GPU+420 id 0x1e is zero).
+pub const fn clamp_buffers(chip: &Chip, buffers: &mut Buffers) -> bool {
+    if chip.id_1e == 0 {
+        return false;
+    }
     let limit = 0x3f_ffff / chip.id_1e;
-    buffers.grinfo_c = buffers.grinfo_c.min(limit);
-    buffers.grinfo_14 = buffers.grinfo_14.min(buffers.grinfo_c);
-    buffers.grinfo_20 = buffers.grinfo_20.min(limit);
-    buffers.grinfo_28 = buffers.grinfo_28.min(buffers.grinfo_20);
-    buffers.grinfo_14 = buffers.grinfo_14.min(buffers.grinfo_28);
+    buffers.grinfo_c = min(buffers.grinfo_c, limit);
+    buffers.grinfo_14 = min(buffers.grinfo_14, buffers.grinfo_c);
+    buffers.grinfo_20 = min(buffers.grinfo_20, limit);
+    buffers.grinfo_28 = min(buffers.grinfo_28, buffers.grinfo_20);
+    buffers.grinfo_14 = min(buffers.grinfo_14, buffers.grinfo_28);
     let small = 0xffff / chip.id_1e;
     if buffers.grinfo_18 > small {
         buffers.grinfo_18 = small & !3;
     }
-    buffers.grinfo_1c = buffers.grinfo_1c.min(buffers.grinfo_18);
-    Ok(())
+    buffers.grinfo_1c = min(buffers.grinfo_1c, buffers.grinfo_18);
+    true
+}
+
+const fn min(a: u32, b: u32) -> u32 {
+    if a < b {
+        a
+    } else {
+        b
+    }
 }
 
 /// Graphics+c90 `_nv033010rm` without MIG.

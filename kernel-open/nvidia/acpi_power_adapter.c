@@ -471,6 +471,12 @@ static void nv_rs_acpi_psr_work_fn(struct work_struct *work)
 {
     (void)work;
     nv_rs_acpi_psr_sync_all(false);
+
+    /* Some firmware notifies before _PSR reflects the new source. Recheck even
+     * when the first read succeeded and matched the last delivered value. */
+    if (!atomic_read(&psr_exiting))
+        mod_delayed_work(system_wq, &psr_retry_work,
+                         msecs_to_jiffies(NV_RS_PSR_RETRY_MS));
 }
 
 static void nv_rs_acpi_psr_retry_fn(struct work_struct *work)
@@ -647,7 +653,8 @@ void nv_rs_acpi_power_unregister(struct pci_dev *pdev)
 
     cancel_delayed_work_sync(&slot->dnot_work);
     flush_work(&psr_work);
-    flush_delayed_work(&psr_retry_work);
+    /* Join a running sample without expiring the timer for GPUs still bound. */
+    flush_work(&psr_retry_work.work);
 
     mutex_lock(&acpi_slots_lock);
     slot->pdev = NULL;

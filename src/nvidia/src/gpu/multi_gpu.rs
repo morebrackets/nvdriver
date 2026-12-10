@@ -59,7 +59,12 @@ impl PeerLink {
 
 /// Maps an architecture's NVLink generation to `UvmLinkType`.
 pub const fn arch_nvlink_uvm_type(family: ArchFamily) -> UvmLinkType {
-    match NvlinkProfile::for_family(family).version {
+    nvlink_uvm_type(NvlinkProfile::for_family(family).version)
+}
+
+/// Map a reviewed link protocol independently of the GPU generation.
+pub const fn nvlink_uvm_type(version: NvlinkVersion) -> UvmLinkType {
+    match version {
         NvlinkVersion::V1_0 => UvmLinkType::NvLink1,
         NvlinkVersion::V2_0 | NvlinkVersion::V2_2 => UvmLinkType::NvLink2,
         NvlinkVersion::V3_0 | NvlinkVersion::V3_1 => UvmLinkType::NvLink3,
@@ -71,7 +76,12 @@ pub const fn arch_nvlink_uvm_type(family: ArchFamily) -> UvmLinkType {
 
 /// Computes unidirectional NVLink line rate in MB/s for `active_links` on `family`.
 pub const fn nvlink_line_rate_mbps(family: ArchFamily, active_links: u32) -> u32 {
-    let per_link_mbps: u32 = match NvlinkProfile::for_family(family).version {
+    nvlink_protocol_line_rate_mbps(NvlinkProfile::for_family(family).version, active_links)
+}
+
+/// Nominal rate for a reviewed protocol; not a measured link speed.
+pub const fn nvlink_protocol_line_rate_mbps(version: NvlinkVersion, active_links: u32) -> u32 {
+    let per_link_mbps: u32 = match version {
         NvlinkVersion::V1_0 => 20_000, // Pascal NVLink 1.0: 20 GB/s
         NvlinkVersion::V2_0 | NvlinkVersion::V2_2 => 25_000, // Volta/Turing NVLink 2.0/2.2: 25 GB/s
         NvlinkVersion::V3_0 | NvlinkVersion::V3_1 => 25_000, // Ampere NVLink 3.0: 25 GB/s

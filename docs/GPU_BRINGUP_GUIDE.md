@@ -15,6 +15,24 @@ This guide explains how contributors can safely test `nvdriver` on new NVIDIA GP
   4. **Use short timeouts on every `/dev/nvidia*` command and treat a hang as a stop signal:** Run `timeout 15 nvidia-smi` / `timeout 15 ./probe` to bound userspace stalls. **Warning:** a process blocked in kernel uninterruptible sleep (`D` state) cannot respond to `timeout` signals until the kernel wait wakes, so `timeout` does **not** protect against a wedged driver open; if a command hangs, stop immediately and do not open `/dev/nvidia*` again.
   5. **Keep an SSH / root console open** and pass `pci_target=<bdf>` to bind only the single GPU under test.
 
+### Recorded unload failure (2026-12-10, Nobara 43, RTX 5070 Ti)
+
+After `systemctl stop plasmalogin` (KDE's login manager) and an immediate
+`modprobe -r nvidia_uvm nvidia_drm nvidia_modeset nvidia`, the unload livelocked:
+`modprobe` stayed in state `R` at ~100 % CPU after `[drm] [nvidia-drm] Unloading
+driver`, `nvidia_drm` reported `refcnt -1`, `nvidia-modeset` then failed
+`rpcRmApiAlloc_GSP … NV_ERR_TIMEOUT`, and a following `systemctl reboot --force`
+did not complete (sshd answered and sent its banner, but authentication hung
+until a power cycle). Treat a stock-module unload that has not returned within
+about 15 s as a stop signal: do not repeat it, keep the console open, and power
+cycle the host. Before unloading, wait until
+`sudo fuser /dev/nvidia* /dev/dri/card* /dev/dri/renderD*` prints nothing after
+the display manager reports `stopped`, not merely until `systemctl stop`
+returns. The holder check needs `sudo` to list PIDs of other users; if `fuser` exits
+with an error other than "no holders", treat the check as unverified and do not
+unload. The render nodes matter because a compositor or a compute process can hold
+`/dev/dri/renderD*` without keeping `card0` open.
+
 ---
 
 ## 2. Driver Versions, ABI & Firmware

@@ -533,6 +533,30 @@ pub fn copy_configured_driver_version(out: &mut [u8; 64]) -> usize {
     GLOBAL_VERSION_STORE.copy_configured(out)
 }
 
+/// Whether `version` names a userspace major this build has an ABI for. Empty and
+/// `auto` are valid; the supported majors are 580 (R580), 615 (GMC profile), 620
+/// (R620) and 621 (the compiled-in 621 profile). Unsupported majors such as 595 are
+/// rejected before a device opens rather than being reported to userspace and
+/// stalling it.
+pub fn driver_version_major_supported(version: &[u8]) -> bool {
+    let end = version
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(version.len());
+    let v = &version[..end];
+    if v.is_empty() || v == b"auto" {
+        return true;
+    }
+    v == b"580"
+        || v.starts_with(b"580.")
+        || v == b"615"
+        || v.starts_with(b"615.")
+        || v == b"620"
+        || v.starts_with(b"620.")
+        || v == b"621"
+        || v.starts_with(b"621.")
+}
+
 /// Sets an optional runtime override for the reported driver version string (e.g.
 /// `driver_version=580.196.07` for hosts running newer 580.x userspace). Pass an empty
 /// slice to revert to the default `580.178.04`.
@@ -2410,5 +2434,33 @@ pub(crate) mod tests {
         assert_eq!(&buf[..n2], b"580.180.01");
         let cn2 = store.copy_configured(&mut buf);
         assert_eq!(&buf[..cn2], b"580.178.04");
+    }
+    #[test]
+    fn driver_version_major_supported_rejects_unknown_majors() {
+        for ok in [
+            &b""[..],
+            b"auto",
+            b"580",
+            b"580.178.04",
+            b"580.196.07",
+            b"615",
+            b"615.71.09",
+            b"620",
+            b"620.73.04",
+            b"621",
+            b"621.73.03",
+        ] {
+            assert!(super::driver_version_major_supported(ok), "{ok:?}");
+        }
+        for bad in [
+            &b"595.99.02"[..],
+            b"590.0",
+            b"570.178.04",
+            b"619.0",
+            b"580x",
+            b"1620.1",
+        ] {
+            assert!(!super::driver_version_major_supported(bad), "{bad:?}");
+        }
     }
 }

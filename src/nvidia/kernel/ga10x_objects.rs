@@ -30,11 +30,14 @@ unsafe extern "C" {
     fn nv_rs_os_cpu_clock(which: u32) -> u64;
 }
 
-const MAX_TSG: usize = 128;
-const MAX_CHAN: usize = 512;
-const MAX_SHARE: usize = 256;
-const MAX_VAS: usize = 256;
 const CHIDS: usize = 2048;
+const MAX_CHAN: usize = CHIDS;
+// gpu_nice can track every channel and channel group of one GPU, so none of them is left without a policy.
+// A CUDA context takes 16 channels in 3 groups, so 256 groups are enough for 85 contexts.
+const MAX_TSG: usize = nv_rs_core::gpu_nice::MAX_TRACKED_TSGS;
+const _: () = assert!(MAX_CHAN <= nv_rs_core::gpu_nice::MAX_TRACKED_CHANNELS);
+const MAX_SHARE: usize = 1024;
+const MAX_VAS: usize = 256;
 const CHID_MIN: usize = 8;
 
 /// GR context buffers a channel group gets at its first GR object (PROMOTE_CTX MAIN, PM, PATCH).
@@ -1815,6 +1818,9 @@ pub(crate) fn gr_object_alloc(
             // the attribute CB of a GB205 is 50 MiB, and must be aligned to its size
             const GLOBAL_STRIDE: u64 = 0x1000_0000;
             const TSG_STRIDE: u64 = 0x0600_0000;
+            // every channel group's buffers stay below the Falcon context VAs
+            const _: () =
+                assert!(KERNEL_CTX_TSG_VA_BASE + MAX_TSG as u64 * TSG_STRIDE <= FLCN_CTX_VA_BASE);
             mapped_root = root;
             let privileged = g.objs.chan[c].privileged;
             for (slot_idx, &id) in IDS.iter().enumerate() {
@@ -2391,50 +2397,12 @@ pub(crate) fn kernel_view(g: &mut Ga10xGpu, cmd: u32, p: &mut [u8]) {
         return;
     }
     if cmd == 0x2080_0170 && p.len() >= 4 {
-        let n = (fw::rd32(p, 0).unwrap_or(0) as usize).min((p.len() - 4) / 4);
-        let mut k = 0usize;
-        for i in 0..n {
-            let t = fw::rd32(p, 4 + 4 * i).unwrap_or(0);
-            if g.mem.engine_exposed(t) {
-                let _ = fw::wr32(p, 4 + 4 * k, t);
-                k += 1;
-            }
-        }
-        for i in k..n {
-            let _ = fw::wr32(p, 4 + 4 * i, 0);
-        }
-        let _ = fw::wr32(p, 0, k as u32);
+        nv_rs_core::gpu::gsp_split_turing::filter_engine_list(g.mem.exposed_engines(), p);
     } else if cmd == 0x2080_2a0a && p.len() >= 0x88 {
-        let (mut present, mut rd, mut wr) = (0u64, None, None);
-        for i in 0..64usize {
-            if i >= 10 || !g.mem.engine_exposed(9 + i as u32) {
-                p[2 * i] = 0;
-                p[2 * i + 1] = 0;
-                continue;
-            }
-            if p[2 * i] == 0 && p[2 * i + 1] == 0 {
-                continue;
-            }
-            present |= 1 << i;
-            if p[2 * i] & 0x01 == 0 {
-                if rd.is_none() {
-                    rd = Some(i);
-                } else if wr.is_none() {
-                    wr = Some(i);
-                }
-            }
-        }
-        // 615: `kceAssignCeCaps_GP100` (AD10x) adds the NVLink caps, SYSMEM_READ/WRITE among them, only with a
-        // KernelNvlink, which this board has not; stock answers e2 for the async CEs [O]
-        if !g.gmc() {
-            if let Some(i) = rd {
-                p[2 * i] |= 0x04; // SYSMEM_READ
-            }
-            if let Some(i) = wr {
-                p[2 * i] |= 0x08; // SYSMEM_WRITE
-            }
-        }
-        let _ = fw::wr64(p, 0x80, present);
+        let engines = g.mem.exposed_engines();
+        // Preserve the 580 assignment policy; GMC does not synthesize
+        // SYSMEM_READ/WRITE flags. Existing firmware caps are authoritative.
+        nv_rs_core::gpu::gsp_split_turing::filter_ce_caps(engines, !g.gmc(), p);
     }
 }
 
@@ -2449,16 +2417,16 @@ pub(crate) fn set_page_directory(
     vas: u32,
     root: u64,
     sysmem: bool,
-) -> Result<u32, i32> {
+) -> Result<u32, (i32, bool)> {
     let mut p = [0u8; 0x20];
-    let e = |_| EINVAL;
+    let e = |_| (EINVAL, false);
     fw::wr64(&mut p, 0, root).map_err(e)?;
     fw::wr32(&mut p, 0x08, if g.mem.v3 { 2 } else { 4 }).map_err(e)?;
     fw::wr32(&mut p, 0x0c, (1 << 3) | u32::from(sysmem)).map_err(e)?;
     fw::wr32(&mut p, 0x10, vas).map_err(e)?;
     fw::wr32(&mut p, 0x18, 1).map_err(e)?;
     fw::wr32(&mut p, 0x1c, u32::MAX).map_err(e)?;
-    g.rm_control(client, device, 0x0080_1813, &mut p)
+    g.rm_page_directory_control(client, device, 0x0080_1813, &mut p)
 }
 
 /// `NV0080_CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY` (0x00801814: hVASpace, subDeviceId).
@@ -2468,11 +2436,11 @@ pub(crate) fn unset_page_directory(
     client: u32,
     device: u32,
     vas: u32,
-) -> Result<u32, i32> {
+) -> Result<u32, (i32, bool)> {
     let mut p = [0u8; 8];
-    fw::wr32(&mut p, 0, vas).map_err(|_| EINVAL)?;
-    fw::wr32(&mut p, 4, 1).map_err(|_| EINVAL)?;
-    g.rm_control(client, device, 0x0080_1814, &mut p)
+    fw::wr32(&mut p, 0, vas).map_err(|_| (EINVAL, false))?;
+    fw::wr32(&mut p, 4, 1).map_err(|_| (EINVAL, false))?;
+    g.rm_page_directory_control(client, device, 0x0080_1814, &mut p)
 }
 
 /// `NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO` for the CPU clocks, as NVIDIA's kernel side

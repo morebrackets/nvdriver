@@ -759,9 +759,9 @@ impl ReplayableFaultRing {
             let mut merged = false;
             if !candidate.is_fatal {
                 for existing in out_batch[..coalesced_count].iter_mut() {
-                    if !existing.is_fatal
-                        && existing.inst_ptr == candidate.inst_ptr
-                        && existing.page_va == candidate.page_va
+                    if (existing.page_va == candidate.page_va)
+                        & (existing.inst_ptr == candidate.inst_ptr)
+                        & !existing.is_fatal
                     {
                         existing.access_type_mask |= candidate.access_type_mask;
                         existing.num_instances = existing.num_instances.saturating_add(1);
@@ -1265,6 +1265,48 @@ mod tests {
             ]
         );
         assert_eq!(gpu.put & PUT_OVERFLOW, 0);
+    }
+
+    #[test]
+    fn fault_coalescing_requires_both_keys_and_excludes_fatal_entries() {
+        let mut gpu = MockGpu::new();
+        let mut state = ReplayableFaultRing::new();
+        state.enabled = true;
+        state.max_entries = 16;
+        state.cached_put = 8;
+        let mut ring = [[0; 8]; 16];
+        let inst = 0x100000;
+        let va = 0x200000;
+        ring[0] = make_pkt(inst, va, 1, 0, true);
+        ring[1] = make_pkt(inst, va, 2, 0, true);
+        ring[2] = make_pkt(inst + 4096, va, 2, 1, true);
+        ring[3] = make_pkt(inst, va + 4096, 2, 1, true);
+        ring[4] = make_pkt(inst, va, 2, 2, true);
+        ring[5] = make_pkt(inst, va, 1, 0, true);
+        ring[6] = make_pkt(inst + 4096, va, 2, 0, true);
+        ring[7] = make_pkt(inst, va + 4096, 2, 0, true);
+        let mut batch = [CoalescedFault::empty(); 8];
+        let summary = state
+            .fetch_and_coalesce(&mut gpu, &mut ring, &mut batch, 16)
+            .unwrap();
+        assert_eq!(summary.raw_fetched, 8);
+        assert_eq!(summary.coalesced_count, 5);
+        assert_eq!(state.cached_get, 8);
+        assert_eq!(
+            batch[..5]
+                .iter()
+                .map(|f| (f.inst_ptr, f.page_va, f.is_fatal, f.num_instances))
+                .collect::<Vec<_>>(),
+            std::vec![
+                (inst, va, true, 1),
+                (inst, va, false, 2),
+                (inst + 4096, va, false, 2),
+                (inst, va + 4096, false, 2),
+                (inst, va, true, 1)
+            ]
+        );
+        assert_eq!(batch[1].access_type, AccessType::AtomicStrong);
+        assert!(ring[..8].iter().all(|p| !FaultPacket::is_valid_raw(p)));
     }
 
     #[test]

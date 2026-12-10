@@ -28,7 +28,7 @@
 //!
 //! Not derived here, and passed in as `Foreign`: fields of engine objects
 //! whose constructors have no body in this driver (Perf, MemorySystem,
-//! KernelGmmu, Lpwr).
+//! KernelGmmu, Lpwr, Therm).
 //!
 //! These are the values after the attach. The pre-stage steps of
 //! `_nv000790rm` that run before the PreInit pass change some of them on a
@@ -94,6 +94,11 @@ pub struct Foreign {
     /// Word 4a0 of the GPU+1f90 object (KernelGmmu). Intr InitLocked stores
     /// 0xff.
     pub gmmu_4a0: u32,
+    /// Opaque, caller-supplied initial values from the Therm constructor,
+    /// whose allocation/ownership behavior is not implemented here.
+    /// These are state tokens, not addresses to dereference in this model.
+    pub therm_7180: u64,
+    pub therm_7788: u64,
 }
 
 /// The two event lists of OBJTMR that StateLoad `_nv059665rm` walks.
@@ -261,8 +266,8 @@ pub fn gv100<S: Services>(
             memsys_8c15: 0,
             memsys_13e8: 0,
             memsys_3f58: 0,
-            // MemorySystem GV100 property binder (`_nv005807rm`) initializes +0x8cf1 = 1
-            // at construction time (`MemorySystem StateInitUnlocked` `_nv045883rm` later clears it).
+            // The original GV100 constructor leaves this byte set;
+            // MemorySystem InitUnlocked (_nv045883rm) clears it.
             memsys_8cf1: 1,
             memsys_8c48: 0,
             fan_14c: 0,
@@ -306,7 +311,11 @@ pub fn gv100<S: Services>(
             perf_8e0e4: 0,
             perf_8f210: 0,
             perf_881ec: 0,
-            therm_load: super::engine_bodies::ThermLoadState::default(),
+            therm_load: super::engine_bodies::ThermLoadState {
+                therm_7180: foreign.therm_7180,
+                therm_7788: foreign.therm_7788,
+                ..Default::default()
+            },
             gr_1589: 0,
             gr_1604: 0,
             gr_1620: 0,

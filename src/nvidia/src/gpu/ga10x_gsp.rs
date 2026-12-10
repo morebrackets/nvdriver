@@ -1132,6 +1132,9 @@ impl FbLayout {
 
 /// Level 0 (one entry: the level-1 page), level 1 (the level-2 pages), level 2 (one entry per 4 KiB image page),
 /// in one buffer: `[L0 page][L1 page][L2 pages]`.
+///
+/// Geometry reference for the layout documented by the original driver; the production allocation is
+/// page-by-page in `kernel/ga10x_gsp.rs` / `gsp_dma_adapter.c`. Tests use this to assert the sizing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Radix3 {
     pub image_pages: u64,
@@ -1219,6 +1222,18 @@ pub struct Queues {
     pub queue_bytes: u64,
     /// Elements (pages) per queue after the header page.
     pub count: u32,
+}
+
+/// Distance between already normalized producer and consumer cursors.
+/// Queue capacity is nonzero and both cursors are in 0..count.
+#[inline]
+pub fn queue_used_normalized(write: u32, read: u32, count: u32) -> u32 {
+    debug_assert!(write < count && read < count);
+    if write >= read {
+        write - read
+    } else {
+        count - (read - write)
+    }
 }
 
 pub const MSGQ_TX_HEADER_BYTES: u64 = 0x20;
@@ -1364,21 +1379,34 @@ pub const fn max_rpc_payload(abi: GspAbiVersion) -> usize {
     MAX_ELEMENT_BYTES - element_header_bytes(abi) - RPC_HEADER_BYTES
 }
 
+/// Records of one RPC with a `len`-byte payload and `max_payload` bytes per record, as stock rpc.c
+/// `_issueRpcLarge` splits it: one per `max_payload` bytes, at least one. Records after the first are
+/// `CONTINUATION_RECORD`s. Returns `usize::MAX` when `max_payload == 0` and `len > 0`.
+pub const fn rpc_records_for(len: usize, max_payload: usize) -> usize {
+    if len == 0 {
+        1
+    } else if max_payload == 0 {
+        usize::MAX
+    } else {
+        len.div_ceil(max_payload)
+    }
+}
+
 /// Records of one RPC with a `len`-byte payload, as stock rpc.c `_issueRpcLarge` splits it: one per
 /// [`max_rpc_payload`] bytes, at least one. Records after the first are `CONTINUATION_RECORD`s.
 pub const fn rpc_records(len: usize, abi: GspAbiVersion) -> usize {
-    if len == 0 {
-        1
-    } else {
-        len.div_ceil(max_rpc_payload(abi))
-    }
+    rpc_records_for(len, max_rpc_payload(abi))
+}
+
+/// The payload bytes of record `k` of [`rpc_records_for`].
+pub fn rpc_record_span_for(len: usize, k: usize, max_payload: usize) -> core::ops::Range<usize> {
+    let start = k.saturating_mul(max_payload).min(len);
+    start..start.saturating_add(max_payload).min(len)
 }
 
 /// The payload bytes of record `k` of [`rpc_records`].
 pub fn rpc_record_span(len: usize, k: usize, abi: GspAbiVersion) -> core::ops::Range<usize> {
-    let max = max_rpc_payload(abi);
-    let start = (k * max).min(len);
-    start..(start + max).min(len)
+    rpc_record_span_for(len, k, max_rpc_payload(abi))
 }
 
 /// Function id of record `k` of [`rpc_records`]: `function` for the first, `CONTINUATION_RECORD` after it.
@@ -1481,6 +1509,28 @@ pub trait LargeRpcIo {
     fn note_early_end(&mut self, function: u32, joined: usize, tx_len: usize);
 }
 
+/// Receive step of a large RPC with `max_payload` payload bytes per record, matching rpc.c `_issueRpcLarge`.
+/// The reply ends when joined bytes reach the request, on a short record, or on the last record.
+pub fn rpc_large_reply_for(
+    records: usize,
+    tx_len: usize,
+    buf_len: usize,
+    k: usize,
+    got: usize,
+    n: usize,
+    max_payload: usize,
+) -> LargeReply {
+    let Some(joined) = got.checked_add(n).filter(|&j| j <= buf_len) else {
+        return LargeReply::Overflow(got.saturating_add(n));
+    };
+    // Stock stops once joined bytes reach the request size; a short record also ends the reply.
+    if joined >= tx_len || n < max_payload || k + 1 >= records {
+        LargeReply::Done(joined)
+    } else {
+        LargeReply::Next(joined)
+    }
+}
+
 /// Receive step of a large RPC, matching rpc.c `_issueRpcLarge`.
 /// The reply ends when joined bytes reach the request, on a short record, or on the last record.
 pub fn rpc_large_reply(
@@ -1492,37 +1542,33 @@ pub fn rpc_large_reply(
     n: usize,
     abi: GspAbiVersion,
 ) -> LargeReply {
-    let Some(joined) = got.checked_add(n).filter(|&j| j <= buf_len) else {
-        return LargeReply::Overflow(got.saturating_add(n));
-    };
-    // Stock stops once joined bytes reach the request size; a short record also ends the reply.
-    if joined >= tx_len || n < max_rpc_payload(abi) || k + 1 >= records {
-        LargeReply::Done(joined)
-    } else {
-        LargeReply::Next(joined)
-    }
+    rpc_large_reply_for(records, tx_len, buf_len, k, got, n, max_rpc_payload(abi))
 }
 
-/// A request in buf[..tx_len] larger than one record, sent and received as rpc.c _issueRpcLarge does.
-/// The reply payload replaces the request in buf, and receive ends by [`rpc_large_reply`].
-/// Returns (rpc_result, reply bytes).
-pub fn rpc_large<T: LargeRpcIo>(
+/// A request in `buf[..tx_len]` sent and received with up to `max_payload` payload bytes per record,
+/// matching stock rpc.c `_issueRpcLarge`: record 0 carries `function`, records `1..records` carry
+/// `CONTINUATION_RECORD` (`0x47`), each with its own sequence. The reply payload replaces the request
+/// in `buf`, and receive ends by [`rpc_large_reply_for`]. Returns `(rpc_result, reply bytes)`.
+pub fn rpc_large_for<T: LargeRpcIo>(
     io: &mut T,
     function: u32,
     buf: &mut [u8],
     tx_len: usize,
-    abi: GspAbiVersion,
+    max_payload: usize,
 ) -> core::result::Result<(u32, usize), LargeRpcErr> {
+    if max_payload == 0 {
+        return Err(LargeRpcErr::TooLarge);
+    }
     let tx_len = tx_len.min(buf.len());
-    // rpc.c 2051-2126: one sequence per record, record 0 carries the function
-    let records = rpc_records(tx_len, abi);
+    // rpc.c 2051-2126 (580) / 2315-2526 (620): one sequence per record, record 0 carries the function
+    let records = rpc_records_for(tx_len, max_payload);
     if records > RPC_LARGE_MAX_RECORDS {
         return Err(LargeRpcErr::TooLarge);
     }
     let mut first = 0u32;
     for k in 0..records {
         let f = rpc_record_function(function, k);
-        let span = rpc_record_span(tx_len, k, abi);
+        let span = rpc_record_span_for(tx_len, k, max_payload);
         let seq = io.take_seq();
         if k == 0 {
             first = seq;
@@ -1548,7 +1594,7 @@ pub fn rpc_large<T: LargeRpcIo>(
         match io.wait_record(f, seq, &mut buf[slot]) {
             Ok((res, n)) => {
                 result = res;
-                match rpc_large_reply(records, tx_len, buf.len(), k, got, n, abi) {
+                match rpc_large_reply_for(records, tx_len, buf.len(), k, got, n, max_payload) {
                     LargeReply::Next(joined) => {
                         got = joined;
                         k += 1;
@@ -1588,6 +1634,118 @@ pub fn rpc_large<T: LargeRpcIo>(
         }
     }
     Ok((result, got))
+}
+
+/// A request in buf[..tx_len] larger than one record, sent and received as rpc.c _issueRpcLarge does.
+/// The reply payload replaces the request in buf, and receive ends by [`rpc_large_reply`].
+/// Returns (rpc_result, reply bytes).
+pub fn rpc_large<T: LargeRpcIo>(
+    io: &mut T,
+    function: u32,
+    buf: &mut [u8],
+    tx_len: usize,
+    abi: GspAbiVersion,
+) -> core::result::Result<(u32, usize), LargeRpcErr> {
+    rpc_large_for(io, function, buf, tx_len, max_rpc_payload(abi))
+}
+
+/// `NV2080_CTRL_CMD_CE_UPDATE_PCE_LCE_MAPPINGS_V2` (ctrl2080ce.h): pceLceMap[32], grceConfig[4] at 0x80,
+/// exposeCeMask 0x90, bUpdateNvlinkPceLce 0x94, shimInstance 0x98.
+pub const CE_UPDATE_PCE_LCE_V2: u32 = 0x2080_2a0d;
+pub const CE_PCE_LCE_V2_BYTES: usize = 0x9c;
+/// `NV2080_CTRL_CMD_CE_GET_HUB_PCE_MASK_V2` (ctrl2080ce.h): connectingHubPceMasks[32], fbhubPceMask 0x80,
+/// shimInstance 0x84.
+pub const CE_GET_HUB_PCE_MASK_V2: u32 = 0x2080_2a0e;
+pub const CE_HUB_PCE_V2_BYTES: usize = 0x88;
+/// `NV2080_CTRL_CMD_INTERNAL_HSHUB_GET_NUM_UNITS` (ctrl2080internal.h): numHshubs.
+pub const HSHUB_GET_NUM_UNITS: u32 = 0x2080_0a8b;
+
+/// The PCE-LCE map NVIDIA's kernel side sends a single PCIe GA100 with no NVLink peer at load (OGKM 580.178.04
+/// `kceTopLevelPceLceMappingsUpdate_IMPL`, kernel_ce.c:708; `kceGetMappings_GA100` and the functions it calls,
+/// kernel_ce_ga100.c): FBHUB PCEs to the sysmem LCEs 2 and 3 in turn; the default async LCE 4 on the two lowest
+/// hub-0 PCEs; each GRCE shares the LCE of the next FBHUB PCE if that LCE is exposed, else gets that PCE as LCE 0/1;
+/// at PCIe Gen4 a shared LCE 3 moves to the lowest free HSHUB PCE. `hub` is the GET_HUB_PCE_MASK_V2 reply, `out` the
+/// UPDATE_PCE_LCE_MAPPINGS_V2 params. Returns exposeCeMask. Hub masks hold disjoint PCEs, so one taken mask serves
+/// all hubs.
+pub fn ga100_pce_lce_map(hub: &[u8], num_hshubs: u32, gen4: bool, out: &mut [u8]) -> Result<u32> {
+    const NONE: u32 = 0xf;
+    const PCES: usize = 18; // NV_CE_PCE2LCE_CONFIG__SIZE_1 (ga100 dev_ce.h)
+    const PCE_MASK: u32 = (1 << PCES) - 1; // a reply bit at or above PCES names no PCE
+    if hub.len() < CE_HUB_PCE_V2_BYTES || out.len() < CE_PCE_LCE_V2_BYTES {
+        return Err(Error::Truncated);
+    }
+    // CE_GET_LOWEST_AVAILABLE_IDX: no bit -> 0xffffffff; a bit of an index >= 32 wraps as on x86
+    let low = |x: u32| {
+        if x == 0 || x == u32::MAX {
+            u32::MAX
+        } else {
+            x.trailing_zeros()
+        }
+    };
+    let bit = |i: u32| 1u32.wrapping_shl(i);
+    let fb = rd32(hub, 0x80)? & PCE_MASK;
+    let mut map = [NONE; 32];
+    let mut taken = 0u32;
+    // A. sysmem over PCIe: the FBHUB PCEs to LCE 2, 3 (NV_CE_SYS_ALLOWED_LCE_MASK)
+    let mut expose = 0x0cu32;
+    let (mut lces, mut f) = (0x0cu32, fb);
+    // When no LCE remains, the remaining PCEs keep NONE in the 4-bit PCE2LCE field.
+    while f != 0 && lces != 0 {
+        map[low(f) as usize] = low(lces);
+        f &= f - 1;
+        lces &= lces.wrapping_sub(1);
+    }
+    // B. no peer: the first even async LCE (4) on NV_CE_NUM_DEFAULT_PCES = 2 PCEs of hub 0
+    let h0 = rd32(hub, 0)? & PCE_MASK;
+    for _ in 0..2 {
+        let p = low(h0 & !taken);
+        taken |= bit(p);
+        map[(p & 31) as usize] = 4;
+    }
+    expose |= 1 << 4;
+    // C. the GRCEs (NV_CE_GRCE_ALLOWED_LCE_MASK) on the FBHUB PCEs again
+    let mut lces = 0x3u32;
+    expose |= lces;
+    let mut f = fb;
+    let mut grce = [0u32; 2];
+    for g in grce.iter_mut() {
+        if f == 0 {
+            break;
+        }
+        let p = low(f) as usize;
+        f &= !bit(p as u32);
+        let l = map[p];
+        if bit(l) & expose != 0 {
+            *g = 1 << 30 | (l & 0xf);
+            if gen4 && bit(l) & 0x8 != 0 {
+                for h in 0..num_hshubs.min(32) as usize {
+                    let free = rd32(hub, 4 * h)? & PCE_MASK & !taken;
+                    if free != 0 {
+                        let q = low(free);
+                        taken |= bit(q);
+                        map[q as usize] = l;
+                        map[p] = NONE;
+                        break;
+                    }
+                }
+            }
+        } else {
+            let l = low(lces);
+            map[p] = l;
+            lces &= !bit(l);
+        }
+    }
+    for (i, &m) in map.iter().enumerate() {
+        wr32(out, 4 * i, if i < PCES { m } else { NONE })?;
+    }
+    wr32(out, 0x80, grce[0])?;
+    wr32(out, 0x84, grce[1])?;
+    wr32(out, 0x88, NONE)?;
+    wr32(out, 0x8c, NONE)?;
+    wr32(out, 0x90, expose)?;
+    wr32(out, 0x94, 1)?;
+    wr32(out, 0x98, 0)?;
+    Ok(expose)
 }
 
 /// Builds one command-queue element for `abi`, zeroing the bytes it uses.
@@ -2172,6 +2330,10 @@ pub mod static_info {
     pub const FB_LENGTH: usize = 0x548;
     pub const BAR1_PDE: usize = 0x680;
     pub const BAR2_PDE: usize = 0x688;
+    /// `bIsMobile` of `GspStaticConfigInfo` (gsp_static_config.h order after `gpuNameString_Unicode`: `bGpuInternalSku`
+    /// 0x66c ... `bIsTesla` 0x673, `bIsMobile` 0x674). [A] `_nv041368rm` (kgspInitRm)
+    /// reads `+0x674` into GPU+0x94c (`PDB_PROP_GPU_IS_MOBILE`), `+0x675..0x677` into the RTD3 properties, in header order.
+    pub const IS_MOBILE: usize = 0x674;
     pub const SPLIT_VAS: usize = 0x69d;
     pub const INTERNAL_CLIENT: usize = 0x6c0;
     pub const INTERNAL_DEVICE: usize = 0x6c4;
@@ -2199,6 +2361,8 @@ pub struct StaticInfo {
     /// GSP-RM 615: `BRANDING_IS_TESLA` of the static config (`bIsTesla`, `gpuIsTeslaBranded`); false when not
     /// decoded (580).
     pub is_tesla: bool,
+    /// `BRANDING_IS_MOBILE` of the static config (`bIsMobile`, `PDB_PROP_GPU_IS_MOBILE`).
+    pub is_mobile: bool,
 }
 
 fn hex_digit(c: u8) -> Option<u8> {
@@ -2262,6 +2426,7 @@ pub fn parse_static_info(b: &[u8]) -> Result<StaticInfo> {
         bar1_pde: rd64(b, BAR1_PDE)?,
         bar2_pde: rd64(b, BAR2_PDE)?,
         split_vas: rd8(b, SPLIT_VAS)? != 0,
+        is_mobile: rd8(b, IS_MOBILE)? != 0,
         client: rd32(b, INTERNAL_CLIENT)?,
         device: rd32(b, INTERNAL_DEVICE)?,
         subdevice: rd32(b, INTERNAL_SUBDEVICE)?,
@@ -2365,8 +2530,116 @@ pub const fn jt_sbios_caps_enabled(jt_caps: u32) -> bool {
     (jt_caps & 1) != 0 && (rev == 0x103 || rev == 0x200)
 }
 
+/// `NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE` (`ctrl2080internal.h:1480`).
+pub const CMD_INTERNAL_INTR_GET_KERNEL_TABLE: u32 = 0x2080_0a5c;
+/// Baseline size of `NV2080_CTRL_INTERNAL_INTR_GET_KERNEL_TABLE_PARAMS` on R580 / 615.71.09
+/// (`2,112` B; `620.85.02` / `621.73.03` grew to `2,128` B (`0x850`) by appending
+/// `disabledGinMessage` in `ctrl2080internal.h:1497`).
+pub const INTR_KERNEL_TABLE_BYTES_580: usize = 0x840;
+
+/// Parameter-block size of `NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE` (`0x2080_0a5c`)
+/// for the active RM ABI: `2,112` B (`0x840`) on R580 and `615.71.09`, `2,128` B (`0x850`) on
+/// `620.85.02` and `621.73.03`, read directly from the active export table (`control_info_in`).
+pub fn intr_kernel_table_param_size(gmc: bool) -> usize {
+    let abi = if gmc {
+        crate::rmapi::abi::Abi::Gmc
+    } else {
+        crate::rmapi::abi::Abi::R580
+    };
+    crate::rmapi::server::control_info_in(abi, CMD_INTERNAL_INTR_GET_KERNEL_TABLE)
+        .map(|m| m.param_size as usize)
+        .unwrap_or(INTR_KERNEL_TABLE_BYTES_580)
+}
+
+/// `MC_ENGINE_IDX_DISP` (`engine_idx.h`): unchanged across R580 and GMCAPI/R620.
+pub const MC_ENGINE_IDX_DISP: u16 = 0x02;
+/// `MC_ENGINE_IDX_DISP_LOW` on R580 (`580.178.04` `inc/kernel/gpu/intr/engine_idx.h:163`).
+pub const MC_ENGINE_IDX_DISP_LOW_580: u16 = 177;
+/// `MC_ENGINE_IDX_DISP_LOW` on GMCAPI/R620+ (`620.73.04` `inc/kernel/gpu/intr/engine_idx.h:168`),
+/// shifted +4 by `MC_ENGINE_IDX_RESERVED92..95` before `MC_ENGINE_IDX_ESCHED`.
+/// On R620+, index `177` (`0xb1`) is `MC_ENGINE_IDX_GSPLITE2`, so selection must be ABI-aware.
+pub const MC_ENGINE_IDX_DISP_LOW_GMC: u16 = 181;
+
+/// Returns the `MC_ENGINE_IDX_DISP_LOW` engine index for the active GSP-RM ABI
+/// (`false` = R580 -> `177`/`0xb1`, `true` = GMCAPI/R620+ -> `181`/`0xb5`).
+pub const fn mc_engine_idx_disp_low(gmc: bool) -> u16 {
+    if gmc {
+        MC_ENGINE_IDX_DISP_LOW_GMC
+    } else {
+        MC_ENGINE_IDX_DISP_LOW_580
+    }
+}
+
+/// Resolves the Display stall interrupt vector (`SLOT_DISP`) from a GSP-RM
+/// `NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE` (`0x2080_0a5c`, `0x840`-byte) reply.
+///
+/// Prefers `MC_ENGINE_IDX_DISP_LOW` (`177`/`0xb1` on R580, `181`/`0xb5` on GMCAPI/R620+,
+/// `engine_idx.h:163` / `:168`) for Ada/Hopper+ VBLANK delivery
+/// (`disp_common_kern_ctrl_minimal.c:445`), falling back to `MC_ENGINE_IDX_DISP` (`0x02`) on
+/// Turing/Ampere. Returns `u32::MAX` when neither entry carries a valid stall vector (`< 2048`).
+pub fn resolve_disp_stall_vector(table: &[u8], gmc: bool) -> u32 {
+    let n = rd32(table, 0).unwrap_or(0).min(128) as usize;
+    let disp_low_idx = mc_engine_idx_disp_low(gmc);
+    let mut disp_vec = u32::MAX;
+    let mut disp_low_vec = u32::MAX;
+    for i in 0..n {
+        let r = 4 + 16 * i;
+        let Ok(idx) = rd16(table, r) else {
+            break;
+        };
+        let Ok(stall) = rd32(table, r + 8) else {
+            break;
+        };
+        if stall == u32::MAX || stall >= 32 * 64 {
+            continue;
+        }
+        if idx == disp_low_idx {
+            disp_low_vec = stall;
+        } else if idx == MC_ENGINE_IDX_DISP {
+            disp_vec = stall;
+        }
+    }
+    if disp_low_vec != u32::MAX {
+        disp_low_vec
+    } else {
+        disp_vec
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ga10x_events_take_msix_then_msi_then_intx() {
+        // GA100 (81:00.0) has only MSI-X (Count=6): an MSI-only request gives -EINVAL ("events off"), so the
+        // non-stall events never arm. Stock takes every MSI-X line up to NV_RM_MAX_MSIX_LINES (8), then MSI,
+        // then INTx (OGKM nv.c nv_start_device, nv-msi.c nv_init_msix [A]).
+        let glue = include_str!("../../kernel/ga10x_events.rs");
+        for pci in ["g.pci", "pci"] {
+            assert!(glue.contains(&std::format!(
+                "nv_rs_irq_prepare({pci}, MSIX | MSI | INTX, 8, &GA10X_OPS"
+            )));
+        }
+        let (_, top) = glue
+            .split_once("unsafe extern \"C\" fn ga10x_top(")
+            .unwrap();
+        let (top, _) = top.split_once("\n}").unwrap();
+        for spin in ["AtomicBool", "compare_exchange", "spin_loop"] {
+            assert!(!top.contains(spin));
+        }
+
+        // Serialize vectors in the IRQ adapter so forced IRQ threads get priority inheritance on RT.
+        let adapter = include_str!("../../../../kernel-open/nvidia/irq_adapter.c");
+        let (_, top) = adapter
+            .split_once("static irqreturn_t nv_rs_irq_top(")
+            .unwrap();
+        let (top, _) = top.split_once("\n}").unwrap();
+        let (before, after) = top
+            .split_once("owner->ops.top(owner->context, v->index)")
+            .unwrap();
+        assert!(before.contains("spin_lock_irqsave(&owner->top_lock, flags);"));
+        assert!(after.contains("spin_unlock_irqrestore(&owner->top_lock, flags);"));
+    }
+
     extern crate std;
     use super::*;
     use std::vec;
@@ -2864,6 +3137,26 @@ mod tests {
         assert_eq!(l.wpr2_addr, 0x5_f340_0000);
         assert_eq!(l.nonwpr_addr, 0x5_f330_0000);
         assert!(fb_layout(0xbadf_5040, 1).is_err());
+    }
+
+    #[test]
+    fn normalized_queue_distance_matches_modulo_across_wrap() {
+        for count in 1..=128u32 {
+            for write in 0..count {
+                for read in 0..count {
+                    assert_eq!(
+                        queue_used_normalized(write, read, count),
+                        (write + count - read) % count
+                    );
+                }
+            }
+        }
+        // Also exercise arithmetic at the u32 boundary without overflow.
+        assert_eq!(queue_used_normalized(0, u32::MAX - 1, u32::MAX), 1);
+        assert_eq!(
+            queue_used_normalized(u32::MAX - 1, 0, u32::MAX),
+            u32::MAX - 1
+        );
     }
 
     #[test]
@@ -4286,6 +4579,588 @@ mod tests {
     }
 
     #[test]
+    fn gmc_large_rpc_boundary_sizes_and_profile_controls() {
+        const F: u32 = function::GSP_RM_CONTROL;
+        const C: u32 = super::super::gsp_rpc::func::CONTINUATION_RECORD;
+        let hdr = super::super::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+        let scratch = 2 * MAX_ELEMENT_BYTES;
+
+        // Every GMC profile has max_rpc_size = 0xffe8 -> max_payload = 0xffc8 (65,480 B).
+        for profile in crate::profile::PROFILES {
+            let max_rpc = profile.layout.gmc.max_rpc_size as usize;
+            let max_payload = max_rpc - RPC_HEADER_BYTES;
+            assert_eq!(max_payload, max_rpc_payload(GspAbiVersion::R620));
+            assert_eq!(rpc_records_for(0, max_payload), 1);
+            assert_eq!(rpc_records_for(max_payload, max_payload), 1);
+            assert_eq!(rpc_records_for(max_payload + 1, max_payload), 2);
+            assert_eq!(rpc_records_for(2 * max_payload, max_payload), 2);
+            assert_eq!(rpc_records_for(2 * max_payload + 1, max_payload), 3);
+            assert_eq!(rpc_records_for(scratch, max_payload), RPC_LARGE_MAX_RECORDS);
+            assert_eq!(rpc_records_for(3 * max_payload, max_payload), 3);
+            assert_eq!(rpc_records_for(3 * max_payload + 1, max_payload), 4);
+            assert_eq!(
+                rpc_record_span_for(max_payload + 1, 0, max_payload),
+                0..max_payload
+            );
+            assert_eq!(
+                rpc_record_span_for(max_payload + 1, 1, max_payload),
+                max_payload..max_payload + 1
+            );
+            assert_eq!(
+                rpc_record_span_for(scratch, 2, max_payload),
+                2 * max_payload..scratch
+            );
+
+            // Large 615/620/621 RM controls (0x2080a613 = 79,936 B, 0x2080e0af = 80,904 B;
+            // bit-15 passthroughs routed via pass_through_gmc) exceed a single element
+            // but fit cleanly into 2 continuation records inside SCRATCH_BYTES.
+            for (cmd, param_size) in [(0x2080_a613_u32, 79_936usize), (0x2080_e0af_u32, 80_904)] {
+                assert!(
+                    crate::rmapi::abi::gss_legacy(crate::rmapi::abi::Abi::Gmc, cmd),
+                    "{}: {cmd:#x} should route via pass_through_gmc",
+                    profile.version
+                );
+                let len = hdr + param_size;
+                assert!(
+                    len > max_payload,
+                    "{}: {cmd:#x} should need continuation",
+                    profile.version
+                );
+                assert!(
+                    len <= scratch,
+                    "{}: {cmd:#x} should fit scratch",
+                    profile.version
+                );
+                assert_eq!(rpc_records_for(len, max_payload), 2);
+            }
+            // Any profile-table control larger than one element also fits within scratch
+            // (up to RPC_LARGE_MAX_RECORDS records).
+            let max_large = (max_payload * RPC_LARGE_MAX_RECORDS).min(scratch);
+            for m in profile.tables.methods {
+                let len = hdr + m.param_size as usize;
+                if len > max_payload && len <= max_large {
+                    assert!(
+                        rpc_records_for(len, max_payload) <= RPC_LARGE_MAX_RECORDS,
+                        "{}: {:#x}",
+                        profile.version,
+                        m.id
+                    );
+                }
+            }
+        }
+
+        // max_payload == 0 must fail cleanly without touching the transport or sequence counter.
+        let mut buf = vec![0u8; 64];
+        let mut fake = Fake::new(7, None, vec![]);
+        assert_eq!(
+            rpc_large_for(&mut fake, F, &mut buf, 64, 0),
+            Err(LargeRpcErr::TooLarge)
+        );
+        assert!(fake.pushes.is_empty());
+        assert_eq!(fake.seq, 7);
+
+        // 3 records + 1 byte is rejected with TooLarge before sending anything.
+        let max_payload = max_rpc_payload(GspAbiVersion::R620);
+        let mut big = vec![0u8; 3 * max_payload + 1];
+        let mut fake = Fake::new(100, None, vec![]);
+        assert_eq!(
+            rpc_large_for(&mut fake, F, &mut big, 3 * max_payload + 1, max_payload),
+            Err(LargeRpcErr::TooLarge)
+        );
+        assert!(fake.pushes.is_empty());
+        assert_eq!(fake.seq, 100);
+
+        // Exact 3-record boundary (2 * MAX_ELEMENT_BYTES = 131,072 B).
+        let mut scratch_buf = vec![0u8; scratch];
+        let tail = scratch - 2 * max_payload;
+        let mut fake = Fake::new(
+            u32::MAX,
+            None,
+            vec![(0, max_payload), (0, max_payload), (0, tail)],
+        );
+        assert_eq!(
+            rpc_large_for(&mut fake, F, &mut scratch_buf, scratch, max_payload),
+            Ok((0, scratch))
+        );
+        assert_eq!(
+            fake.pushes,
+            vec![
+                (F, u32::MAX, max_payload),
+                (C, 0, max_payload),
+                (C, 1, tail)
+            ]
+        );
+        assert_eq!(fake.waits, vec![(F, u32::MAX), (C, 0), (C, 1)]);
+        assert!(fake.stale.is_empty());
+
+        // Kernel rpc_gmc uses fw::rpc_large_for via rpc_gmc_large.
+        let gsp = include_str!("../../kernel/ga10x_gsp.rs");
+        assert!(gsp.contains("fn rpc_gmc_large("));
+        assert!(gsp.contains("fw::rpc_large_for("));
+    }
+
+    #[test]
+    fn gmc_large_rpc_mctp_nvdm_tx_fragmentation_and_rx_reassembly() {
+        use super::super::gsp_gmc::{classify_status_record, StatusRecord};
+        use super::super::gsp_rpc::{func, RpcHeader, NVDM_TYPE_RM_RPC, RM_CONTROL_HEADER_BYTES};
+        use super::super::msgq_gmc::{
+            receive_status_whole, send_command, Msgq, QueueMem, Received, Regs, TxHeader,
+            ELEMENT_HDR_BYTES, ELEMENT_SIZE_MAX, ELEMENT_SIZE_MIN,
+        };
+
+        const CMD_Q_BYTES: usize = 0x40000;
+        const STAT_Q_BYTES: usize = 0x80000;
+        const ELEM_PAY: usize = ELEMENT_HDR_BYTES as usize;
+        const MAX_RPC: usize = ELEMENT_SIZE_MAX as usize - ELEM_PAY;
+        const MAX_PAY: usize = MAX_RPC - RPC_HEADER_BYTES;
+
+        struct SimRegs([u32; 4]);
+        impl Regs for SimRegs {
+            fn read(&mut self, reg: u32) -> u32 {
+                self.0[reg as usize]
+            }
+            fn write(&mut self, reg: u32, val: u32) {
+                self.0[reg as usize] = val;
+            }
+        }
+        struct SimMem {
+            cmd: Vec<u8>,
+            stat: Vec<u8>,
+        }
+        impl QueueMem for SimMem {
+            fn read_status(&mut self, offset: u32, dst: &mut [u8]) -> bool {
+                let s = offset as usize;
+                dst.copy_from_slice(&self.stat[s..s + dst.len()]);
+                true
+            }
+            fn write_status_u32(&mut self, offset: u32, value: u32) -> bool {
+                let s = offset as usize;
+                self.stat[s..s + 4].copy_from_slice(&value.to_le_bytes());
+                true
+            }
+            fn write_command(&mut self, offset: u32, src: &[u8]) -> bool {
+                let s = offset as usize;
+                self.cmd[s..s + src.len()].copy_from_slice(src);
+                true
+            }
+        }
+
+        // Host TX writes to cmd (reg 0 = tx_head, reg 1 = tx_tail); GSP RX reads from cmd.
+        // GSP TX writes to stat (reg 2 = rx_head, reg 3 = rx_tail); Host RX reads from stat.
+        let mut regs = SimRegs([0; 4]);
+        let mut mem = SimMem {
+            cmd: vec![0u8; CMD_Q_BYTES],
+            stat: vec![0u8; STAT_Q_BYTES],
+        };
+        let mut host = Msgq::new();
+        let mut cmd_hdr_bytes = [0u8; super::super::msgq_gmc::TX_HEADER_BYTES];
+        assert_eq!(
+            host.tx_create(
+                &mut regs,
+                CMD_Q_BYTES as u32,
+                ELEMENT_SIZE_MIN,
+                4,
+                12,
+                0,
+                1,
+                |h| {
+                    cmd_hdr_bytes.copy_from_slice(h);
+                    true
+                }
+            ),
+            0
+        );
+        let mut gsp = Msgq::new();
+        let mut stat_hdr_bytes = [0u8; super::super::msgq_gmc::TX_HEADER_BYTES];
+        assert_eq!(
+            gsp.tx_create(
+                &mut regs,
+                STAT_Q_BYTES as u32,
+                ELEMENT_SIZE_MIN,
+                4,
+                12,
+                2,
+                3,
+                |h| {
+                    stat_hdr_bytes.copy_from_slice(h);
+                    true
+                }
+            ),
+            0
+        );
+        let cmd_hdr = TxHeader::from_bytes(&cmd_hdr_bytes).unwrap();
+        let stat_hdr = TxHeader::from_bytes(&stat_hdr_bytes).unwrap();
+        assert_eq!(
+            host.rx_link(
+                &mut regs,
+                &stat_hdr,
+                STAT_Q_BYTES as u32,
+                ELEMENT_SIZE_MIN,
+                2,
+                3
+            ),
+            0
+        );
+        assert_eq!(
+            gsp.rx_link(
+                &mut regs,
+                &cmd_hdr,
+                CMD_Q_BYTES as u32,
+                ELEMENT_SIZE_MIN,
+                0,
+                1
+            ),
+            0
+        );
+
+        struct GmcSimIo<'a> {
+            host: &'a mut Msgq,
+            gsp: &'a mut Msgq,
+            regs: &'a mut SimRegs,
+            mem: &'a mut SimMem,
+            seq: u32,
+            elem: Vec<u8>,
+            rx_tx_chunks: Vec<(u32, u32, Vec<u8>)>,
+            stale: Vec<(u32, u32)>,
+            dropped_stale: Vec<(u32, u32)>,
+            async_events_seen: u32,
+            early_notes: Vec<(u32, usize, usize)>,
+            gsp_mode: GspMode,
+            dispatched: bool,
+        }
+        #[derive(Clone, Copy)]
+        enum GspMode {
+            EchoFlipped { inject_async: bool },
+            NoMemoryOnRecord0,
+            TruncatedHeaderOnRecord1,
+            OversizedRecord1,
+        }
+
+        impl GmcSimIo<'_> {
+            fn gsp_drain_and_reply(&mut self) {
+                if self.dispatched {
+                    return;
+                }
+                self.dispatched = true;
+                // Read every command record sent by the host from cmd queue (swap view for gsp).
+                struct SwapMem<'a>(&'a mut SimMem);
+                impl QueueMem for SwapMem<'_> {
+                    fn read_status(&mut self, offset: u32, dst: &mut [u8]) -> bool {
+                        let s = offset as usize;
+                        dst.copy_from_slice(&self.0.cmd[s..s + dst.len()]);
+                        true
+                    }
+                    fn write_status_u32(&mut self, offset: u32, value: u32) -> bool {
+                        let s = offset as usize;
+                        self.0.cmd[s..s + 4].copy_from_slice(&value.to_le_bytes());
+                        true
+                    }
+                    fn write_command(&mut self, offset: u32, src: &[u8]) -> bool {
+                        let s = offset as usize;
+                        self.0.stat[s..s + src.len()].copy_from_slice(src);
+                        true
+                    }
+                }
+                let mut smem = SwapMem(self.mem);
+                let mut gsp_elem = vec![0u8; ELEMENT_SIZE_MAX as usize];
+                let mut captured = Vec::new();
+                while let Ok(Received::Record(nvdm)) =
+                    receive_status_whole(self.gsp, self.regs, &mut smem, &mut gsp_elem)
+                {
+                    assert_eq!(nvdm, NVDM_TYPE_RM_RPC);
+                    let total = u32::from_le_bytes(gsp_elem[4..8].try_into().unwrap()) as usize;
+                    let pay = &gsp_elem[ELEM_PAY..total];
+                    let hdr = RpcHeader::decode(pay).unwrap();
+                    if captured.is_empty() {
+                        assert_eq!(hdr.rpc_result, super::super::gsp_rpc::RPC_RESULT_SENTINEL);
+                    } else {
+                        // Continuation header matches rpc.c:2382-2392 zeroed rpc_result fields.
+                        assert_eq!(hdr.function, func::CONTINUATION_RECORD);
+                        assert_eq!(hdr.rpc_result, 0);
+                        assert_eq!(hdr.rpc_result_private, 0);
+                    }
+                    let data = pay[RPC_HEADER_BYTES..hdr.length as usize].to_vec();
+                    captured.push((hdr.function, hdr.sequence, data));
+                }
+                self.rx_tx_chunks = captured.clone();
+
+                let push_stat = |gsp: &mut Msgq,
+                                 regs: &mut SimRegs,
+                                 smem: &mut SwapMem<'_>,
+                                 hdr: RpcHeader,
+                                 body: &[u8],
+                                 corrupt_len: Option<u32>| {
+                    let mut stg = vec![0u8; ELEMENT_SIZE_MAX as usize];
+                    let msg = &mut stg[ELEM_PAY..ELEM_PAY + MAX_RPC];
+                    hdr.encode(msg).unwrap();
+                    if let Some(bad) = corrupt_len {
+                        msg[8..12].copy_from_slice(&bad.to_le_bytes());
+                    }
+                    msg[RPC_HEADER_BYTES..RPC_HEADER_BYTES + body.len()].copy_from_slice(body);
+                    send_command(
+                        gsp,
+                        regs,
+                        smem,
+                        &mut stg,
+                        NVDM_TYPE_RM_RPC,
+                        (RPC_HEADER_BYTES + body.len()) as u32,
+                        || false,
+                    )
+                    .unwrap();
+                };
+
+                match self.gsp_mode {
+                    GspMode::EchoFlipped { inject_async } => {
+                        for (idx, (func_id, seq, data)) in captured.iter().enumerate() {
+                            if inject_async && idx == 1 {
+                                let mut ev = RpcHeader::request(
+                                    function::EVENT_PERF_BRIDGELESS_INFO_UPDATE,
+                                    4,
+                                    0,
+                                    0,
+                                );
+                                ev.rpc_result = 0;
+                                push_stat(self.gsp, self.regs, &mut smem, ev, &[1, 2, 3, 4], None);
+                            }
+                            let reply_body: Vec<u8> = data.iter().map(|b| !b).collect();
+                            let mut rh =
+                                RpcHeader::request(*func_id, reply_body.len() as u32, *seq, 0);
+                            rh.rpc_result = 0;
+                            rh.rpc_result_private = 0;
+                            push_stat(self.gsp, self.regs, &mut smem, rh, &reply_body, None);
+                        }
+                    }
+                    GspMode::NoMemoryOnRecord0 => {
+                        let (func_id, seq, _) = &captured[0];
+                        let mut rh = RpcHeader::request(*func_id, 0, *seq, 0);
+                        rh.rpc_result = 0x51; // NV_ERR_NO_MEMORY
+                        rh.rpc_result_private = 0;
+                        push_stat(self.gsp, self.regs, &mut smem, rh, &[], None);
+                        // Also inject a late continuation reply to prove stale-reply dropping works.
+                        if let Some((cf, cseq, _)) = captured.get(1) {
+                            let mut ch = RpcHeader::request(*cf, 8, *cseq, 0);
+                            ch.rpc_result = 0;
+                            push_stat(self.gsp, self.regs, &mut smem, ch, &[0xaa; 8], None);
+                        }
+                    }
+                    GspMode::TruncatedHeaderOnRecord1 => {
+                        let (f0, s0, d0) = &captured[0];
+                        let mut r0 = RpcHeader::request(*f0, d0.len() as u32, *s0, 0);
+                        r0.rpc_result = 0;
+                        push_stat(self.gsp, self.regs, &mut smem, r0, d0, None);
+                        let (f1, s1, _) = &captured[1];
+                        let mut r1 = RpcHeader::request(*f1, 16, *s1, 0);
+                        r1.rpc_result = 0;
+                        // Claim RPC length exceeds the MCTP record payload length.
+                        push_stat(
+                            self.gsp,
+                            self.regs,
+                            &mut smem,
+                            r1,
+                            &[0u8; 16],
+                            Some((RPC_HEADER_BYTES + 64) as u32),
+                        );
+                    }
+                    GspMode::OversizedRecord1 => {
+                        let (f0, s0, d0) = &captured[0];
+                        let mut r0 = RpcHeader::request(*f0, d0.len() as u32, *s0, 0);
+                        r0.rpc_result = 0;
+                        push_stat(self.gsp, self.regs, &mut smem, r0, d0, None);
+                        let (f1, s1, d1) = &captured[1];
+                        let bigger = vec![0x55u8; d1.len() + 32];
+                        let mut r1 = RpcHeader::request(*f1, bigger.len() as u32, *s1, 0);
+                        r1.rpc_result = 0;
+                        push_stat(self.gsp, self.regs, &mut smem, r1, &bigger, None);
+                    }
+                }
+            }
+
+            fn drain_stale(&mut self) {
+                while let Ok(Received::Record(nvdm)) =
+                    receive_status_whole(self.host, self.regs, self.mem, &mut self.elem)
+                {
+                    let total = u32::from_le_bytes(self.elem[4..8].try_into().unwrap()) as usize;
+                    let pay = &self.elem[ELEM_PAY..total];
+                    if let StatusRecord::RpcEvent { function, sequence } =
+                        classify_status_record(nvdm, pay, u32::MAX, 0)
+                    {
+                        if let Some(pos) =
+                            self.stale.iter().position(|&x| x == (function, sequence))
+                        {
+                            self.stale.remove(pos);
+                            self.dropped_stale.push((function, sequence));
+                        }
+                    }
+                }
+            }
+        }
+
+        impl LargeRpcIo for GmcSimIo<'_> {
+            fn take_seq(&mut self) -> u32 {
+                let s = self.seq;
+                self.seq = self.seq.wrapping_add(1);
+                s
+            }
+            fn push_record(
+                &mut self,
+                function: u32,
+                payload: &[u8],
+                seq: u32,
+            ) -> core::result::Result<(), i32> {
+                let msg = &mut self.elem[ELEM_PAY..ELEM_PAY + MAX_RPC];
+                msg.fill(0);
+                let hdr = if function == func::CONTINUATION_RECORD {
+                    RpcHeader::continuation(payload.len() as u32, seq)
+                } else {
+                    RpcHeader::request(function, payload.len() as u32, seq, 0)
+                };
+                hdr.encode(msg).unwrap();
+                msg[RPC_HEADER_BYTES..RPC_HEADER_BYTES + payload.len()].copy_from_slice(payload);
+                send_command(
+                    self.host,
+                    self.regs,
+                    self.mem,
+                    &mut self.elem,
+                    NVDM_TYPE_RM_RPC,
+                    (RPC_HEADER_BYTES + payload.len()) as u32,
+                    || false,
+                )
+                .map_err(|_| -5)
+            }
+            fn wait_record(
+                &mut self,
+                function: u32,
+                seq: u32,
+                rx: &mut [u8],
+            ) -> core::result::Result<(u32, usize), i32> {
+                self.gsp_drain_and_reply();
+                loop {
+                    match receive_status_whole(self.host, self.regs, self.mem, &mut self.elem) {
+                        Ok(Received::Record(nvdm)) => {
+                            let total =
+                                u32::from_le_bytes(self.elem[4..8].try_into().unwrap()) as usize;
+                            let pay = &self.elem[ELEM_PAY..total];
+                            match classify_status_record(nvdm, pay, function, seq) {
+                                StatusRecord::Awaited => {
+                                    let m = RpcReply::parse(pay).map_err(|_| -5)?;
+                                    if (m.length as usize) > pay.len()
+                                        || (m.length as usize) > MAX_RPC
+                                    {
+                                        return Err(-5);
+                                    }
+                                    let n = m.payload_len();
+                                    let c = n.min(rx.len());
+                                    rx[..c].copy_from_slice(
+                                        &pay[RPC_HEADER_BYTES..RPC_HEADER_BYTES + c],
+                                    );
+                                    return Ok((m.result, n));
+                                }
+                                StatusRecord::RpcEvent { .. } => {
+                                    self.async_events_seen += 1;
+                                }
+                                _ => panic!("unexpected record"),
+                            }
+                        }
+                        _ => {
+                            self.stale.push((function, seq));
+                            return Err(-110);
+                        }
+                    }
+                }
+            }
+            fn mark_stale_record(&mut self, function: u32, seq: u32) {
+                self.stale.push((function, seq));
+            }
+            fn note_early_end(&mut self, function: u32, joined: usize, tx_len: usize) {
+                self.early_notes.push((function, joined, tx_len));
+            }
+        }
+
+        // 1. Full 2-record round-trip matching 0x2080a613 (79,936 B + 40 B header) with an
+        //    interleaved async RPC event between record 0 and record 1.
+        let tx_len = RM_CONTROL_HEADER_BYTES + 79_936;
+        let orig: Vec<u8> = (0..tx_len).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+        let mut buf = vec![0u8; 2 * MAX_ELEMENT_BYTES];
+        buf[..tx_len].copy_from_slice(&orig);
+        let mut io = GmcSimIo {
+            host: &mut host,
+            gsp: &mut gsp,
+            regs: &mut regs,
+            mem: &mut mem,
+            seq: 42,
+            elem: vec![0u8; ELEMENT_SIZE_MAX as usize],
+            rx_tx_chunks: Vec::new(),
+            stale: Vec::new(),
+            dropped_stale: Vec::new(),
+            async_events_seen: 0,
+            early_notes: Vec::new(),
+            gsp_mode: GspMode::EchoFlipped { inject_async: true },
+            dispatched: false,
+        };
+        assert_eq!(
+            rpc_large_for(&mut io, function::GSP_RM_CONTROL, &mut buf, tx_len, MAX_PAY),
+            Ok((0, tx_len))
+        );
+        assert_eq!(io.rx_tx_chunks.len(), 2);
+        assert_eq!(io.rx_tx_chunks[0].0, function::GSP_RM_CONTROL);
+        assert_eq!(io.rx_tx_chunks[0].1, 42);
+        assert_eq!(io.rx_tx_chunks[0].2.len(), MAX_PAY);
+        assert_eq!(io.rx_tx_chunks[1].0, func::CONTINUATION_RECORD);
+        assert_eq!(io.rx_tx_chunks[1].1, 43);
+        assert_eq!(io.rx_tx_chunks[1].2.len(), tx_len - MAX_PAY);
+        assert_eq!(io.async_events_seen, 1);
+        assert!(io.stale.is_empty());
+        assert!(io.early_notes.is_empty());
+        let expected: Vec<u8> = orig.iter().map(|b| !b).collect();
+        assert_eq!(&buf[..tx_len], &expected[..]);
+
+        // 2. GSP reassembly failure (NV_ERR_NO_MEMORY on record 0) ends early and marks
+        //    record 1 stale so a late continuation reply is dropped cleanly.
+        let tx_len = RM_CONTROL_HEADER_BYTES + 80_904;
+        buf[..tx_len].fill(0x33);
+        io.gsp_mode = GspMode::NoMemoryOnRecord0;
+        io.dispatched = false;
+        assert_eq!(
+            rpc_large_for(&mut io, function::GSP_RM_CONTROL, &mut buf, tx_len, MAX_PAY),
+            Ok((0x51, 0))
+        );
+        assert_eq!(io.stale, vec![(func::CONTINUATION_RECORD, 45)]);
+        assert_eq!(io.early_notes, vec![(function::GSP_RM_CONTROL, 0, tx_len)]);
+        io.drain_stale();
+        assert!(io.stale.is_empty());
+        assert_eq!(io.dropped_stale, vec![(func::CONTINUATION_RECORD, 45)]);
+
+        // 3. Truncated / corrupted length on continuation record returns Wait(-5) (EIO).
+        let mut exact_buf = vec![0u8; MAX_PAY + 64];
+        io.gsp_mode = GspMode::TruncatedHeaderOnRecord1;
+        io.dispatched = false;
+        assert_eq!(
+            rpc_large_for(
+                &mut io,
+                function::GSP_RM_CONTROL,
+                &mut exact_buf,
+                MAX_PAY + 64,
+                MAX_PAY
+            ),
+            Err(LargeRpcErr::Wait(-5))
+        );
+
+        // 4. Reply exceeding caller buffer returns Overflow without out-of-bounds panic.
+        io.gsp_mode = GspMode::OversizedRecord1;
+        io.dispatched = false;
+        assert_eq!(
+            rpc_large_for(
+                &mut io,
+                function::GSP_RM_CONTROL,
+                &mut exact_buf,
+                MAX_PAY + 64,
+                MAX_PAY
+            ),
+            Err(LargeRpcErr::Overflow(MAX_PAY + 96))
+        );
+    }
+
+    #[test]
     fn ac_dc_power_state_helpers_match_openrm() {
         assert_eq!(
             crate::rmapi::server::control_info(CMD_PERF_SET_POWERSTATE)
@@ -4319,5 +5194,258 @@ mod tests {
         assert!(jt_sbios_caps_enabled((0x200 << 20) | 1));
         assert!(!jt_sbios_caps_enabled(0x103 << 20));
         assert!(!jt_sbios_caps_enabled((0x100 << 20) | 1));
+    }
+
+    #[test]
+    fn ga100_copy_engines_get_the_stock_pce_lce_map() {
+        // GET_HUB_PCE_MASK_V2 reply: connectingHubPceMasks[32], fbhubPceMask at 0x80
+        let mut hub = [0u8; CE_HUB_PCE_V2_BYTES];
+        wr32(&mut hub, 0, 0x00ff).unwrap();
+        wr32(&mut hub, 4, 0xff00).unwrap();
+        wr32(&mut hub, 0x80, 0x3_0000).unwrap();
+        let mut out = [0u8; CE_PCE_LCE_V2_BYTES];
+        let r32 = |o: &[u8], off: usize| rd32(o, off).unwrap();
+        // PCIe link at Gen4: sysmem LCE 2 and 3 on the FBHUB PCEs, the default async LCE 4 on two hub-0 PCEs, both
+        // GRCEs share (LCE 2, LCE 3), and LCE 3 moves to the lowest free HSHUB PCE (kernel_ce_ga100.c)
+        assert_eq!(ga100_pce_lce_map(&hub, 2, true, &mut out), Ok(0x1f));
+        let map: [u32; 18] = core::array::from_fn(|i| r32(&out, 4 * i));
+        assert_eq!(
+            map,
+            [4, 4, 3, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 2, 15]
+        );
+        for i in 18..32 {
+            assert_eq!(r32(&out, 4 * i), 0xf);
+        }
+        assert_eq!(r32(&out, 0x80), 0x4000_0002);
+        assert_eq!(r32(&out, 0x84), 0x4000_0003);
+        assert_eq!(r32(&out, 0x88), 0xf);
+        assert_eq!(r32(&out, 0x8c), 0xf);
+        assert_eq!(r32(&out, 0x90), 0x1f); // exposeCeMask
+        assert_eq!(r32(&out, 0x94), 1); // bUpdateNvlinkPceLce
+        assert_eq!(r32(&out, 0x98), 0); // shimInstance
+
+        // below Gen4 LCE 3 keeps its FBHUB PCE
+        assert_eq!(ga100_pce_lce_map(&hub, 2, false, &mut out), Ok(0x1f));
+        assert_eq!((r32(&out, 4 * 2), r32(&out, 4 * 17)), (0xf, 3));
+        // no HSHUB PCE free for the move: LCE 3 stays on its FBHUB PCE
+        let mut tight = [0u8; CE_HUB_PCE_V2_BYTES];
+        wr32(&mut tight, 0, 0x3).unwrap();
+        wr32(&mut tight, 0x80, 0x3_0000).unwrap();
+        assert_eq!(ga100_pce_lce_map(&tight, 1, true, &mut out), Ok(0x1f));
+        assert_eq!((r32(&out, 0), r32(&out, 4), r32(&out, 4 * 17)), (4, 4, 3));
+        // one FBHUB PCE: GRCE0 shares LCE 2, GRCE1 has no PCE left and is not shared
+        let mut one = [0u8; CE_HUB_PCE_V2_BYTES];
+        wr32(&mut one, 0, 0xf).unwrap();
+        wr32(&mut one, 0x80, 0x1_0000).unwrap();
+        assert_eq!(ga100_pce_lce_map(&one, 1, true, &mut out), Ok(0x1f));
+        assert_eq!((r32(&out, 0x80), r32(&out, 0x84)), (0x4000_0002, 0));
+        assert_eq!(r32(&out, 4 * 16), 2);
+        assert!(ga100_pce_lce_map(&hub[..0x80], 2, true, &mut out).is_err());
+        assert!(ga100_pce_lce_map(&hub, 2, true, &mut out[..0x98]).is_err());
+        assert_eq!(
+            (
+                CE_UPDATE_PCE_LCE_V2,
+                CE_GET_HUB_PCE_MASK_V2,
+                HSHUB_GET_NUM_UNITS
+            ),
+            (0x2080_2a0d, 0x2080_2a0e, 0x2080_0a8b)
+        );
+        // the kernel sends it at boot on GA100 before the class DB sync, which then decides the exposed engines
+        let glue = include_str!("../../kernel/ga10x.rs");
+        assert!(glue.contains("self.ce_pce_lce_update();"));
+        assert!(glue.contains("self.mem.ce_class_db = ga100"));
+    }
+
+    #[test]
+    fn ga100_pce_lce_update_requires_topology_copyback() {
+        let glue = include_str!("../../kernel/ga10x.rs");
+        let (_, body) = glue
+            .split_once("fn ce_pce_lce_update(&mut self) {")
+            .unwrap();
+        let (body, _) = body.split_once("\n    }").unwrap();
+        assert!(body.contains(
+            r#"let hubs = match self.rm_control_with_copyback(c, s, fw::HSHUB_GET_NUM_UNITS, &mut n) {
+            Ok((0, true)) => u32::from_le_bytes(n),
+            _ => 0,
+        };"#
+        ));
+        assert!(body.contains(
+            r#"let r = match self.rm_control_with_copyback(c, s, fw::CE_GET_HUB_PCE_MASK_V2, hub) {
+            Ok((0, true)) => match fw::ga100_pce_lce_map(hub, hubs, gen4, upd) {
+                Ok(_) => self.rm_control(c, s, fw::CE_UPDATE_PCE_LCE_V2, upd),
+                Err(_) => Err(EINVAL),
+            },
+            Ok((0, false)) => Err(EINVAL),"#
+        ));
+    }
+
+    #[test]
+    fn ga100_pce_lce_map_takes_all_ones_reply_masks() {
+        let check = |hub: &[u8], num_hshubs, gen4| {
+            let mut out = [0xff; CE_PCE_LCE_V2_BYTES];
+            if ga100_pce_lce_map(hub, num_hshubs, gen4, &mut out).is_ok() {
+                for i in 0..32 {
+                    let lce = rd32(&out, 4 * i).unwrap();
+                    assert!(lce <= 0xf);
+                    if i >= 18 {
+                        assert_eq!(lce, 0xf);
+                    }
+                }
+            }
+        };
+
+        let mut hub = [0u8; CE_HUB_PCE_V2_BYTES];
+        wr32(&mut hub, 0x80, u32::MAX).unwrap();
+        wr32(&mut hub, 0, 0x00ff).unwrap();
+        wr32(&mut hub, 4, 0xff00).unwrap();
+        check(&hub, 2, true);
+
+        for i in 0..32 {
+            wr32(&mut hub, 4 * i, u32::MAX).unwrap();
+        }
+        check(&hub, 32, true);
+        check(&hub, 32, false);
+    }
+
+    #[test]
+    fn ga100_pce_lce_map_gives_none_to_fbhub_pces_with_no_lce() {
+        let mut hub = [0u8; CE_HUB_PCE_V2_BYTES];
+        wr32(&mut hub, 0, 0x00ff).unwrap();
+        wr32(&mut hub, 4, 0x7f00).unwrap();
+        wr32(&mut hub, 0x80, 0x3_8000).unwrap();
+        let mut out = [0u8; CE_PCE_LCE_V2_BYTES];
+        assert_eq!(ga100_pce_lce_map(&hub, 2, false, &mut out), Ok(0x1f));
+        assert_eq!(rd32(&out, 4 * 15).unwrap(), 2);
+        assert_eq!(rd32(&out, 4 * 16).unwrap(), 3);
+        assert_eq!(rd32(&out, 4 * 17).unwrap(), 0xf);
+        assert_eq!(rd32(&out, 0).unwrap(), 4);
+        assert_eq!(rd32(&out, 4).unwrap(), 4);
+        assert_eq!(rd32(&out, 0x80).unwrap(), 0x4000_0002);
+        assert_eq!(rd32(&out, 0x84).unwrap(), 0x4000_0003);
+    }
+
+    #[test]
+    fn ga100_ce_map_doc_has_no_unsourced_channel_count() {
+        // The boot map's effect on CUDA channels has no source, so the doc states only what the map changes.
+        let glue = include_str!("../../kernel/ga10x.rs");
+        assert!(!glue.contains("more channels per process"));
+        assert!(!glue.contains("16 more channels"));
+    }
+
+    #[test]
+    fn ga100_pce_lce_map_moves_lce3_only_to_a_real_hshub_pce() {
+        let mut hub = [0u8; CE_HUB_PCE_V2_BYTES];
+        wr32(&mut hub, 0, 0x3).unwrap();
+        wr32(&mut hub, 4, 0xfffc_0000).unwrap();
+        wr32(&mut hub, 0x80, 0x3_0000).unwrap();
+        let mut out = [0u8; CE_PCE_LCE_V2_BYTES];
+
+        // LCE 4 uses both hub 0 PCEs. Hub 1 has no physical PCE, so LCE 3 stays on FBHUB.
+        assert_eq!(ga100_pce_lce_map(&hub, 2, true, &mut out), Ok(0x1f));
+        assert_eq!(rd32(&out, 4 * 16).unwrap(), 2);
+        assert_eq!(rd32(&out, 4 * 17).unwrap(), 3);
+        assert_eq!(rd32(&out, 0).unwrap(), 4);
+        assert_eq!(rd32(&out, 4).unwrap(), 4);
+        for i in 18..32 {
+            assert_eq!(rd32(&out, 4 * i).unwrap(), 0xf);
+        }
+    }
+
+    #[test]
+    fn disp_low_engine_idx_resolves_r580_and_gmcapi_r620() {
+        assert_eq!(MC_ENGINE_IDX_DISP, 0x02);
+        assert_eq!(MC_ENGINE_IDX_DISP_LOW_580, 0xb1);
+        assert_eq!(MC_ENGINE_IDX_DISP_LOW_GMC, 0xb5);
+        assert_eq!(mc_engine_idx_disp_low(false), 177);
+        assert_eq!(mc_engine_idx_disp_low(true), 181);
+
+        let build_table = |entries: &[(u16, u32, u32)]| {
+            let mut buf = vec![0u8; 0x840];
+            wr32(&mut buf, 0, entries.len() as u32).unwrap();
+            for (i, &(idx, stall, nonstall)) in entries.iter().enumerate() {
+                let r = 4 + 16 * i;
+                wr16(&mut buf, r, idx).unwrap();
+                wr32(&mut buf, r + 8, stall).unwrap();
+                wr32(&mut buf, r + 12, nonstall).unwrap();
+            }
+            buf
+        };
+
+        // R580 Ada/Hopper+: prefers MC_ENGINE_IDX_DISP_LOW (0xb1) over MC_ENGINE_IDX_DISP (0x02),
+        // and ignores 0xb5 (out of range on R580).
+        let t_580 = build_table(&[
+            (0x02, 0x40, u32::MAX),
+            (0xb1, 0x9a, u32::MAX),
+            (0xb5, 0x77, u32::MAX),
+        ]);
+        assert_eq!(resolve_disp_stall_vector(&t_580, false), 0x9a);
+
+        // GMCAPI / R620 Ada (AD102): prefers MC_ENGINE_IDX_DISP_LOW (0xb5) and does NOT mistake
+        // 0xb1 (MC_ENGINE_IDX_GSPLITE2 in 620.73.04 engine_idx.h:163) for DISP_LOW.
+        let t_620 = build_table(&[
+            (0x02, 0x40, u32::MAX),
+            (0xb1, 0x88, u32::MAX),
+            (0xb5, 0x9a, u32::MAX),
+        ]);
+        assert_eq!(resolve_disp_stall_vector(&t_620, true), 0x9a);
+
+        // GMCAPI / R620 without DISP_LOW (e.g. Ampere with GSPLITE2 present at 0xb1): falls back
+        // to MC_ENGINE_IDX_DISP (0x02) rather than picking GSPLITE2's vector.
+        let t_620_ampere = build_table(&[(0x02, 0x40, u32::MAX), (0xb1, 0x88, u32::MAX)]);
+        assert_eq!(resolve_disp_stall_vector(&t_620_ampere, true), 0x40);
+
+        // R580 Turing/Ampere without DISP_LOW: falls back to 0x02; invalid vectors ignored.
+        let t_580_ampere = build_table(&[(0x02, 0x40, u32::MAX), (0xb1, 32 * 64, u32::MAX)]);
+        assert_eq!(resolve_disp_stall_vector(&t_580_ampere, false), 0x40);
+
+        // Empty / truncated tables return u32::MAX cleanly.
+        assert_eq!(resolve_disp_stall_vector(&[], false), u32::MAX);
+        assert_eq!(resolve_disp_stall_vector(&[1, 0, 0, 0], true), u32::MAX);
+
+        // 0x2080_0a5c parameter size: 0x840 (2,112 B) on R580 & 615.71.09,
+        // 0x850 (2,128 B) on 620.85.02 & 621.73.03 (ctrl2080internal.h:1497).
+        assert_eq!(intr_kernel_table_param_size(false), 0x840);
+        struct ResetProfile;
+        impl Drop for ResetProfile {
+            fn drop(&mut self) {
+                crate::profile::set_thread_override(None);
+            }
+        }
+        let _reset = ResetProfile;
+        for profile in crate::profile::PROFILES {
+            crate::profile::set_thread_override(Some(Some(profile)));
+            let expected = if profile.version.starts_with("615.") {
+                0x840
+            } else {
+                0x850
+            };
+            let table_sz = intr_kernel_table_param_size(true);
+            assert_eq!(table_sz, expected, "profile {}", profile.version);
+            assert_eq!(
+                crate::rmapi::server::control_info_in(
+                    crate::rmapi::abi::Abi::Gmc,
+                    CMD_INTERNAL_INTR_GET_KERNEL_TABLE,
+                )
+                .unwrap()
+                .param_size as usize,
+                table_sz,
+                "profile {}",
+                profile.version
+            );
+            // Prefix (`tableLen` + `table[128]`) resolves identically in both 0x840 and 0x850 buffers.
+            let mut sized = vec![0u8; table_sz];
+            wr32(&mut sized, 0, 2).unwrap();
+            wr16(&mut sized, 4, 0x02).unwrap();
+            wr32(&mut sized, 12, 0x40).unwrap();
+            wr16(&mut sized, 20, 0xb5).unwrap();
+            wr32(&mut sized, 28, 0x9a).unwrap();
+            assert_eq!(resolve_disp_stall_vector(&sized, true), 0x9a);
+        }
+        drop(_reset);
+
+        // Kernel IRQ setup must size 0x2080_0a5c and route SLOT_DISP through these helpers.
+        let events_src = include_str!("../../kernel/ga10x_events.rs");
+        assert!(events_src.contains("fw::intr_kernel_table_param_size("));
+        assert!(events_src.contains("fw::resolve_disp_stall_vector("));
     }
 }

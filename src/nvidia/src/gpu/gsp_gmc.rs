@@ -1631,9 +1631,19 @@ pub mod gmc {
     }
 }
 
+/// Whether the active profile's `gpuSendGmcRpc_KERNEL` uses the 620+ `GMCAPI_CONTEXT` shape,
+/// which rejects `max_response_size` above `max_rpc_size - sizeof(GMCAPI_HEADER)` before staging.
+/// 615.71.09 takes the caller's buffers directly and does not reject oversized `max_response_size`.
+fn gmc_enforces_max_response_limit() -> bool {
+    crate::profile::current().major() >= 620
+}
+
 /// `gpuSendGmcRpc_KERNEL` up to `kgspSendRpc`: writes the `GMCAPI_HEADER` (command, request size, `sequence`
 /// from the RPC sequence counter, `max_response_size`, reserved words zero) at the start of `payload` (the queue
 /// element's `noEncryption.payload`). The request data must already be at `payload[GMCAPI_HEADER_BYTES..]`.
+/// On 620+ profiles (`gpu.c:8055-8057`), rejects both `request_size` and `max_response_size` above
+/// `max_rpc_size - sizeof(GMCAPI_HEADER)` with `NV_ERR_GMCAPI_REQUEST_SIZE_TOO_LARGE`; on 615.71.09,
+/// only `request_size` is checked against the single-element payload limit.
 /// Returns the NVDM payload size to send (`size + sizeof(GMCAPI_HEADER)`) or an `NV_STATUS`.
 pub fn stage_gmc_request(
     payload: &mut [u8],
@@ -1643,7 +1653,10 @@ pub fn stage_gmc_request(
     max_response_size: u32,
 ) -> core::result::Result<u32, u32> {
     use crate::gpu::gsp_rpc::{GmcApiHeader, GMCAPI_HEADER_BYTES};
-    if request_size > gmc::max_rpc_size() - GMCAPI_HEADER_BYTES as u32 {
+    let max_payload = gmc::max_rpc_size().saturating_sub(GMCAPI_HEADER_BYTES as u32);
+    if request_size > max_payload
+        || (gmc_enforces_max_response_limit() && max_response_size > max_payload)
+    {
         return Err(gmc::err_request_size_too_large());
     }
     GmcApiHeader::request(
@@ -2018,6 +2031,160 @@ pub fn check_gmc_event(command: u32, data: &[u8]) -> core::result::Result<GmcEve
     Ok(GmcEvent::Kernel(e))
 }
 
+/// `gmcapiDispatch` + `gpuSendGmcRpc_KERNEL` validation for an outgoing CPU -> Physical RM GMCAPI
+/// request (`command`, `request_size`, `max_response_size`): checks command validity, fixed input /
+/// output minimums (unless `DYNAMIC`), and the single-element payload limit for remote (`!kernel`)
+/// commands, in the exact order of `gmcapi_impl.c:57-124` and `gpu.c:8054-8057`.
+pub fn check_gmc_request(
+    command: u32,
+    request_size: u32,
+    max_response_size: u32,
+) -> core::result::Result<&'static crate::profile::gmc_keys::gmcapi::Entry, u32> {
+    use crate::gpu::gsp_rpc::GMCAPI_HEADER_BYTES;
+    use crate::profile::gmc_keys::gmcapi::DYNAMIC;
+    if command == 0 {
+        return Err(gmc::err_internal_rm_error());
+    }
+    let table = crate::profile::keys().gmcapi;
+    let Some(e) = table.iter().find(|e| e.id == command) else {
+        return Err(gmc::err_invalid_command_id());
+    };
+    if e.request_size != DYNAMIC && request_size < e.request_size {
+        return Err(gmc::err_request_size_too_small());
+    }
+    if e.response_size != DYNAMIC && max_response_size < e.response_size {
+        return Err(gmc::err_max_response_size_too_small());
+    }
+    if !e.kernel {
+        let max_payload = gmc::max_rpc_size().saturating_sub(GMCAPI_HEADER_BYTES as u32);
+        if request_size > max_payload
+            || (gmc_enforces_max_response_limit() && max_response_size > max_payload)
+        {
+            return Err(gmc::err_request_size_too_large());
+        }
+    }
+    Ok(e)
+}
+
+/// `GmcApiSchedRcDoneParams` / `GmcApiSchedRcRecoverRunlistParams` (`gmcapi_sched.h:278-286`,
+/// 4 bytes): request body for `GMCAPI_CMD_SCHED_RC_DONE` (`0x30002`) and
+/// `GMCAPI_CMD_SCHED_RC_RECOVER_RUNLIST` (`0x30003`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SchedRcParams {
+    pub runlist_id: u32,
+}
+
+impl SchedRcParams {
+    pub const BYTES: usize = 4;
+
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        if out.len() < Self::BYTES {
+            return None;
+        }
+        crate::le::idx::put_u32(out, 0, self.runlist_id);
+        Some(Self::BYTES)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < Self::BYTES {
+            return None;
+        }
+        Some(Self {
+            runlist_id: crate::le::idx::u32(bytes, 0),
+        })
+    }
+}
+
+/// `GmcApiGrGoldenCtxImageInfo` (`gmcapi_gr.h:58-65`, 24 bytes): response body for
+/// `GMCAPI_CMD_GR_GET_GOLDEN_CTX_IMAGE_INFO` (`0x50001`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GrGoldenCtxImageInfo {
+    pub image_size: u32,
+    pub page_size: u32,
+    pub flags: u32,
+    pub image_count: u32,
+    pub reserved: [u32; 2],
+}
+
+impl GrGoldenCtxImageInfo {
+    pub const BYTES: usize = 24;
+
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        if out.len() < Self::BYTES {
+            return None;
+        }
+        crate::le::idx::put_u32(out, 0, self.image_size);
+        crate::le::idx::put_u32(out, 4, self.page_size);
+        crate::le::idx::put_u32(out, 8, self.flags);
+        crate::le::idx::put_u32(out, 12, self.image_count);
+        crate::le::idx::put_u32(out, 16, self.reserved[0]);
+        crate::le::idx::put_u32(out, 20, self.reserved[1]);
+        Some(Self::BYTES)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < Self::BYTES {
+            return None;
+        }
+        Some(Self {
+            image_size: crate::le::idx::u32(bytes, 0),
+            page_size: crate::le::idx::u32(bytes, 4),
+            flags: crate::le::idx::u32(bytes, 8),
+            image_count: crate::le::idx::u32(bytes, 12),
+            reserved: [
+                crate::le::idx::u32(bytes, 16),
+                crate::le::idx::u32(bytes, 20),
+            ],
+        })
+    }
+}
+
+/// Ephemeral NVKV keys for `GMCAPI_CMD_GR_COPY_GOLDEN_CTX_IMAGE` (`0x50002`, `gmcapi_gr.h:42-56`,
+/// `gmcapi_memory.h:27-28`).
+pub mod gr_copy_keys {
+    pub const DST_APERTURE: u64 = 0x0001;
+    pub const DST_APERTURE_SYSMEM: u32 = 1;
+    pub const DST_APERTURE_FBMEM: u32 = 2;
+    pub const PAGE_SIZE: u64 = 0x0002;
+    pub const FLAGS: u64 = 0x0003;
+    pub const FLAGS_NONE: u32 = 0;
+    pub const IMAGE_INDEX: u64 = 0x0004;
+    pub const PAGE_ADDRESSES: u64 = 0x1001;
+    pub const PAGE_ADDRESSES_MAX_COUNT: usize = 4096;
+}
+
+/// Request parameters for `GMCAPI_CMD_GR_COPY_GOLDEN_CTX_IMAGE` (`0x50002`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GrCopyGoldenCtxParams<'a> {
+    pub dst_aperture: u32,
+    pub page_size: u32,
+    pub flags: u32,
+    pub image_index: u32,
+    pub page_addresses: &'a [u64],
+}
+
+/// Encodes `GMCAPI_CMD_GR_COPY_GOLDEN_CTX_IMAGE` (`0x50002`) NVKV payload into `buf`, returning
+/// the encoded byte length, or `None` if `page_addresses` exceeds `PAGE_ADDRESSES_MAX_COUNT` or
+/// `buf` is too small.
+pub fn encode_gr_copy_golden_ctx_image(
+    params: &GrCopyGoldenCtxParams<'_>,
+    buf: &mut [u8],
+) -> Option<usize> {
+    if params.page_addresses.len() > gr_copy_keys::PAGE_ADDRESSES_MAX_COUNT {
+        return None;
+    }
+    let mut enc = crate::gpu::nvkv::Encoder::new(buf, 0);
+    enc.imm32(0, gr_copy_keys::DST_APERTURE, params.dst_aperture);
+    enc.imm32(0, gr_copy_keys::PAGE_SIZE, params.page_size);
+    enc.imm32(0, gr_copy_keys::FLAGS, params.flags);
+    enc.imm32(0, gr_copy_keys::IMAGE_INDEX, params.image_index);
+    enc.array64(0, gr_copy_keys::PAGE_ADDRESSES, params.page_addresses);
+    if !enc.fits() {
+        return None;
+    }
+    usize::try_from(enc.index().checked_mul(8)?).ok()
+}
+
 #[cfg(test)]
 #[path = "gsp_gmc_tests.rs"]
 mod gmc_tests;
@@ -2139,10 +2306,12 @@ pub mod rm_layout {
         }
     }
 
-    /// `kchannelConstruct_IMPL` of 615 (new there): a nonzero `subDeviceId` must be one-hot within
-    /// `NVA06F_DMA_SUBDEVICE_MASK` (15:4), else INVALID_ARGUMENT.
+    /// `kchannelConstruct_IMPL` of 615 (new there, `kernel_channel.c:180`): a nonzero `subDeviceId` must be
+    /// one-hot and clear outside `DRF_MASK(NVA06F_DMA_SUBDEVICE_MASK)`, else INVALID_ARGUMENT. `DRF_MASK` of
+    /// the 15:4 field is its width unshifted (`nvmisc.h:223`: 0xfff), not `DRF_SHIFTMASK` (0xfff0), so
+    /// stock accepts 0x1..=0x800 (the X driver sends 1).
     pub const fn sub_device_id_valid(id: u32) -> bool {
-        id == 0 || (id & !0xfff0 == 0 && id.count_ones() == 1)
+        id == 0 || (id & !0xfff == 0 && id.count_ones() == 1)
     }
 }
 
@@ -2161,6 +2330,7 @@ pub fn static_info_for_ga10x(s: &StaticInfo) -> Option<crate::gpu::ga10x_gsp::St
         subdevice: s.internal_subdevice,
         engine_caps: s.engine_caps,
         is_tesla: s.branding[4],
+        is_mobile: s.branding[6],
         ..crate::gpu::ga10x_gsp::StaticInfo::default()
     };
     let gid = &s.gid[..16];

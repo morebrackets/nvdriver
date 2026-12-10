@@ -1,7 +1,21 @@
 /* CPU-only NVENC preset API for test_media_exact_device.py. */
+#include <stddef.h>
 #define main media_probe_main
 #include "../../tools/cuda_nvdec_nvenc_bitstream_parity.c"
 #undef main
+
+/* sizeof/offsetof from the public 11.1 nvEncodeAPI.h on Linux (LP64 and ILP32).
+ * Check the storage passed between the preset query and encoder initialization. */
+_Static_assert(offsetof(NV_ENC_CONFIG_L, encodeCodecConfig) == 168, "codec configuration offset");
+_Static_assert(offsetof(NV_ENC_CONFIG_L, reserved) == (sizeof(void *) == 8 ? 1960 : 1704),
+               "codec configuration extent");
+_Static_assert(sizeof(NV_ENC_CONFIG_L) == (sizeof(void *) == 8 ? 3584 : 3072), "encoder configuration size");
+_Static_assert(sizeof(NV_ENC_PRESET_CONFIG_L) == (sizeof(void *) == 8 ? 5128 : 4352), "preset result size");
+_Static_assert(offsetof(NV_ENC_INITIALIZE_PARAMS_L, encodeConfig) == (sizeof(void *) == 8 ? 88 : 80),
+               "initialization configuration pointer offset");
+_Static_assert(offsetof(NV_ENC_INITIALIZE_PARAMS_L, reserved2) == (sizeof(void *) == 8 ? 1296 : 1280),
+               "initialization pointer table offset");
+_Static_assert(sizeof(NV_ENC_INITIALIZE_PARAMS_L) == (sizeof(void *) == 8 ? 1808 : 1536), "initialization size");
 
 static NVENCSTATUS open_encoder(NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_L *params, void **encoder) {
     *encoder = params->device;

@@ -335,11 +335,6 @@ use nv_rs_abi::NvStatus;
 const NV_ERR_INVALID_DATA: NvStatus = NvStatus(0x25);
 const NV_ERR_OUT_OF_RANGE: NvStatus = NvStatus(0x5b);
 
-/// `sizeof(GMCAPI_HEADER)` = 40 bytes (`gmcapi_base.h`).
-pub const GMCAPI_HEADER_BYTES: usize = 40;
-pub const GMCAPI_HEADER_COMMAND_ID_MASK: u32 = 0x00ff_ffff;
-pub const GMCAPI_HEADER_COMMAND_FLAGS_RESPONSE: u32 = 0x0100_0000;
-
 /// Exact 620.73.04 `GMCAPI_COMMANDS` (`gmcapi_table.h`).
 pub mod cmd {
     pub const GSP_INIT: u32 = 0x0001_0001;
@@ -538,73 +533,6 @@ pub mod sc_key {
     pub const GPU_NAME_STRING: u16 = 0x2000;
     pub const GPU_SHORT_NAME_STRING: u16 = 0x2001;
     pub const GPU_GID_SHA1: u16 = 0x2002;
-}
-
-/// 40-byte `GMCAPI_HEADER` (`gmcapi_base.h`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct GmcApiHeader {
-    pub command: u32,
-    pub size: u32,
-    pub sequence: u64,
-    /// `max_response_size` on requests; `NV_STATUS` on responses.
-    pub param: u32,
-}
-
-impl GmcApiHeader {
-    pub const fn request(command: u32, size: u32, sequence: u64, max_response_size: u32) -> Self {
-        Self {
-            command: command & GMCAPI_HEADER_COMMAND_ID_MASK,
-            size,
-            sequence,
-            param: max_response_size,
-        }
-    }
-
-    pub const fn response(command: u32, size: u32, sequence: u64, status: u32) -> Self {
-        Self {
-            command: (command & GMCAPI_HEADER_COMMAND_ID_MASK)
-                | GMCAPI_HEADER_COMMAND_FLAGS_RESPONSE,
-            size,
-            sequence,
-            param: status,
-        }
-    }
-
-    pub const fn is_response(&self) -> bool {
-        (self.command & GMCAPI_HEADER_COMMAND_FLAGS_RESPONSE) != 0
-    }
-
-    pub const fn command_id(&self) -> u32 {
-        self.command & GMCAPI_HEADER_COMMAND_ID_MASK
-    }
-
-    pub fn encode(&self, out: &mut [u8]) -> Result<(), NvStatus> {
-        if out.len() < GMCAPI_HEADER_BYTES {
-            return Err(NvStatus::INVALID_ARGUMENT);
-        }
-        idx::put_u32(out, 0x00, self.command);
-        idx::put_u32(out, 0x04, self.size);
-        idx::put_u64(out, 0x08, self.sequence);
-        idx::put_u32(out, 0x10, self.param);
-        let mut i = 0x14;
-        while i < GMCAPI_HEADER_BYTES {
-            out[i] = core::hint::black_box(0);
-            i += 1;
-        }
-        Ok(())
-    }
-
-    pub fn decode(bytes: &[u8]) -> Result<Self, NvStatus> {
-        if bytes.len() < GMCAPI_HEADER_BYTES {
-            return Err(NvStatus::INVALID_ARGUMENT);
-        }
-        Ok(Self {
-            command: idx::u32(bytes, 0x00),
-            size: idx::u32(bytes, 0x04),
-            sequence: idx::u64(bytes, 0x08),
-            param: idx::u32(bytes, 0x10),
-        })
-    }
 }
 
 /// Zero-allocation NVKV encoder writing 64-bit little-endian instructions into a byte buffer.
@@ -1647,6 +1575,9 @@ mod r620_tests {
 
     #[test]
     fn gmcapi_header_and_gsp_init_roundtrip() {
+        // The 40-byte header is defined once by the GSP-RM wire module; the
+        // NVKV 620 codec only needs to agree with that layout.
+        use crate::gpu::gsp_rpc::{GmcApiHeader, GMCAPI_HEADER_BYTES};
         let hdr = GmcApiHeader::request(cmd::GSP_INIT, 256, 7, 49152);
         let mut hbuf = [0u8; GMCAPI_HEADER_BYTES];
         hdr.encode(&mut hbuf).unwrap();

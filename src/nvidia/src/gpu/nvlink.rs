@@ -53,47 +53,52 @@ impl NvlinkProfile {
         lo
     }
 
+    const fn protocol_metadata(version: NvlinkVersion, max_links: u8, enabled: bool) -> Self {
+        Self {
+            version,
+            max_links,
+            caps_tbl: Self::caps_tbl_for_version(version, enabled),
+        }
+    }
+
+    /// Reuse a reviewed protocol with an explicit link limit and enabled
+    /// state. This only constructs metadata, not link discovery or training.
+    /// Preserve the mask representation (one u64) and reject inconsistent
+    /// absent/present combinations.
+    pub const fn for_protocol(
+        version: NvlinkVersion,
+        max_links: u8,
+        enabled: bool,
+    ) -> Option<Self> {
+        match version {
+            NvlinkVersion::None if max_links == 0 && !enabled => {
+                Some(Self::protocol_metadata(version, max_links, enabled))
+            }
+            NvlinkVersion::None => None,
+            _ if max_links > 0 && max_links < 64 => {
+                Some(Self::protocol_metadata(version, max_links, enabled))
+            }
+            _ => None,
+        }
+    }
+
     /// Returns the NVLink hardware profile for `family`, verified against `_nv047202rm`.
     pub const fn for_family(family: ArchFamily) -> Self {
-        match family {
-            ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Ada => Self {
-                version: NvlinkVersion::None,
-                max_links: 0,
-                caps_tbl: 0,
-            },
-            ArchFamily::Pascal => Self {
-                version: NvlinkVersion::V1_0,
-                max_links: 4,
-                caps_tbl: Self::caps_tbl_for_version(NvlinkVersion::V1_0, true), // 0x110f
-            },
-            // Verified on physical Tesla V100-SXM2 (`0000:1a:00.0`) & `_nv047202rm`:
-            // capsTbl=0x111f, version=2.0 (0x02020202), 6 links (mask 0x3f).
-            ArchFamily::Volta => Self {
-                version: NvlinkVersion::V2_0,
-                max_links: 6,
-                caps_tbl: Self::caps_tbl_for_version(NvlinkVersion::V2_0, true), // 0x111f
-            },
-            ArchFamily::Turing => Self {
-                version: NvlinkVersion::V2_2,
-                max_links: 2,
-                caps_tbl: Self::caps_tbl_for_version(NvlinkVersion::V2_2, true), // 0x111f
-            },
-            ArchFamily::Ampere => Self {
-                version: NvlinkVersion::V3_0,
-                max_links: 12,
-                caps_tbl: Self::caps_tbl_for_version(NvlinkVersion::V3_0, true), // 0x151f
-            },
-            ArchFamily::Hopper => Self {
-                version: NvlinkVersion::V4_0,
-                max_links: 18,
-                caps_tbl: Self::caps_tbl_for_version(NvlinkVersion::V4_0, true), // 0x151f
-            },
-            ArchFamily::Blackwell1 | ArchFamily::Blackwell2 | ArchFamily::Rubin => Self {
-                version: NvlinkVersion::V5_0,
-                max_links: 18,
-                caps_tbl: Self::caps_tbl_for_version(NvlinkVersion::V5_0, true), // 0x131f
-            },
-        }
+        let (version, max_links, enabled) = match family {
+            ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Ada => {
+                (NvlinkVersion::None, 0, false)
+            }
+            ArchFamily::Pascal => (NvlinkVersion::V1_0, 4, true),
+            // V100-SXM2 stock capsTbl=0x111f, 6 links.
+            ArchFamily::Volta => (NvlinkVersion::V2_0, 6, true),
+            ArchFamily::Turing => (NvlinkVersion::V2_2, 2, true),
+            ArchFamily::Ampere => (NvlinkVersion::V3_0, 12, true),
+            ArchFamily::Hopper => (NvlinkVersion::V4_0, 18, true),
+            ArchFamily::Blackwell1 | ArchFamily::Blackwell2 | ArchFamily::Rubin => {
+                (NvlinkVersion::V5_0, 18, true)
+            }
+        };
+        Self::protocol_metadata(version, max_links, enabled)
     }
 }
 
@@ -704,6 +709,28 @@ impl NvswitchRoutingTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protocol_metadata_accepts_explicit_topology_but_does_not_enable_links() {
+        use NvlinkVersion as V;
+        let profile = NvlinkProfile::for_protocol(V::V3_1, 3, false).unwrap();
+        assert_eq!(profile.max_links, 3);
+        assert_eq!(profile.version, V::V3_1);
+        assert_eq!(profile.caps_tbl, 0x051f);
+        assert_eq!(
+            NvlinkProfile::for_protocol(V::None, 0, false)
+                .unwrap()
+                .caps_tbl,
+            0
+        );
+        assert!(NvlinkProfile::for_protocol(V::None, 0, true).is_none());
+        assert!(NvlinkProfile::for_protocol(V::None, 1, false).is_none());
+        assert!(NvlinkProfile::for_protocol(V::V5_0, 0, false).is_none());
+        assert!(NvlinkProfile::for_protocol(V::V5_0, 64, true).is_none());
+        let mut out = [0; CAPS_PARAMS_BYTES];
+        assert_eq!(encode_caps(profile, 0, 0, &mut out), NvStatus::OK);
+        assert_eq!(&out[8..], &[0; CAPS_PARAMS_BYTES - 8]);
+    }
 
     #[test]
     fn gv100_nvlink_caps_matches_stock_sxm2_words() {

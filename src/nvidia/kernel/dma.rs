@@ -65,8 +65,6 @@ unsafe extern "C" {
     fn nv_rs_dma_context_force_close(ctx: *mut c_void, freed: *mut u32) -> i32;
     fn nv_rs_dma_context_leaked(ctx: *mut c_void);
     fn nv_rs_dma_context_abandon_pci(ctx: *mut c_void) -> i32;
-    fn nv_rs_dma_retained_context_count() -> u32;
-    fn nv_rs_dma_retained_bytes() -> u64;
     fn nv_rs_dma_allocate(
         ctx: *mut c_void,
         bytes: u64,
@@ -312,23 +310,14 @@ impl LinuxDma {
     /// Quarantines a PCI-owned DMA context: keeps all live allocations mapped in
     /// physical memory while dropping the `nv_rs_pci` lease after verifying
     /// PCIe DMA quiescence so unbind/rmmod can release BAR0 cleanly (#739).
-    /// Returns `Err` and retains the context handle if quiescence fails or the
-    /// global retained-DMA cap (#1038) is exhausted.
+    /// Returns `Err` and retains the context handle if quiescence fails. The
+    /// retention budget never fails this call; it is enforced when contexts are
+    /// created and this abandonment keeps its token (#1038).
     pub fn abandon_pci(&mut self) -> Result<(), BackendError> {
         let context = self.context()?;
         status(unsafe { nv_rs_dma_context_abandon_pci(context) })?;
         self.context = None;
         Ok(())
-    }
-    /// Number of abandoned DMA contexts currently holding retained allocations (#1038).
-    #[allow(dead_code)]
-    pub fn retained_context_count() -> u32 {
-        unsafe { nv_rs_dma_retained_context_count() }
-    }
-    /// Total coherent bytes retained across abandoned DMA contexts (#1038).
-    #[allow(dead_code)]
-    pub fn retained_bytes() -> u64 {
-        unsafe { nv_rs_dma_retained_bytes() }
     }
     /// Frees every allocation the context still holds and closes it; returns
     /// how many were freed. For a context whose `close` failed.

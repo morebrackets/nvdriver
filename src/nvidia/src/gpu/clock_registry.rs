@@ -1661,9 +1661,12 @@ mod tests {
         source.store(CLOCK + 0x14a0, 64, 0x12345678).unwrap();
         source
     }
-    #[test]
-    fn whole_original_020155_factory_policy_and_actual_reset_144_images_match() {
-        for vector in REGISTRY_VECTORS {
+    fn assert_original_020155_vectors_quarter(quarter: usize) {
+        let total = REGISTRY_VECTORS.len();
+        let chunk = total.div_ceil(4);
+        let start = (quarter * chunk).min(total);
+        let end = ((quarter + 1) * chunk).min(total);
+        for vector in &REGISTRY_VECTORS[start..end] {
             let mut source = source_vector(vector);
             let begin = (POOL - GPU) as usize;
             let mut objects = vec![None; 1100];
@@ -1710,6 +1713,22 @@ mod tests {
                 assert_eq!(registry.read(CLOCK + 0x8a0, 64), Ok(POOL));
             }
         }
+    }
+    #[test]
+    fn whole_original_020155_factory_policy_and_actual_reset_144_images_match_q1() {
+        assert_original_020155_vectors_quarter(0);
+    }
+    #[test]
+    fn whole_original_020155_factory_policy_and_actual_reset_144_images_match_q2() {
+        assert_original_020155_vectors_quarter(1);
+    }
+    #[test]
+    fn whole_original_020155_factory_policy_and_actual_reset_144_images_match_q3() {
+        assert_original_020155_vectors_quarter(2);
+    }
+    #[test]
+    fn whole_original_020155_factory_policy_and_actual_reset_144_images_match_q4() {
+        assert_original_020155_vectors_quarter(3);
     }
     #[test]
     fn actual_full_constructor_graph_policy_publication_and_reset_runs() {

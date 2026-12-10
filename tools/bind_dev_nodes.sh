@@ -7,37 +7,65 @@
 set -euo pipefail
 
 usage() {
-    echo "Usage: $0 [--bind|--unbind|-h|--help]"
-    echo "Default: --bind."
+    echo "Usage: $0 [--bind|--unbind]"
+    echo "       $0 --bind|--unbind --only [ALIAS...]"
+    echo "       $0 --list-bound | -h | --help"
+    echo "Default: --bind. --only binds caps only when control or UVM is selected."
+    echo "ALIAS: nvidiactl, nvidia-uvm, nvidia-modeset or nvidiaN."
 }
 
-if [ "$#" -gt 1 ]; then
-    usage >&2
-    exit 2
-fi
+alias_source() {
+    case "$1" in
+        nvidiactl) echo /dev/nvidia-rs-rmapi-ctl ;;
+        nvidia-uvm) echo /dev/nvidia-rs-uvm ;;
+        nvidia-modeset) echo /dev/nvidia-rs-modeset ;;
+        nvidia*)
+            [[ "${1#nvidia}" =~ ^(0|[1-9][0-9]*)$ ]] || return 1
+            printf '/dev/nvidia-rs-rmapi-gpu%s\n' "${1#nvidia}" ;;
+        *) return 1 ;;
+    esac
+}
 
 MODE="${1---bind}"
 case "$MODE" in
-    --bind|--unbind) ;;
+    --bind|--unbind) [ "$#" -eq 0 ] || shift ;;
+    --list-bound) [ "$#" -eq 1 ] || { usage >&2; exit 2; }; shift ;;
     -h|--help)
+        [ "$#" -eq 1 ] || { usage >&2; exit 2; }
         usage
-        exit 0
-        ;;
-    *)
-        usage >&2
-        exit 2
-        ;;
+        exit 0 ;;
+    *) usage >&2; exit 2 ;;
 esac
+SELECTIVE=0
+declare -A SELECTED=()
+if [ "$#" -ne 0 ]; then
+    [ "$1" = --only ] || { usage >&2; exit 2; }
+    SELECTIVE=1
+    shift
+    for alias in "$@"; do
+        alias_source "$alias" >/dev/null &&
+            [ -z "${SELECTED[$alias]:-}" ] || { usage >&2; exit 2; }
+        SELECTED["$alias"]=1
+    done
+fi
+selected() {
+    [ "$SELECTIVE" -eq 0 ] || [ -n "${SELECTED[$1]:-}" ]
+}
+ALIAS_FAILED=0
+record_alias_failure() {
+    [ "$SELECTIVE" -eq 1 ] || exit 1
+    ALIAS_FAILED=1
+}
 
 bind_one() {
     local src="$1"
     local dst="$2"
-    [ -c "$src" ] || return 0
+    [ -c "$src" ] || return "$SELECTIVE"
     local src_dev
-    src_dev=$(stat -Lc '%t:%T' "$src")
+    src_dev=$(stat -Lc '%t:%T' "$src") || return 1
     if [ -L "$dst" ]; then
         # Always replace symlinks with real bind mounts: nvidia-ctk cdi generate skips symlinks (#158).
-        rm -f "$dst"
+        rm -f "$dst" || return 1
     fi
     if mountpoint -q "$dst" 2>/dev/null; then
         local dst_dev
@@ -45,11 +73,11 @@ bind_one() {
         if [ "$dst_dev" = "$src_dev" ]; then
             return 0
         fi
-        umount "$dst"
+        umount "$dst" || return 1
     fi
     local created_stub=0
     if [ ! -e "$dst" ]; then
-        touch "$dst"
+        touch "$dst" || return 1
         created_stub=1
     fi
     if ! mount --bind "$src" "$dst"; then
@@ -60,34 +88,67 @@ bind_one() {
     fi
 }
 
+# Stock nvidia.ko is loaded. nvidia_rs presents /sys/module/nvidia as a symlink to itself whenever it owns
+# the major-195 nodes (standard or compat_chardev_major registration), so a symlink is not stock.
+stock_nvidia_loaded() {
+    [ -d /sys/module/nvidia ] && [ ! -L /sys/module/nvidia ]
+}
+
 unbind_one() {
     local dst="$1"
     if mountpoint -q "$dst" 2>/dev/null; then
-        umount "$dst"
+        umount "$dst" || return 1
     fi
     # Clean up empty regular-file stub created by bind_one even if already unmounted
     # (never delete real char device nodes, symlinks, or non-empty files).
     if [ ! -L "$dst" ] && [ -f "$dst" ] && [ ! -s "$dst" ]; then
-        rm -f "$dst"
+        rm -f "$dst" || return 1
     fi
 }
 
 case "$MODE" in
+    --list-bound)
+        for dst in /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset /dev/nvidia[0-9]*; do
+            alias=${dst##*/}
+            src=$(alias_source "$alias") || continue
+            [ -e "$dst" ] || [ -L "$dst" ] || continue
+            if mountpoint --nofollow -q -- "$dst" 2>/dev/null; then
+                if [ -L "$dst" ] || [ -L "$src" ] || [ ! -c "$src" ] || [ ! "$dst" -ef "$src" ]; then
+                    echo "refusing unrelated mount at $dst" >&2
+                    exit 1
+                fi
+                printf '%s\n' "$alias"
+            else
+                rc=$?
+                [ "$rc" -eq 32 ] || { echo "cannot inspect $dst (mountpoint exit $rc)" >&2; exit 1; }
+            fi
+        done
+        exit 0 ;;
     --bind)
-        if { [ -d /sys/module/nvidia ] && [ ! -L /sys/module/nvidia ]; } \
+        if stock_nvidia_loaded \
             || { [ -d /sys/module/nvidia_uvm ] && [ ! /sys/module/nvidia_uvm -ef /sys/module/nvidia_rs ]; } \
             || [ -d /sys/module/nvidia_drm ]; then
             echo "ABORT: stock NVIDIA kernel module (nvidia/nvidia_uvm/nvidia_drm) is loaded; refusing to overwrite /dev/nvidia*." >&2
             exit 1
         fi
-        if [ ! -c /dev/nvidia-rs-rmapi-ctl ]; then
+        if [ "$SELECTIVE" -eq 1 ]; then
+            for alias in "${!SELECTED[@]}"; do
+                src=$(alias_source "$alias")
+                if [ ! -c "$src" ] || { [ "$alias" = nvidia-modeset ] && [ -d /sys/module/nvidia_modeset ]; }; then
+                    echo "cannot restore selected alias $alias from $src" >&2
+                    ALIAS_FAILED=1
+                    unset "SELECTED[$alias]"
+                fi
+            done
+        fi
+        if [ "$SELECTIVE" -eq 0 ] && [ ! -c /dev/nvidia-rs-rmapi-ctl ]; then
             echo "ABORT: /dev/nvidia-rs-rmapi-ctl not found (is nvidia_rs loaded?)." >&2
             exit 1
         fi
         # When nvidia_rs registered major 195 directly (stock nvidia.ko unloaded),
         # /dev/nvidiactl (195:255) and /dev/nvidia0 (195:0) already route to nvidia_rs;
         # do not shadow them with misc (major 10) nodes because libnvidia-ml checks major==195.
-        if grep -qE '^\s*195\s+(nvidia-ctl|nvidiactl)$' /proc/devices 2>/dev/null; then
+        if selected nvidiactl && grep -qE '^\s*195\s+(nvidia-ctl|nvidiactl)$' /proc/devices 2>/dev/null; then
             if [ -L /dev/nvidiactl ] || [ ! -c /dev/nvidiactl ] || [ "$(stat -Lc '%t:%T' /dev/nvidiactl 2>/dev/null || true)" != "c3:ff" ]; then
                 if mountpoint -q /dev/nvidiactl 2>/dev/null; then
                     umount /dev/nvidiactl
@@ -95,14 +156,26 @@ case "$MODE" in
                 rm -f /dev/nvidiactl
                 mknod -m 666 /dev/nvidiactl c 195 255
             fi
-        else
-            bind_one /dev/nvidia-rs-rmapi-ctl /dev/nvidiactl
+        elif selected nvidiactl; then
+            bind_one /dev/nvidia-rs-rmapi-ctl /dev/nvidiactl || record_alias_failure
+        fi
+        # Enumerate requested GPU sources even if one disappears after preflight.
+        gpu_sources=(/dev/nvidia-rs-rmapi-gpu[0-9]*)
+        if [ "$SELECTIVE" -eq 1 ]; then
+            gpu_sources=()
+            for alias in "${!SELECTED[@]}"; do
+                case "$alias" in nvidia[0-9]*) gpu_sources+=("$(alias_source "$alias")") ;; esac
+            done
         fi
         if grep -qE '^\s*195\s+(nvidia-ctl|nvidiactl)$' /proc/devices 2>/dev/null &&
            grep -qE '^\s*195\s+(nvidia-gpu|nvidia)$' /proc/devices 2>/dev/null; then
-            for src in /dev/nvidia-rs-rmapi-gpu[0-9]*; do
-                [ -c "$src" ] || continue
+            for src in "${gpu_sources[@]}"; do
+                if [ ! -c "$src" ]; then
+                    [ "$SELECTIVE" -eq 0 ] || record_alias_failure
+                    continue
+                fi
                 idx="${src#/dev/nvidia-rs-rmapi-gpu}"
+                selected "nvidia${idx}" || continue
                 hex_idx=$(printf '%x' "$idx")
                 dst="/dev/nvidia${idx}"
                 if [ -L "$dst" ] || [ ! -c "$dst" ] || [ "$(stat -Lc '%t:%T' "$dst" 2>/dev/null || true)" != "c3:${hex_idx}" ]; then
@@ -114,18 +187,28 @@ case "$MODE" in
                 fi
             done
         else
-            for src in /dev/nvidia-rs-rmapi-gpu[0-9]*; do
-                [ -c "$src" ] || continue
+            for src in "${gpu_sources[@]}"; do
+                if [ ! -c "$src" ]; then
+                    [ "$SELECTIVE" -eq 0 ] || record_alias_failure
+                    continue
+                fi
                 idx="${src#/dev/nvidia-rs-rmapi-gpu}"
-                bind_one "$src" "/dev/nvidia${idx}"
+                selected "nvidia${idx}" || continue
+                bind_one "$src" "/dev/nvidia${idx}" || record_alias_failure
             done
         fi
-        bind_one /dev/nvidia-rs-uvm /dev/nvidia-uvm
-        if [ -c /dev/nvidia-rs-modeset ] && [ ! -d /sys/module/nvidia_modeset ]; then
-            bind_one /dev/nvidia-rs-modeset /dev/nvidia-modeset
+        if selected nvidia-uvm; then
+            bind_one /dev/nvidia-rs-uvm /dev/nvidia-uvm || record_alias_failure
+        fi
+        if selected nvidia-modeset; then
+            if [ -c /dev/nvidia-rs-modeset ] && [ ! -d /sys/module/nvidia_modeset ]; then
+                bind_one /dev/nvidia-rs-modeset /dev/nvidia-modeset || record_alias_failure
+            elif [ "$SELECTIVE" -eq 1 ]; then
+                record_alias_failure
+            fi
         fi
         caps_major=$(awk '/^Character devices:/{c=1;next} /^Block devices:/{c=0} c && $2 == "nvidia-caps" { print $1; exit }' /proc/devices 2>/dev/null || true)
-        if [ -n "$caps_major" ]; then
+        if [ -n "$caps_major" ] && { selected nvidiactl || selected nvidia-uvm; }; then
             mkdir -p -m 755 /dev/nvidia-caps
             for minor in 1 2 4323; do
                 cap_node="/dev/nvidia-caps/nvidia-cap${minor}"
@@ -156,9 +239,11 @@ case "$MODE" in
                 *) continue ;;
             esac
             [ -e "$dst" ] || continue
-            unbind_one "$dst"
+            selected "${dst##*/}" || continue
+            # Do not remove further aliases or caps after a teardown failure.
+            unbind_one "$dst" || exit 1
         done
-        if [ ! -d /sys/module/nvidia ] && [ -d /dev/nvidia-caps ]; then
+        if ! stock_nvidia_loaded && [ -d /dev/nvidia-caps ]; then
             for cap_node in /dev/nvidia-caps/nvidia-cap1 /dev/nvidia-caps/nvidia-cap2 /dev/nvidia-caps/nvidia-cap4323; do
                 [ -c "$cap_node" ] && rm -f "$cap_node"
             done
@@ -166,3 +251,4 @@ case "$MODE" in
         fi
         ;;
 esac
+exit "$ALIAS_FAILED"

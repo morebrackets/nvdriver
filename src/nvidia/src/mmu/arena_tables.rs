@@ -605,6 +605,7 @@ mod tests {
             Err(_) => panic!("new"),
         };
         crate::mmu::page_table::exercise(&mut tree, 0x1000, pte()).unwrap();
+        crate::mmu::page_table::exercise_transitions(&mut tree, 0x2000, pte());
     }
 
     #[test]

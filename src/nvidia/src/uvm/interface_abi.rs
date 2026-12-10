@@ -155,6 +155,16 @@ pub struct UvmGpuChannelAllocParams {
     pub gp_put_loc: u32,
 }
 
+impl UvmGpuChannelAllocParams {
+    pub fn validate_gpfifo_entries(&self) -> Result<(), nv_rs_abi::NvStatus> {
+        if self.num_gp_fifo_entries.is_power_of_two() {
+            Ok(())
+        } else {
+            Err(nv_rs_abi::NvStatus::INVALID_ARGUMENT)
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UvmGpuPagingChannelAllocParams {
@@ -327,37 +337,80 @@ const _: () = {
 /// - GB20x (`Blackwell2`) reports `BLACKWELL_CHANNEL_GPFIFO_B` (`0xca6f`), `BLACKWELL_DMA_COPY_B` (`0xcab5`),
 ///   and `BLACKWELL_COMPUTE_B` (`0xcec0`).
 pub const fn arch_uvm_classes(family: ArchFamily) -> (u32, u32, u32, u32) {
-    match family {
-        ArchFamily::Maxwell1 => (0xa16f, 0xb0b5, 0xb0c0, 0),
-        ArchFamily::Maxwell2 => (0xb06f, 0xb0b5, 0xb1c0, 0),
-        ArchFamily::Pascal => (0xc06f, 0xc0b5, 0xc0c0, 0),
-        ArchFamily::Volta => (0xc36f, 0xc3b5, 0xc3c0, 1),
-        ArchFamily::Turing => (0xc46f, 0xc5b5, 0xc5c0, 1),
-        ArchFamily::Ampere => (0xc56f, 0xc6b5, 0xc6c0, 1),
-        ArchFamily::Ada => (0xc56f, 0xc7b5, 0xc9c0, 1),
-        ArchFamily::Hopper => (0xc86f, 0xc8b5, 0xcbc0, 1),
-        ArchFamily::Blackwell1 | ArchFamily::Rubin => (0xc96f, 0xc9b5, 0xcdc0, 2),
-        ArchFamily::Blackwell2 => (0xca6f, 0xcab5, 0xcec0, 2),
+    uvm_class_profile(family, 0).as_tuple()
+}
+
+/// UVM-specific class selection composed from primary classes and an
+/// explicit UVM override. Never assume a graphics class is a UVM class.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UvmClassProfile {
+    pub host: u32,
+    pub copy: u32,
+    pub compute: u32,
+    pub access_counter_buffers: u32,
+}
+
+impl UvmClassProfile {
+    pub const fn from_primary(
+        classes: crate::gpu::chip_arch::PrimaryClasses,
+        host_override: Option<u32>,
+        access_counter_buffers: u32,
+    ) -> Self {
+        Self {
+            host: match host_override {
+                Some(host) => host,
+                None => classes.channel as u32,
+            },
+            copy: classes.copy as u32,
+            compute: classes.compute as u32,
+            access_counter_buffers,
+        }
+    }
+    pub const fn as_tuple(self) -> (u32, u32, u32, u32) {
+        (
+            self.host,
+            self.copy,
+            self.compute,
+            self.access_counter_buffers,
+        )
     }
 }
 
-/// Exact per-chip UVM class lookup using `ArchFamily` plus RM `gpu_arch`/`gpu_implementation`
-/// (`NV2080_CTRL_MC_ARCH_INFO_ARCHITECTURE_*` and `IMPLEMENTATION_*`), splitting:
-/// - Pascal `GP100` (`0x130` -> `0xc0b5`/`0xc0c0`) from `GP102..GP108` (`0x131..=0x13f` -> `0xc1b5`/`0xc1c0`)
-/// - Ampere `GA100` (`0x170` -> `0xc6b5`/`0xc6c0`) from `GA102..GA107` (`0x171..=0x17f` -> `0xc7b5`/`0xc7c0`)
+pub const fn uvm_class_profile(family: ArchFamily, implementation: u32) -> UvmClassProfile {
+    use crate::gpu::chip_arch::primary_classes;
+    // Retain the existing Rubin UVM ABI, distinct from Rubin primary classes.
+    let classes = primary_classes(
+        match family {
+            ArchFamily::Rubin => ArchFamily::Blackwell1,
+            _ => family,
+        },
+        implementation,
+    );
+    let access = match family {
+        ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => 0,
+        ArchFamily::Blackwell1 | ArchFamily::Blackwell2 | ArchFamily::Rubin => 2,
+        _ => 1,
+    };
+    let host = match family {
+        ArchFamily::Maxwell1 => Some(0xa16f),
+        _ => None,
+    };
+    UvmClassProfile::from_primary(classes, host, access)
+}
+
+/// Exact per-chip UVM class lookup; preserve legacy masked identity and
+/// family-mismatch fallback behavior for the existing callers.
 pub const fn arch_uvm_classes_for_chip(
     family: ArchFamily,
     gpu_arch: u32,
     gpu_implementation: u32,
 ) -> (u32, u32, u32, u32) {
     let chip = (gpu_arch & 0x1f0) | (gpu_implementation & 0x0f);
-    match (family, chip) {
-        (ArchFamily::Pascal, 0x130) => (0xc06f, 0xc0b5, 0xc0c0, 0),
-        (ArchFamily::Pascal, 0x131..=0x13f) => (0xc06f, 0xc1b5, 0xc1c0, 0),
-        (ArchFamily::Ampere, 0x170) => (0xc56f, 0xc6b5, 0xc6c0, 1),
-        (ArchFamily::Ampere, 0x171..=0x17f) => (0xc56f, 0xc7b5, 0xc7c0, 1),
-        _ => arch_uvm_classes(family),
-    }
+    let implementation = match (family, chip) {
+        (ArchFamily::Pascal, 0x130..=0x13f) | (ArchFamily::Ampere, 0x170..=0x17f) => chip & 0xf,
+        _ => 0,
+    };
+    uvm_class_profile(family, implementation).as_tuple()
 }
 
 /// Exact per-chip UVM class lookup from raw `NV_PMC_BOOT_0` (`boot0`).

@@ -1,4 +1,24 @@
 {
+ "function:gmcapiDispatch": {
+  "evidence": "d158600f7155a136",
+  "note": "gmcapi_impl.c:47-147 (620.73.04/620.85.02 identical body_sha256): gmcapiDispatch now passes GMCAPI_CONTEXT directly to gpuSendGmcRpc (which also enforces maxOutParamSize <= largeRpcSize - sizeof(GMCAPI_HEADER) and returns pRpcHdr->response.status). Ported max_response_size check to stage_gmc_request and added check_gmc_request in gsp_gmc.rs; gsp_gmc_tests replays every profile's full vectors/gmcapi.rs (Event, Request, Drain)."
+ },
+ "gmcapi:0x30002": {
+  "evidence": "65d539dd7ac937a4",
+  "note": "SCHED_RC_DONE (GMCAPI_PHYSICAL, 4 B GmcApiSchedRcDoneParams in, 0 B out, flags 0): CPU->GSP physical command (never sent as GSP->CPU event; zero CPU-RM callers in 620.73.04). Added gmcapi_cmd::SCHED_RC_DONE, SchedRcParams codec, check_gmc_request validation, and profile table dispatch coverage in gsp_gmc.rs / gsp_gmc_tests.rs."
+ },
+ "gmcapi:0x30003": {
+  "evidence": "d80ff28605208b9e",
+  "note": "SCHED_RC_RECOVER_RUNLIST (GMCAPI_PHYSICAL, 4 B GmcApiSchedRcRecoverRunlistParams in, 0 B out, flags 0): CPU->GSP physical command (never sent as GSP->CPU event; zero CPU-RM callers in 620.73.04). Added gmcapi_cmd::SCHED_RC_RECOVER_RUNLIST, SchedRcParams codec, check_gmc_request validation, and profile table dispatch coverage in gsp_gmc.rs / gsp_gmc_tests.rs."
+ },
+ "gmcapi:0x50001": {
+  "evidence": "963785715861a12d",
+  "note": "GR_GET_GOLDEN_CTX_IMAGE_INFO (GMCAPI_PHYSICAL, 0 B in, 24 B GmcApiGrGoldenCtxImageInfo out, flags 0): CPU->GSP physical command (never sent as GSP->CPU event; zero CPU-RM callers in 620.73.04). Added gmcapi_cmd::GR_GET_GOLDEN_CTX_IMAGE_INFO, GrGoldenCtxImageInfo codec, check_gmc_request validation, and profile table dispatch coverage in gsp_gmc.rs / gsp_gmc_tests.rs."
+ },
+ "gmcapi:0x50002": {
+  "evidence": "f80e37692952b9a0",
+  "note": "GR_COPY_GOLDEN_CTX_IMAGE (GMCAPI_PHYSICAL, DYNAMIC NVKV in per gmcapi_gr.h, 0 B out, flags 0): CPU->GSP physical command (never sent as GSP->CPU event; zero CPU-RM callers in 620.73.04). Added gmcapi_cmd::GR_COPY_GOLDEN_CTX_IMAGE, gr_copy_keys + encode_gr_copy_golden_ctx_image NVKV encoder, check_gmc_request validation, and profile table dispatch coverage in gsp_gmc.rs / gsp_gmc_tests.rs."
+ },
  "key:si:DEFAULT_TIMEOUT_US_COMPUTE_MODE": {
   "evidence": "9c4f1bae8392f7c9",
   "note": "d3742889: encode_system_info sends it as _kgspEncodeSystemInfo 620.85.02 does (kernel_gsp.c 6165-6168); values are the profile facts defaults.timeout_us_* from g_gpu_nvoc.h (third word of the SEQ32_3U)"
@@ -18,6 +38,10 @@
  "key:si:FEATURE_FLAGS_TDISP_ENABLED": {
   "evidence": "44be6f7ae9fb1787",
   "note": "d3742889: gpuIsTdispFeatureEnabled (gpu.c 6244) is the TdispMgr property, false without a TdispMgr; nvdriver has none, SystemInfo::tdisp_enabled stays false"
+ },
+ "vectors:gmcapi.rs": {
+  "evidence": "2793b85fca507834",
+  "note": "Ported 620+ gpuSendGmcRpc_KERNEL max_response_size check to stage_gmc_request and upgraded gsp_gmc_tests::gmcapi_events_and_drains_match_every_profile to replay every Event, Request, and Drain step of v615_71_09, v620_85_02, and v621_73_03 vectors/gmcapi.rs line-for-line."
  },
  "vectors:sysinfo.rs": {
   "evidence": "3fc6b6b1eebf844a",

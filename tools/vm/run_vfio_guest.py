@@ -407,44 +407,127 @@ def bound_driver(bdf: str, sys_root: Path = Path("/sys")) -> str | None:
     return link.resolve().name
 
 
-def ensure_vfio_bound(bdf: str, *, force_unbind: bool = False) -> None:
-    iommu_dir = Path(f"/sys/bus/pci/devices/{bdf}/iommu_group/devices")
-    if not iommu_dir.exists():
-        raise RuntimeError(f"{bdf} has no IOMMU group (is intel_iommu=on / amd_iommu=on active?)")
-    members = validate_iommu_group(bdf, [p.name for p in iommu_dir.iterdir()])
+def _read_sysfs_hex(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8").strip().lower()
+    except OSError as exc:
+        raise RuntimeError(f"cannot read PCI sysfs attribute {path}: {exc}") from exc
 
-    # Only the GPU's own same-slot functions get bound to vfio-pci. An upstream PCI
-    # bridge validate_iommu_group accepted into the group (e.g. a shared root port) stays
-    # on its own driver (normally pcieport); passthrough only needs the GPU's slot.
-    bindable = bindable_members(bdf, members)
 
-    # Check whether any member is still bound to stock `nvidia` while processes hold target GPU nodes.
-    if not force_unbind:
+def validate_nvidia_gpu_device(
+    bdf: str,
+    bindable: Sequence[str] | None = None,
+    *,
+    sys_root: Path = Path("/sys"),
+) -> None:
+    """Refuse to touch any PCI device that is not an NVIDIA display/compute GPU.
+
+    Verifies `bdf` has `vendor == 0x10de` and PCI `class` in `0x03xxxx` (VGA/3D/Display),
+    and when `bindable` is provided verifies every same-slot device to be bound also
+    belongs to NVIDIA (`vendor == 0x10de`, e.g. GPU HDA audio / USB-C). Fails closed
+    before any driver unbind so a wrong BDF (such as an NVMe boot drive or NIC) can never
+    be detached from the host.
+    """
+    dev_dir = sys_root / "bus/pci/devices" / bdf
+    if not dev_dir.exists():
+        raise RuntimeError(f"refusing to bind {bdf} to vfio-pci: PCI device does not exist")
+    vendor = _read_sysfs_hex(dev_dir / "vendor")
+    pci_class = _read_sysfs_hex(dev_dir / "class")
+    if vendor != "0x10de" or not pci_class.startswith("0x03"):
+        raise RuntimeError(
+            f"refusing to bind {bdf} to vfio-pci: not an NVIDIA display/compute GPU "
+            f"(vendor={vendor}, class={pci_class}; expected vendor=0x10de, class=0x03xxxx)"
+        )
+    if bindable is not None:
         for dev in bindable:
-            if bound_driver(dev) == "nvidia":
-                check_no_active_gpu_clients(dev)
+            m_dir = sys_root / "bus/pci/devices" / dev
+            m_vendor = _read_sysfs_hex(m_dir / "vendor")
+            if m_vendor != "0x10de":
+                m_class = _read_sysfs_hex(m_dir / "class") if (m_dir / "class").exists() else "?"
+                raise RuntimeError(
+                    f"refusing to bind {dev} (IOMMU group sibling of {bdf}) to vfio-pci: "
+                    f"non-NVIDIA device (vendor={m_vendor}, class={m_class})"
+                )
 
-    # Bind every same-slot member to vfio-pci so VFIO group ownership succeeds.
-    for dev in bindable:
-        drv = bound_driver(dev)
-        if drv == "vfio-pci":
-            continue
-        if drv is not None:
-            sh(f"echo {dev} | sudo tee /sys/bus/pci/drivers/{drv}/unbind >/dev/null")
 
-        if not Path("/sys/bus/pci/drivers/vfio-pci").exists():
-            # The driver directory this bind writes to does not exist until the module is
-            # loaded, and a host that has never used passthrough will not have it loaded.
-            sh("sudo -n modprobe vfio-pci")
-        sh(f"echo vfio-pci | sudo tee /sys/bus/pci/devices/{dev}/driver_override >/dev/null")
-        try:
-            sh(f"echo {dev} | sudo tee /sys/bus/pci/drivers/vfio-pci/bind >/dev/null")
-        except subprocess.CalledProcessError:
-            # Writing driver_override can make the driver core bind the device on its own, in
-            # which case the explicit bind returns EBUSY even though the device is where we
-            # want it. Only re-raise if it really did not end up on vfio-pci.
-            if bound_driver(dev) != "vfio-pci":
-                raise
+def validate_vfio_targets(
+    bdfs: Sequence[str],
+    *,
+    force_unbind: bool = False,
+    sys_root: Path = Path("/sys"),
+) -> list[list[str]]:
+    """Validate every requested GPU and its IOMMU group before mutating any driver binding.
+
+    Returns the list of bindable same-slot device lists (one per BDF) only after all
+    requested BDFs pass NVIDIA device/class, IOMMU group, sibling-vendor, and active-client
+    checks, so a later invalid `--bdf` never leaves an earlier GPU detached from its host
+    driver.
+    """
+    plans: list[list[str]] = []
+    for bdf in bdfs:
+        # Hard safety guard: verify target is an NVIDIA GPU before inspecting or touching sysfs.
+        validate_nvidia_gpu_device(bdf, sys_root=sys_root)
+
+        iommu_dir = sys_root / "bus/pci/devices" / bdf / "iommu_group/devices"
+        if not iommu_dir.exists():
+            raise RuntimeError(f"{bdf} has no IOMMU group (is intel_iommu=on / amd_iommu=on active?)")
+        members = validate_iommu_group(bdf, [p.name for p in iommu_dir.iterdir()], sys_root=sys_root)
+
+        # Only the GPU's own same-slot functions get bound to vfio-pci. An upstream PCI
+        # bridge validate_iommu_group accepted into the group (e.g. a shared root port) stays
+        # on its own driver (normally pcieport); passthrough only needs the GPU's slot.
+        bindable = bindable_members(bdf, members)
+        validate_nvidia_gpu_device(bdf, bindable, sys_root=sys_root)
+
+        # Check whether any member is still bound to stock `nvidia` while processes hold target GPU nodes.
+        if not force_unbind:
+            for dev in bindable:
+                if bound_driver(dev, sys_root=sys_root) == "nvidia":
+                    check_no_active_gpu_clients(dev, sys_root=sys_root)
+
+        plans.append(bindable)
+    return plans
+
+
+def ensure_all_vfio_bound(
+    bdfs: Sequence[str],
+    *,
+    force_unbind: bool = False,
+    sys_root: Path = Path("/sys"),
+) -> None:
+    plans = validate_vfio_targets(bdfs, force_unbind=force_unbind, sys_root=sys_root)
+
+    # Bind every validated same-slot member to vfio-pci so VFIO group ownership succeeds.
+    for bindable in plans:
+        for dev in bindable:
+            drv = bound_driver(dev, sys_root=sys_root)
+            if drv == "vfio-pci":
+                continue
+            if drv is not None:
+                sh(f"echo {dev} | sudo tee /sys/bus/pci/drivers/{drv}/unbind >/dev/null")
+
+            if not (sys_root / "bus/pci/drivers/vfio-pci").exists():
+                # The driver directory this bind writes to does not exist until the module is
+                # loaded, and a host that has never used passthrough will not have it loaded.
+                sh("sudo -n modprobe vfio-pci")
+            sh(f"echo vfio-pci | sudo tee /sys/bus/pci/devices/{dev}/driver_override >/dev/null")
+            try:
+                sh(f"echo {dev} | sudo tee /sys/bus/pci/drivers/vfio-pci/bind >/dev/null")
+            except subprocess.CalledProcessError:
+                # Writing driver_override can make the driver core bind the device on its own, in
+                # which case the explicit bind returns EBUSY even though the device is where we
+                # want it. Only re-raise if it really did not end up on vfio-pci.
+                if bound_driver(dev, sys_root=sys_root) != "vfio-pci":
+                    raise
+
+
+def ensure_vfio_bound(
+    bdf: str,
+    *,
+    force_unbind: bool = False,
+    sys_root: Path = Path("/sys"),
+) -> None:
+    ensure_all_vfio_bound([bdf], force_unbind=force_unbind, sys_root=sys_root)
 
 
 def stage_busybox(fs: Path, src: Path | None = None) -> None:
@@ -782,6 +865,44 @@ DEFAULT_PHYS_BITS_LIMIT = 39
 DEFAULT_GUEST_CPU = f"host,host-phys-bits=on,host-phys-bits-limit={DEFAULT_PHYS_BITS_LIMIT}"
 
 
+def _bar_sizes(bdf: str, sysfs: str) -> Iterable[int]:
+    for line in Path(sysfs, bdf, "resource").read_text().splitlines()[:6]:
+        start, end = (int(v, 16) for v in line.split()[:2])
+        if end > start:
+            yield end - start + 1
+
+
+def hole64_gb_for(bdfs: list[str], *, sysfs: str = "/sys/bus/pci/devices") -> int:
+    """Size in GiB of the guest 64-bit PCI hole: at least 64 GiB per GPU, and at least twice the
+    sum of the GPUs' BAR sizes, rounded up to a power of two, so that each BAR fits at its
+    natural alignment. A 128 GiB BAR1 (RTX PRO 6000 Blackwell Server Edition) needs 512 GiB."""
+    floor = max(64, 64 * len(bdfs))
+    total = 0
+    for bdf in bdfs:
+        try:
+            for size in _bar_sizes(bdf, sysfs):
+                total += size
+        except (OSError, ValueError):
+            continue
+    need = 1 << max(0, (2 * total - 1).bit_length() - 30) if total else 0
+    return max(floor, need)
+
+
+def use_pcie_switch(bdfs: list[str], *, sysfs: str = "/sys/bus/pci/devices") -> bool:
+    """SeaBIOS misplaces a 128 GiB BAR behind the x3130 switch, so guests with a GPU BAR
+    larger than 64 GiB get one root port per GPU. A 64 GiB BAR1 (A100 40 GB) keeps the switch."""
+    if len(bdfs) < 2:
+        return False
+    for bdf in bdfs:
+        try:
+            largest = max(_bar_sizes(bdf, sysfs), default=0)
+        except (OSError, ValueError):
+            continue
+        if largest > (64 << 30):
+            return False
+    return True
+
+
 def required_guest_phys_bits(*, ram_mb: int = 4096, hole64_gb: int = 64) -> int:
     """Minimum guest physical address width needed for RAM + aligned 64-bit PCI hole.
 
@@ -829,6 +950,7 @@ def build_qemu_cmd(
     cpu: str | None = None,
     rombar_off: bool = False,
     romfile: Optional[str] = None,
+    pcie_switch: bool = True,
 ) -> list[str]:
     """Assemble the QEMU argument list. Pure (no syscalls) so the shape is unit-testable."""
     qemu_cmd = [
@@ -845,8 +967,8 @@ def build_qemu_cmd(
         "-nic", "none",
         "-global", f"q35-pcihost.pci-hole64-size={hole64_gb}G",
     ]
-    if len(bdfs) >= 2:
-        # Place all multi-GPU VFIO devices behind a common virtual PCIe switch so
+    if len(bdfs) >= 2 and pcie_switch:
+        # Place the VFIO devices behind a common virtual PCIe switch so
         # direct PCIe BAR1 P2P is supported across every GPU pair in stock & Rust drivers.
         qemu_cmd += [
             "-device", "pcie-root-port,id=rp0,slot=1,chassis=1",
@@ -896,6 +1018,15 @@ def run_qemu_streaming(
         assert proc.stdout is not None
         fd = proc.stdout.fileno()
 
+        def _write_all(buf: bytes) -> None:
+            view = memoryview(buf)
+            while view:
+                written = log_f.write(view)
+                if not written:
+                    raise OSError("short write (0 bytes) persisting QEMU serial log")
+                view = view[written:]
+            os.fsync(log_f.fileno())
+
         def _drain_available(
             wait_s: float = 0.0,
             stop_at: Optional[float] = None,
@@ -914,8 +1045,7 @@ def run_qemu_streaming(
                 if not data:
                     return False
                 chunks.append(data)
-                log_f.write(data)
-                os.fsync(log_f.fileno())
+                _write_all(data)
                 wait_s = 0.0
 
         def _stop_and_drain(drain_output: bool) -> None:
@@ -963,8 +1093,7 @@ def run_qemu_streaming(
                     if not data:
                         break
                     chunks.append(data)
-                    log_f.write(data)
-                    os.fsync(log_f.fileno())
+                    _write_all(data)
                 elif proc.poll() is not None:
                     _drain_available(0.0)
                     break
@@ -1199,7 +1328,32 @@ def run_self_check() -> int:
         _check(timed_out_t and rc_t is None and "before_hang" in out_t, "streaming timeout capture")
         _check("before_hang" in timeout_log.read_text(), "streaming timeout persisted to disk")
 
-    print(json.dumps({"self_check": "PASS", "checks": 6}, indent=2))
+    # 7. NVIDIA GPU device guard: accepts NVIDIA VGA/3D + NVIDIA HDA sibling; rejects NVMe/NIC/non-display/foreign sibling.
+    with tempfile.TemporaryDirectory() as td:
+        sysfs = Path(td)
+        for bdf, vendor, cls in (
+            ("0000:26:00.0", "0x10de\n", "0x030000\n"),
+            ("0000:26:00.1", "0x10de\n", "0x040300\n"),
+            ("0000:01:00.0", "0x144d\n", "0x010802\n"),
+            ("0000:26:00.2", "0x8086\n", "0x020000\n"),
+        ):
+            d = sysfs / "bus/pci/devices" / bdf
+            d.mkdir(parents=True)
+            (d / "vendor").write_text(vendor)
+            (d / "class").write_text(cls)
+        validate_nvidia_gpu_device("0000:26:00.0", ["0000:26:00.0", "0000:26:00.1"], sys_root=sysfs)
+        for bad_bdf, bad_members in (
+            ("0000:01:00.0", None),
+            ("0000:26:00.1", None),
+            ("0000:26:00.0", ["0000:26:00.0", "0000:26:00.2"]),
+        ):
+            try:
+                validate_nvidia_gpu_device(bad_bdf, bad_members, sys_root=sysfs)
+                raise AssertionError(f"expected rejection for {bad_bdf} / {bad_members}")
+            except RuntimeError:
+                pass
+
+    print(json.dumps({"self_check": "PASS", "checks": 7}, indent=2))
     return 0
 
 
@@ -1277,11 +1431,10 @@ def main() -> int:
         block_index += 1
     mount_block = "\n".join(mount_lines)
 
-    for bdf in bdfs:
-        ensure_vfio_bound(bdf, force_unbind=args.force_unbind)
+    ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind)
     build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path, mount_block, bool(args.extra_blk))
 
-    hole64_gb = max(64, 64 * len(bdfs))
+    hole64_gb = hole64_gb_for(bdfs)
     ram_mb = int(os.environ.get("NV_RS_VM_RAM_MB") or max(4096, 2048 * len(bdfs)))
     qemu_cmd = build_qemu_cmd(
         bdfs,
@@ -1293,6 +1446,7 @@ def main() -> int:
         initramfs=initramfs_path,
         rombar_off=args.rombar_off,
         romfile=args.romfile,
+        pcie_switch=use_pcie_switch(bdfs),
     )
 
     t0 = time.monotonic()

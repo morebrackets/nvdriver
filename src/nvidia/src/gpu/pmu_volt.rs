@@ -166,9 +166,13 @@ pub const fn target_volt_uv_for_ndiv_bounded(
 
 /// Returns the highest safe GPC NDIV `<= requested_ndiv` (at or above `74` / 555 MHz)
 /// whose calibrated V/F voltage requirement fits within `vbios_max_uv`, or `None` if even
-/// the minimum P0 floor (`74`) exceeds `vbios_max_uv`.
+/// the minimum P0 floor (`74`) exceeds `vbios_max_uv`. Preserves explicit `requested_ndiv == 0`
+/// (leave boot clocks untouched).
 #[inline]
 pub const fn max_ndiv_for_volt_ceiling(requested_ndiv: u16, vbios_max_uv: u32) -> Option<u16> {
+    if requested_ndiv == 0 {
+        return Some(0);
+    }
     let ceiling = clamp_safe_volt_uv(vbios_max_uv);
     let floor = crate::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV;
     let mut ndiv = if requested_ndiv < floor {
@@ -1129,9 +1133,11 @@ mod tests {
         assert_eq!(tc_rpc[0x10], CLASS_THERM_CHANNEL);
         assert_eq!(tc_rpc[0x11], 0x00);
     }
-
     #[test]
     fn volt_ceiling_reduces_ndiv_and_rejects_undervolted_request() {
+        // Explicit NDIV 0 (boot clocks untouched) bypasses the positive-NDIV search.
+        assert_eq!(max_ndiv_for_volt_ceiling(0, 950_000), Some(0));
+        assert_eq!(max_ndiv_for_volt_ceiling(0, 650_000), Some(0));
         // 800 mV ceiling cannot authorize NDIV 190 (837.5 mV required).
         assert_eq!(required_volt_uv_for_ndiv(190, 625_000, 800_000), None);
         let capped = max_ndiv_for_volt_ceiling(190, 800_000).expect("800 mV supports reduced NDIV");

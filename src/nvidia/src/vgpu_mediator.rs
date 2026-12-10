@@ -2139,56 +2139,19 @@ impl VgpuSession {
 
         // Extend frame read/write length beyond fixed `rpc.length` for `RM_API_CONTROL` (204)
         // (`0x20 + paramsSize`) and `GSP_RM_ALLOC` (103) (`0x20 + paramsSize`) (`rpc.c:6019, 11773`).
+        // The two messages only differ in where the params size lives.
+        let control_offset = if frame_len >= RPC_HEADER_BYTES + 0x20 {
+            match rpc.function {
+                vgpu_func::RM_API_CONTROL => Some(0x18),
+                vgpu_func::GSP_RM_ALLOC => Some(0x14),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let mut effective_len = frame_len;
-        if rpc.function == vgpu_func::RM_API_CONTROL && frame_len >= RPC_HEADER_BYTES + 0x20 {
-            let params_size = rd_u32(&self.frame_buf[RPC_HEADER_BYTES..], 0x18) as usize;
-            let Some(full_len) = (RPC_HEADER_BYTES + 0x20)
-                .checked_add(params_size)
-                .map(|n| n.max(frame_len))
-            else {
-                return self.write_rpc_error_and_ack(
-                    backend,
-                    msg_ap,
-                    msg_gpa,
-                    msg_bar2_off,
-                    msg_buf_bytes,
-                    resp_gpa,
-                    request_id,
-                    rpc,
-                    rpc.function,
-                    rpc.sequence,
-                    rpc_result::RPC_INVALID_MESSAGE_FORMAT,
-                );
-            };
-            if full_len > msg_buf_bytes || full_len > VGPU_MAX_RPC_FRAME_BYTES {
-                return self.write_rpc_error_and_ack(
-                    backend,
-                    msg_ap,
-                    msg_gpa,
-                    msg_bar2_off,
-                    msg_buf_bytes,
-                    resp_gpa,
-                    request_id,
-                    rpc,
-                    rpc.function,
-                    rpc.sequence,
-                    rpc_result::RPC_INVALID_MESSAGE_FORMAT,
-                );
-            }
-            if full_len > frame_len {
-                Self::read_buf_at(
-                    msg_ap,
-                    msg_gpa,
-                    msg_bar2_off,
-                    msg_buf_bytes,
-                    backend,
-                    frame_len as u64,
-                    &mut self.frame_buf[frame_len..full_len],
-                )?;
-                effective_len = full_len;
-            }
-        } else if rpc.function == vgpu_func::GSP_RM_ALLOC && frame_len >= RPC_HEADER_BYTES + 0x20 {
-            let params_size = rd_u32(&self.frame_buf[RPC_HEADER_BYTES..], 0x14) as usize;
+        if let Some(params_offset) = control_offset {
+            let params_size = rd_u32(&self.frame_buf[RPC_HEADER_BYTES..], params_offset) as usize;
             let Some(full_len) = (RPC_HEADER_BYTES + 0x20)
                 .checked_add(params_size)
                 .map(|n| n.max(frame_len))

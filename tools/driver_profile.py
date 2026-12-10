@@ -161,6 +161,44 @@ def check_generation(version: str):
             f"overlapping `add`); run `add` for it again")
 
 
+def generation_signature(version: str) -> dict:
+    """Exact observed files, including an interrupted generation and absence.
+
+    Call under the reader or publisher lock. A stale extraction must not
+    overwrite a newly published generation of the same release.
+    """
+    files = generation_files(version)
+    files["facts"] = DATA / version / "facts.json"
+    return {name: sha256(path) if path.is_file() else None for name, path in files.items()}
+
+
+def class_selection_for_add(version: str, requested):
+    """Retain known selection; never silently discard an existing generation."""
+    final = DATA / version
+    retained = published_class_selection(version)
+    if retained is None and any((final / name).exists() for name in ("facts.json", "class-db.json")) and not requested:
+        die("class selection is not digest-verified; restore the recorded class database or explicitly "
+            "specify the intended chip selection with --class-chip before retrying")
+    return set(requested) | (retained or set())
+
+
+def published_class_selection(version: str):
+    """Recover independently recorded class coverage even if RM tables are stale."""
+    final = DATA / version
+    try:
+        record = json.loads((final / "facts.json").read_text()).get("generation")
+        path = final / "class-db.json"
+        if not isinstance(record, dict) or record.get("data/class-db.json") != sha256(path):
+            return None
+        data = json.loads(path.read_text())
+        if data["source_version"] != version:
+            return None
+        gmc_class_db.chip_ids(data)
+        return set(data["chips"]) - set(gmc_class_db.CHIPS)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return None
+
+
 def published_generation_complete(version: str) -> bool:
     """Whether the release's published tables and source records are those of its last completed `add`: both have
     the digest its facts.json generation record gives them (a publication that stopped part way leaves them
@@ -445,7 +483,9 @@ def cmd_add(args) -> int:
         snapshot = tmp / "published"
         snapshot.mkdir()
         with reading_data():
+            expected_generation = generation_signature(version)
             published = published_generation_complete(version)
+            extra_chips = class_selection_for_add(version, args.class_chip)
             if published:
                 for n in ("rmapi-tables-open.json", "sources.json"):
                     shutil.copy2(final / n, snapshot / n)
@@ -489,7 +529,10 @@ def cmd_add(args) -> int:
             sources["firmware"] = {p.name: {"bytes": p.stat().st_size, "sha256": sha256(p)}
                                    for p in sorted(firmware_dir.glob("*_ga10x.bin"))}
         print("  class database")
-        (out / "class-db.json").write_text(json.dumps(gmc_class_db.extract(tree), indent=1) + "\n")
+        class_db = gmc_class_db.extract(tree, sorted(extra_chips))
+        # Validate rendering before publishing the new profile generation.
+        render_class_db(version, class_db)
+        (out / "class-db.json").write_text(json.dumps(class_db, indent=1) + "\n")
         print("  layout facts, identity")
         facts = gmc_facts.collect(tree)
         values, missing = gmc_facts.profile_values(tree, facts)
@@ -545,7 +588,7 @@ def cmd_add(args) -> int:
         final.mkdir(parents=True, exist_ok=True)
         plan = [(f, vectors / f.name) for f in sorted(staged_vectors.iterdir())]
         plan += [(f, final / f.name) for f in sorted(out.iterdir(), key=lambda f: (f.name == "facts.json", f.name))]
-        publish_all(plan, tmp / "previous", version)
+        publish_all(plan, tmp / "previous", version, expected_generation)
     base = args.base or previous(version)
     if base:
         # the report first: generate() refuses a release that dropped NVKV keys nvdriver uses, and the report is
@@ -559,7 +602,7 @@ def cmd_add(args) -> int:
     return 0
 
 
-def publish_all(plan: list, saved: Path, version: str):
+def publish_all(plan: list, saved: Path, version: str, expected_generation: dict):
     """Publish each (staged, destination) pair in order; when one fails, the destinations already replaced get their
     previous content back (saved in `saved` first) and the new ones are removed, then the failure is raised.
 
@@ -575,6 +618,8 @@ def publish_all(plan: list, saved: Path, version: str):
         except BlockingIOError:
             print(f"  waiting for another `add` to finish publishing ({DATA.relative_to(ROOT)} is locked)")
             fcntl.flock(lock, fcntl.LOCK_EX)
+        if generation_signature(version) != expected_generation:
+            die(f"{version}: generation changed during extraction; rerun add against the current selection")
         done = []
         try:
             for i, (src, dst) in enumerate(plan):
@@ -836,6 +881,7 @@ def render_class_db(version: str, data: dict) -> str:
     ]
     # chips with the same database, entry for entry (class, engine, name), share one array, named after the first
     shared, arrays = {}, []
+    ids = gmc_class_db.chip_ids(data)
     for chip in data["chips"]:
         rows = tuple(gmc_class_db.rows(data, chip))
         if rows not in shared:
@@ -849,7 +895,7 @@ def render_class_db(version: str, data: dict) -> str:
     lines += ["", f"pub static CHIPS: [ChipClasses; {len(data['chips'])}] = ["]
     for chip in data["chips"]:
         array = shared[tuple(gmc_class_db.rows(data, chip))]
-        lines.append(f'    ChipClasses {{ name: "{chip}", chip_id: {gmc_class_db.CHIPS[chip]:#x}, classes: &{array} }},')
+        lines.append(f'    ChipClasses {{ name: "{chip}", chip_id: {ids[chip]:#x}, classes: &{array} }},')
     lines += ["];", ""]
     return "\n".join(lines)
 
@@ -1216,6 +1262,16 @@ def class_db_delta_items(version: str, base: str, new: dict, old: dict) -> list:
                           f"Per-chip class database `{chip}` {change}; review integration and engine presence.", True,
                           detail=f"analysis/driver-profiles/{base}/class-db.json -> analysis/driver-profiles/{version}/class-db.json",
                           evidence={"base": [base, a], "release": [version, b]}))
+    # Legacy fixtures lack explicit IDs; compare explicit identities only when
+    # at least one generation carries them. Preserve original report bytes.
+    if "chip_ids" in old or "chip_ids" in new:
+        old_ids, new_ids = gmc_class_db.chip_ids(old), gmc_class_db.chip_ids(new)
+        for chip in sorted(set(old_ids) | set(new_ids)):
+            a, b = old_ids.get(chip), new_ids.get(chip)
+            if a != b:
+                items.append(item("hardware", f"hardware:chip-id:{chip}",
+                                  f"Chip identity `{chip}`: {a!r} -> {b!r}; review admission and routing.", True,
+                                  evidence={"base": [base, a], "release": [version, b]}))
     old_types, new_types = old["engine_types"], new["engine_types"]
     for name in sorted(set(old_types) | set(new_types)):
         a, b = old_types.get(name), new_types.get(name)
@@ -1452,6 +1508,7 @@ def main() -> int:
     a.add_argument("--run-sha256", help="sha256 the --run file must have (NVIDIA's published digest; required with "
                    "--run); checked before the installer's --extract-only runs")
     a.add_argument("--firmware-dir", help="directory with the release's *_ga10x.bin (recorded in sources.json)")
+    a.add_argument("--class-chip", action="append", default=[], help="extract an additional source-defined discrete class database")
     a.add_argument("--base", help="release to report against (default: the previous profile)")
     g = sub.add_parser("generate", help="render every profile from analysis/driver-profiles")
     g.add_argument("--check", action="store_true")

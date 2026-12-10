@@ -158,6 +158,105 @@ impl<'a> Manifest<'a> {
     }
 }
 
+/// A reviewed implementation supplied by an existing subsystem, not a
+/// generated function pointer or an inferred hardware protocol.
+pub struct Implementation<'a, T> {
+    pub scope: DeviceScope,
+    pub requirement: Requirement,
+    pub provider: &'a T,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BindError {
+    Plan(Error),
+    ForeignScope,
+    Missing(ComponentId),
+    Duplicate(ComponentId),
+    Unexpected(ComponentId),
+    VersionMismatch(ComponentId),
+}
+
+/// Immutable, device-scoped association between an ordered contract plan and
+/// concrete typed providers. Construct only after all transitive requirements
+/// have passed the existing manifest preflight. Does not initialize hardware.
+pub struct BoundPlan<'a, T> {
+    scope: DeviceScope,
+    order: &'a [Requirement],
+    providers: &'a [Implementation<'a, T>],
+}
+
+impl<'a, T> BoundPlan<'a, T> {
+    pub fn new(
+        manifest: &Manifest<'_>,
+        scope: DeviceScope,
+        roots: &[Requirement],
+        order: &'a [Requirement],
+        policy: Policy,
+        providers: &'a [Implementation<'a, T>],
+    ) -> Result<Self, BindError> {
+        manifest
+            .validate_plan(scope, roots, order, policy)
+            .map_err(BindError::Plan)?;
+        for (i, binding) in providers.iter().enumerate() {
+            if binding.scope != scope {
+                return Err(BindError::ForeignScope);
+            }
+            let component = binding.requirement.component;
+            if providers[..i]
+                .iter()
+                .any(|p| p.requirement.component == component)
+            {
+                return Err(BindError::Duplicate(component));
+            }
+            let expected = order
+                .iter()
+                .find(|r| r.component == component)
+                .ok_or(BindError::Unexpected(component))?;
+            if *expected != binding.requirement {
+                return Err(BindError::VersionMismatch(component));
+            }
+        }
+        for r in order {
+            if !providers.iter().any(|p| p.requirement == *r) {
+                return Err(BindError::Missing(r.component));
+            }
+        }
+        Ok(Self {
+            scope,
+            order,
+            providers,
+        })
+    }
+
+    /// Scope must still match at selection time; callers own device lifetime
+    /// and locking. This method does not certify caller-supplied evidence.
+    pub fn provider(
+        &self,
+        scope: DeviceScope,
+        requirement: Requirement,
+    ) -> Result<&'a T, BindError> {
+        if scope != self.scope {
+            return Err(BindError::ForeignScope);
+        }
+        let binding = self
+            .providers
+            .iter()
+            .find(|p| p.requirement.component == requirement.component)
+            .ok_or(BindError::Unexpected(requirement.component))?;
+        if binding.requirement != requirement {
+            return Err(BindError::VersionMismatch(requirement.component));
+        }
+        Ok(binding.provider)
+    }
+
+    pub fn order(&self, scope: DeviceScope) -> Result<&'a [Requirement], BindError> {
+        if scope != self.scope {
+            return Err(BindError::ForeignScope);
+        }
+        Ok(self.order)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::capability_contract::{
@@ -501,5 +600,137 @@ mod tests {
                 provider: MEM
             })
         );
+    }
+
+    #[test]
+    fn bound_plan_resolves_typed_implementations_and_preserves_scope() {
+        let s = scope(1);
+        let entries = [
+            entry(s, MEM, &[], Qualification::Offline),
+            entry(s, NEW, &DEP, Qualification::Offline),
+        ];
+        let m = Manifest::new(s, &entries).unwrap();
+        let order = [req(MEM), req(NEW)];
+        let roots = [req(NEW)];
+        let baseline: fn(u32) -> u32 = |v| v + 1;
+        let extension: fn(u32) -> u32 = |v| v * 2;
+        let providers = [
+            Implementation {
+                scope: s,
+                requirement: req(NEW),
+                provider: &extension,
+            },
+            Implementation {
+                scope: s,
+                requirement: req(MEM),
+                provider: &baseline,
+            },
+        ];
+        let b =
+            BoundPlan::new(&m, s, &roots, &order, Policy::CompatibilityOnly, &providers).unwrap();
+        let result = b
+            .order(s)
+            .unwrap()
+            .iter()
+            .fold(3, |value, r| b.provider(s, *r).unwrap()(value));
+        assert_eq!(result, 8);
+        assert_eq!(b.provider(scope(2), req(NEW)), Err(BindError::ForeignScope));
+        assert_eq!(b.order(scope(2)), Err(BindError::ForeignScope));
+        assert!(matches!(
+            BoundPlan::new(
+                &m,
+                s,
+                &roots,
+                &order,
+                Policy::PhysicallyQualified,
+                &providers
+            ),
+            Err(BindError::Plan(Error::Unqualified(MEM)))
+        ));
+    }
+
+    #[test]
+    fn bound_plan_rejects_missing_duplicate_stale_and_wrong_version_providers() {
+        let s = scope(1);
+        let entries = [
+            entry(s, MEM, &[], Qualification::Offline),
+            entry(s, NEW, &DEP, Qualification::Offline),
+        ];
+        let m = Manifest::new(s, &entries).unwrap();
+        let order = [req(MEM), req(NEW)];
+        let roots = [req(NEW)];
+        let good = Implementation {
+            scope: s,
+            requirement: req(MEM),
+            provider: &7,
+        };
+        let new = Implementation {
+            scope: s,
+            requirement: req(NEW),
+            provider: &8,
+        };
+        assert!(matches!(
+            BoundPlan::new(&m, s, &roots, &order, Policy::CompatibilityOnly, &[good]),
+            Err(BindError::Missing(NEW))
+        ));
+        let good = Implementation {
+            scope: s,
+            requirement: req(MEM),
+            provider: &7,
+        };
+        let stale = Implementation {
+            scope: scope(2),
+            ..new
+        };
+        assert!(matches!(
+            BoundPlan::new(
+                &m,
+                s,
+                &roots,
+                &order,
+                Policy::CompatibilityOnly,
+                &[good, stale]
+            ),
+            Err(BindError::ForeignScope)
+        ));
+        let good = Implementation {
+            scope: s,
+            requirement: req(MEM),
+            provider: &7,
+        };
+        let wrong = Implementation {
+            requirement: Requirement {
+                version: InterfaceVersion { major: 2, minor: 0 },
+                ..req(NEW)
+            },
+            ..new
+        };
+        assert!(matches!(
+            BoundPlan::new(
+                &m,
+                s,
+                &roots,
+                &order,
+                Policy::CompatibilityOnly,
+                &[good, wrong]
+            ),
+            Err(BindError::VersionMismatch(NEW))
+        ));
+        let dup = [
+            Implementation {
+                scope: s,
+                requirement: req(MEM),
+                provider: &7,
+            },
+            Implementation {
+                scope: s,
+                requirement: req(MEM),
+                provider: &9,
+            },
+        ];
+        assert!(matches!(
+            BoundPlan::new(&m, s, &roots, &order, Policy::CompatibilityOnly, &dup),
+            Err(BindError::Duplicate(MEM))
+        ));
     }
 }

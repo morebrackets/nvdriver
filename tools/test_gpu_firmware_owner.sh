@@ -1,20 +1,22 @@
 #!/bin/bash
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
+cd "$repo"
+. ./tools/host_rlib_env.sh
+nv_rs_resolve_clippy_driver
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-cat > "$work/Cargo.toml" <<EOF
-[package]
-name="nv-firmware-owner-test"
-version="0.1.0"
-edition="2024"
-[dependencies]
-nv-rs-core={path="$repo/src/nvidia"}
-[[test]]
-name="owner"
-path="$repo/tests/firmware-unpack/owner.rs"
-EOF
-export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$HOME/.cargo/bin:$PATH"
-CARGO=${CARGO:-cargo}
-"$CARGO" test --manifest-path "$work/Cargo.toml"
-"$CARGO" clippy --manifest-path "$work/Cargo.toml" --all-targets -- -D warnings
+"$RUSTC" --edition=2024 --test --crate-name owner \
+    --check-cfg 'cfg(docsrs,test)' --check-cfg 'cfg(feature, values())' \
+    tests/firmware-unpack/owner.rs \
+    --extern nv_rs_core="$HOST_RLIB_DIR/libnv_rs_core.rlib" \
+    -L dependency="$HOST_RLIB_DIR" \
+    -o "$work/owner"
+"$work/owner"
+"$CLIPPY_DRIVER" --sysroot "$NV_RS_RUSTC_SYSROOT" \
+    --edition=2024 --test --crate-name owner --emit=metadata -D warnings \
+    --check-cfg 'cfg(docsrs,test)' --check-cfg 'cfg(feature, values())' \
+    tests/firmware-unpack/owner.rs \
+    --extern nv_rs_core="$HOST_RLIB_DIR/libnv_rs_core.rlib" \
+    -L dependency="$HOST_RLIB_DIR" \
+    -o "$work/owner.rmeta"

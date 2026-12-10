@@ -1,8 +1,23 @@
 #define NV_RS_DMA_HOST_FIXTURE
 #include <stdatomic.h>
 #define nv_rs_dma_context_close fixture_dma_context_close_inner
+#define nv_rs_pci_is_removed fixture_pci_is_removed
+#define nv_rs_pci_put fixture_pci_put
 #include "../../kernel-open/nvidia/dma_adapter.c"
 #undef nv_rs_dma_context_close
+#undef nv_rs_pci_is_removed
+#undef nv_rs_pci_put
+
+bool nv_rs_pci_is_removed(struct nv_rs_pci *pci) { return !pci || fixture_pci_is_removed(pci); }
+void nv_rs_pci_put(struct nv_rs_pci *pci) { if (pci) fixture_pci_put(pci); }
+
+int nv_rs_pci_bus_master(struct nv_rs_pci *pci, bool enabled)
+{
+    if (nv_rs_pci_is_removed(pci))
+        return -ENODEV;
+    pci->bus_master = enabled;
+    return 0;
+}
 static unsigned fixture_close_failures;
 int nv_rs_dma_context_close(struct nv_rs_dma_context *context)
 {
@@ -67,8 +82,9 @@ unsigned fixture_bind_status_reads(void){return fixture_bind_reads;}
 void fixture_bind_disable(void){assert(!fixture_fault_size_held);fixture_bind_enabled=false;}
 static bool fixture_tlb_enabled,fixture_tlb_fail,fixture_tlb_busy;
 static unsigned fixture_tlb_stage,fixture_tlb_flushes;
-static u32 fixture_tlb_low,fixture_tlb_high,fixture_tlb_command;
-void fixture_tlb_config(bool fail,bool busy) {fixture_tlb_enabled=true;fixture_tlb_fail=fail;fixture_tlb_busy=busy;fixture_tlb_stage=fixture_tlb_flushes=0;fixture_tlb_low=fixture_tlb_high=fixture_tlb_command=0;}
+static u32 fixture_tlb_low,fixture_tlb_high,fixture_tlb_command,fixture_tlb_ack;
+void fixture_tlb_config(bool fail,bool busy) {fixture_tlb_enabled=true;fixture_tlb_fail=fail;fixture_tlb_busy=busy;fixture_tlb_stage=fixture_tlb_flushes=0;fixture_tlb_low=fixture_tlb_high=fixture_tlb_command=0;fixture_tlb_ack=0x8000;}
+void fixture_tlb_set_ack(u32 value){fixture_tlb_ack=value;}
 void fixture_tlb_disable(void){assert(!fixture_fault_size_held);fixture_tlb_enabled=false;}
 unsigned fixture_tlb_flush_count(void){return fixture_tlb_flushes;}
 u32 fixture_tlb_target_low(void){return fixture_tlb_low;}
@@ -89,6 +105,7 @@ int nv_rs_pci_read32(struct nv_rs_pci *p,u64 offset,u32 *value)
 {
  fixture_register_calls++;
  if(p->removed)return -ENODEV;
+ if(offset==0x88004){*value=p->bus_master ? 4 : 0;return 0;}
  if(fixture_vram_enabled)return fixture_vram_read(offset,value);
  if(fixture_fault_size_enabled && offset==0x100e34) {
   if(!fixture_fault_size_held)return -EPERM;
@@ -102,7 +119,7 @@ int nv_rs_pci_read32(struct nv_rs_pci *p,u64 offset,u32 *value)
  }
  if(fixture_tlb_enabled && (offset==0x100c80 || offset==0x70000)) {
   if(!fixture_fault_size_held)return -EPERM;
-  if(offset==0x100c80){assert(fixture_tlb_stage==0 || fixture_tlb_stage==3);*value=fixture_tlb_stage==0?0x10000:0x8000;}
+  if(offset==0x100c80){assert(fixture_tlb_stage==0 || fixture_tlb_stage==3);*value=fixture_tlb_stage==0?0x10000:fixture_tlb_ack;}
   else {assert(fixture_tlb_flushes>0);*value=fixture_tlb_busy?3:0;}
   return 0;
  }

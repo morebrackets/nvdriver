@@ -297,6 +297,11 @@ int nv_rs_ga10x_pci_info(struct nv_rs_pci *pci, struct nv_rs_ga10x_pci_info *out
         if ((pci_resource_flags(pdev, i) & IORESOURCE_IO) && (cmd & PCI_COMMAND_IO))
             out->io_bars |= 1u << i;
     }
+    /* bar[1] and bar[3] are GPU BAR1 and BAR3, wherever a 64-bit BAR0 puts them. */
+    out->bar[1] = pci_resource_start(pdev, nv_rs_pci_bar_index(pdev, 1));
+    out->bar_len[1] = pci_resource_len(pdev, nv_rs_pci_bar_index(pdev, 1));
+    out->bar[3] = pci_resource_start(pdev, nv_rs_pci_bar_index(pdev, 2));
+    out->bar_len[3] = pci_resource_len(pdev, nv_rs_pci_bar_index(pdev, 2));
     out->vendor = pdev->vendor;
     out->device = pdev->device;
     out->subsystem_vendor = pdev->subsystem_vendor;

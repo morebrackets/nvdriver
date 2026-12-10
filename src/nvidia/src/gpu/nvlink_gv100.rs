@@ -1222,11 +1222,12 @@ pub const fn gv100_ce_pmc_enable_bit_for_runlist(runlist: u32) -> u32 {
 }
 
 /// Returns `true` when `NV_CE_PCE2LCE_CONFIG(0..8)` and `NV_CE_GRCE_CONFIG(0..1)` already
-/// hold `entry` and none of the register reads return the `u32::MAX` bus-loss sentinel.
+/// hold `entry` and none of the register reads return `u32::MAX` or a PRI error (`0xbadxxxxx`).
 pub fn gv100_pce2lce_matches<R: RegisterIo>(regs: &mut R, entry: &Gv100PceLceTopoEntry) -> bool {
+    let valid_word = |raw: u32| raw != u32::MAX && (raw >> 20) != 0xbad;
     let pce_ok = entry.pce2lce.iter().enumerate().all(|(pce, &lce)| {
         let raw = rd(regs, CE_PCE2LCE_CONFIG_BASE + (pce as u32) * 4);
-        raw != u32::MAX && (raw & 0xf) == (lce & 0xf)
+        valid_word(raw) && (raw & 0xf) == (lce & 0xf)
     });
     if !pce_ok {
         return false;
@@ -1234,8 +1235,8 @@ pub fn gv100_pce2lce_matches<R: RegisterIo>(regs: &mut R, entry: &Gv100PceLceTop
     let grce_mask = CE_GRCE_SHARED | 0xf;
     let g0 = rd(regs, CE_GRCE_CONFIG_0);
     let g1 = rd(regs, CE_GRCE_CONFIG_1);
-    g0 != u32::MAX
-        && g1 != u32::MAX
+    valid_word(g0)
+        && valid_word(g1)
         && (g0 & grce_mask) == (entry.grce_config[0] & grce_mask)
         && (g1 & grce_mask) == (entry.grce_config[1] & grce_mask)
 }

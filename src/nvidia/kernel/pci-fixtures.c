@@ -233,6 +233,39 @@ int main(void){
  nv_rs_pci_put(lease);
  clean(&p);
 
+ /* The DMA owner blocks unload from activation through drain or disconnect. */
+ for (unsigned int recover = 0; recover < 2; recover++) {
+     p=initial();p.pcie=true;
+     CHECK(!nv_rs_pci_open(&p,&lease));
+     CHECK(fixture_pci_module_refs==0);
+     fixture_pci_module_going=true;
+     CHECK(nv_rs_pci_bus_master(lease,true)==-ENODEV&&!p.master);
+     fixture_pci_module_going=false;
+     CHECK(!nv_rs_pci_bus_master(lease,true)&&p.master);
+     CHECK(fixture_pci_module_refs==1);
+     p.command_read_error=-EIO;
+     CHECK(nv_rs_pci_bus_master(lease,true)==-EIO&&fixture_pci_module_refs==1);
+     nv_rs_pci_retain_removed_dma(lease);
+     nv_rs_pci_mark_removed(lease);
+     p.driver=NULL;
+     CHECK(nv_rs_pci_drain_removed_dma(lease)==-EIO);
+     nv_rs_pci_put(lease);
+     CHECK(p.region==1&&p.references==2&&p.mappings==1&&fixture_pci_module_refs==1);
+     if (recover) {
+         p.command_read_error=0;
+         CHECK(!nv_rs_pci_drain_removed_dma(lease));
+     } else {
+         CHECK(nv_rs_pci_drain_removed_dma(lease)==-EIO);
+         CHECK(p.region==1&&p.mappings==1);
+         p.disconnected=true;
+         CHECK(!nv_rs_pci_drain_removed_dma(lease));
+     }
+     CHECK(fixture_pci_module_refs==1);
+     nv_rs_pci_put(lease);
+     clean(&p);
+     CHECK(fixture_pci_module_refs==0);
+ }
+
  /* A permanent config error must keep the pin and mappings until disconnect. */
  p=initial();p.pcie=true;p.command_read_error=-EIO;
  CHECK(!nv_rs_pci_open(&p,&lease));

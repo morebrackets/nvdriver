@@ -7,6 +7,7 @@
 //! are `#[inline(never)]` so kernel stack usage stays <= 1,024 bytes, and buffer clears
 //! use `core::hint::black_box(0)` so LLVM emits zero `memset`/`memcpy` calls.
 use crate::le::idx::{put_u32, u32 as get_u32};
+use crate::rmapi::ctrl_common::{zero_and_return, zero_slice};
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
 
@@ -478,22 +479,6 @@ pub const CMD_INTERNAL_0B_0B03: u32 = 0x2080_0b03;
 pub const CMD_INTERNAL_0B_0B04: u32 = 0x2080_0b04;
 /// `_nv058202rm` (16352 B): GV100 REA-verified [T2_INTERNAL_0x80] (`st0=0x56`, `stA=0x56`).
 pub const CMD_INTERNAL_0B_0B05: u32 = 0x2080_0b05;
-
-#[inline(never)]
-fn zero_slice(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        *b = core::hint::black_box(0);
-    }
-}
-
-#[inline(never)]
-fn zero_and_return(params: &mut [u8], len: usize, ret: NvStatus) -> NvStatus {
-    if params.len() < len {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    zero_slice(&mut params[..len]);
-    ret
-}
 
 /// `0x00802007` (`_nv022235rm`): `params[0] == 0` -> `INVALID_REQUEST` (`0x3f`),
 /// else `INVALID_STATE` (`0x40`) on GV100.

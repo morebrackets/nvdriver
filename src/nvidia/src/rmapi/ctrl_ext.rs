@@ -6,6 +6,7 @@
 //! `#[inline(never)]` so kernel stack usage stays well below the 1,024-byte limit, and
 //! buffer clears use `core::hint::black_box(0)` so LLVM emits zero `memset`/`memcpy` calls.
 use crate::le::idx::{put_u16, put_u32, put_u64, u16 as get_u16, u32 as get_u32};
+use crate::rmapi::ctrl_common::{zero_and_return, zero_slice};
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
 
@@ -233,13 +234,6 @@ pub const CMD_MISC_GET_STATS_E805: u32 = 0x2080_e805;
 // ---------------------------------------------------------------------------
 // Low-level helpers (no memcpy/memset/SIMD)
 // ---------------------------------------------------------------------------
-#[inline(never)]
-fn zero_slice(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        *b = core::hint::black_box(0);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Individual `#[inline(never)]` handlers
 // ---------------------------------------------------------------------------
@@ -412,16 +406,6 @@ pub fn perf_get_info_a034(params: &mut [u8]) -> NvStatus {
     zero_slice(&mut params[0..6]);
     zero_slice(&mut params[8..20]);
     status::OK
-}
-
-/// Helper: zero exact prefix `len` bytes and return `ret`.
-#[inline(never)]
-fn zero_and_return(params: &mut [u8], len: usize, ret: NvStatus) -> NvStatus {
-    if params.len() < len {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    zero_slice(&mut params[..len]);
-    ret
 }
 
 // ---------------------------------------------------------------------------

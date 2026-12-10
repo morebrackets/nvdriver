@@ -16,11 +16,14 @@
 //!   (chipset.c) and cleared only for Tegra SoCs), and GPUGART (bit 2) when `dmaInitGart_GM107` then gave
 //!   `DMA_GPU_GART_CAPS_SNOOP`: 5 on a PCIe host;
 //! * `NONCOHERENT_DMA_FLAGS` (0xc): CTXDMA and GPUGART unconditionally (`BIF_DMA_CAPS_NOSNOOP_CTXDMA`,
-//!   `DMA_GPU_GART_CAPS_NOSNOOP`): 5.
+//!   `DMA_GPU_GART_CAPS_NOSNOOP`): 5;
+//! * `GPU_GART_SIZE` and `GPU_GART_SIZE_HI` (0xd and 0x32): the GMMU virtual address space in MiB, low word first.
 //!
 //! `NV2080_CTRL_CMD_GPU_GET_INFO_V2` (subdevice_ctrl_gpu_kernel.c `getGpuInfos`): `DMABUF_CAPABILITY` (0x3d) is YES
 //! when `osDmabufIsSupported()` (`CONFIG_DMA_SHARED_BUFFER`; nvidia_rs always builds its dma-buf exporter, so the
 //! kernel has it) and the CPU is not ppc64le.
+
+use super::chip_arch::{ArchFamily, MmuFormat};
 
 /// The registers the CPU-RM reads from PCI config space for the link-capability indices.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -37,6 +40,8 @@ pub const BUS_INFO_INDEX_PCIE_UPSTREAM_LINK_CAPS: u32 = 0x05;
 pub const BUS_INFO_INDEX_PCIE_DOWNSTREAM_LINK_CAPS: u32 = 0x06;
 pub const BUS_INFO_INDEX_COHERENT_DMA_FLAGS: u32 = 0x0b;
 pub const BUS_INFO_INDEX_NONCOHERENT_DMA_FLAGS: u32 = 0x0c;
+pub const BUS_INFO_INDEX_GPU_GART_SIZE: u32 = 0x0d;
+pub const BUS_INFO_INDEX_GPU_GART_SIZE_HI: u32 = 0x32;
 pub const BUS_INFO_INDEX_PCIE_BOARD_LINK_CAPS: u32 = 0x16;
 pub const GPU_INFO_INDEX_DMABUF_CAPABILITY: u32 = 0x3d;
 
@@ -72,6 +77,23 @@ pub const fn bus_info(index: u32, caps: LinkCaps) -> Option<u32> {
     }
 }
 
+/// `_nv029319rm` shifts the maximum GMMU VA size in bytes right by 20 or 52 for
+/// these entries. The bus aperture and installed memory sizes are independent of it.
+pub const fn bus_gart_info(index: u32, family: Option<ArchFamily>) -> Option<u32> {
+    let Some(family) = family else { return None };
+    let bits = match family.mmu_format() {
+        MmuFormat::Ver1 => 40,
+        MmuFormat::Ver2 => 49,
+        MmuFormat::Ver3 => 57,
+    };
+    let mib = 1u64 << (bits - 20);
+    match index {
+        BUS_INFO_INDEX_GPU_GART_SIZE => Some(mib as u32),
+        BUS_INFO_INDEX_GPU_GART_SIZE_HI => Some((mib >> 32) as u32),
+        _ => None,
+    }
+}
+
 /// The CPU-RM's own answer for a GPU-info index; `None` for one whose answer is GSP-RM's.
 pub const fn gpu_info(index: u32) -> Option<u32> {
     match index {
@@ -92,6 +114,7 @@ pub fn patch_bus_info_list(
     list: &mut [u8],
     at: usize,
     count: usize,
+    family: Option<ArchFamily>,
     mut caps: impl FnMut() -> LinkCaps,
 ) {
     let mut read: Option<LinkCaps> = None;
@@ -111,7 +134,7 @@ pub fn patch_bus_info_list(
         } else {
             LinkCaps::default()
         };
-        if let Some(v) = bus_info(index, c) {
+        if let Some(v) = bus_info(index, c).or_else(|| bus_gart_info(index, family)) {
             put(entry, v);
         }
     }

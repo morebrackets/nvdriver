@@ -3132,7 +3132,10 @@ impl DisplayEngineState {
                 Some(NV_OK)
             }
             ctrl::NV0073_CTRL_CMD_SYSTEM_GET_ACTIVE => {
-                if params.len() < 16 {
+                let min_len =
+                    crate::rmapi::abi::system_get_active_param_size(crate::rmapi::abi::current())
+                        as usize;
+                if params.len() < min_len {
                     return Some(NV_ERR_INVALID_ARGUMENT);
                 }
                 // No production caller applies modesets to this model in the
@@ -3146,6 +3149,10 @@ impl DisplayEngineState {
                     return None;
                 }
                 wr_u32(params, 0x0c, self.active_display_mask);
+                if params.len() >= 20 {
+                    // R620 appended `staleSorIndex` (+0x10, ctrl0073system.h:669).
+                    wr_u32(params, 0x10, 0);
+                }
                 Some(NV_OK)
             }
             ctrl::NV0073_CTRL_CMD_SYSTEM_GET_HEAD_ROUTING_MAP => {
@@ -5377,6 +5384,38 @@ mod tests {
             Some(NV_OK)
         );
         assert_eq!(u32::from_le_bytes(p[12..16].try_into().unwrap()), 0x04);
+
+        // R620 20-byte struct: under R580 clears trailing `staleSorIndex`; under GMC rejects 16 B
+        // and serves 20 B cleanly.
+        let mut p20 = [0xffu8; 20];
+        assert_eq!(
+            routed.handle_nv0073_ctrl(ctrl::NV0073_CTRL_CMD_SYSTEM_GET_ACTIVE, &mut p20, &mut irqs),
+            Some(NV_OK)
+        );
+        assert_eq!(u32::from_le_bytes(p20[12..16].try_into().unwrap()), 0x04);
+        assert_eq!(u32::from_le_bytes(p20[16..20].try_into().unwrap()), 0);
+
+        crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::Gmc));
+        let mut p16_gmc = [0u8; 16];
+        let mut p20_gmc = [0xffu8; 20];
+        let r16 = routed.handle_nv0073_ctrl(
+            ctrl::NV0073_CTRL_CMD_SYSTEM_GET_ACTIVE,
+            &mut p16_gmc,
+            &mut irqs,
+        );
+        let r20 = routed.handle_nv0073_ctrl(
+            ctrl::NV0073_CTRL_CMD_SYSTEM_GET_ACTIVE,
+            &mut p20_gmc,
+            &mut irqs,
+        );
+        crate::rmapi::abi::set_thread_override(None);
+        assert_eq!(r16, Some(NV_ERR_INVALID_ARGUMENT));
+        assert_eq!(r20, Some(NV_OK));
+        assert_eq!(
+            u32::from_le_bytes(p20_gmc[12..16].try_into().unwrap()),
+            0x04
+        );
+        assert_eq!(u32::from_le_bytes(p20_gmc[16..20].try_into().unwrap()), 0);
     }
 
     #[test]

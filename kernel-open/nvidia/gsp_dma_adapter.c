@@ -79,13 +79,30 @@ void nv_rs_gsp_radix3_free(void *handle)
 	kfree(r);
 }
 
+/*
+ * Drop the PCI lease of a radix3 image whose device can no longer be reset or
+ * waited for. The pages, their DMA mappings and the table pages stay: firmware
+ * may still read them, so this is a deliberate leak, like
+ * nv_rs_dma_context_abandon_pci(). The caller verifies PCIe DMA quiescence
+ * before calling; a handle that already lost its lease is left alone.
+ */
+void nv_rs_gsp_radix3_abandon_pci(void *handle)
+{
+	struct nv_rs_gsp_radix3 *r = handle;
+
+	if (!r)
+		return;
+	if (r->pci) {
+		nv_rs_pci_put(r->pci);
+		r->pci = NULL;
+	}
+}
+
 int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,
 			   size_t fw_len, u64 *out_lvl0_dma, void **out_handle)
 {
 	struct nv_rs_gsp_radix3 *r;
 	size_t num_gsp_pages, num_host_pages, last, num_lvl1, num_lvl2, i;
-	size_t last_off, last_hp, last_page_off;
-	u64 last_gsp_dma;
 
 	BUILD_BUG_ON(PAGE_SIZE < NV_GSP_PAGE_SIZE ||
 		     (PAGE_SIZE & (NV_GSP_PAGE_SIZE - 1)));
@@ -210,12 +227,6 @@ int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,
 		((u64 *)r->lvl0_cpu)[i] = (u64)r->lvl1_dmas[i];
 
 	dma_wmb();
-	last_off = (num_gsp_pages - 1) << NV_GSP_PAGE_SHIFT;
-	last_hp = last_off >> PAGE_SHIFT;
-	last_page_off = last_off & (PAGE_SIZE - 1);
-	last_gsp_dma = (u64)r->data_dmas[last_hp] + (u64)last_page_off;
-	nv_rs_gsp_log(pci, 125, (u32)((u64)r->data_dmas[0] >> 32), (u32)r->data_dmas[0]);
-	nv_rs_gsp_log(pci, 126, (u32)(last_gsp_dma >> 32), (u32)last_gsp_dma);
 	*out_lvl0_dma = (u64)r->lvl0_dma;
 	*out_handle = r;
 	return 0;
@@ -392,8 +403,8 @@ int nv_rs_gsp_pci_info(struct nv_rs_pci *pci, struct nv_rs_gsp_pci_info *out)
 
 	memset(out, 0, sizeof(*out));
 	out->bar0_phys = pci_resource_start(pdev, 0);
-	out->bar1_phys = pci_resource_start(pdev, 1);
-	out->bar2_phys = pci_resource_start(pdev, 3);
+	out->bar1_phys = pci_resource_start(pdev, nv_rs_pci_bar_index(pdev, 1));
+	out->bar2_phys = pci_resource_start(pdev, nv_rs_pci_bar_index(pdev, 2));
 	out->max_user_va = TASK_SIZE_MAX;
 	out->host_page_size = PAGE_SIZE;
 	out->domain = pdev->bus ? (u32)pci_domain_nr(pdev->bus) : 0;

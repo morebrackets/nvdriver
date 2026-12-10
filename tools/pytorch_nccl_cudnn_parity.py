@@ -140,6 +140,7 @@ def run_single_gpu_suite(device_idx: int = 0) -> dict:
     graph.replay()
     torch.cuda.synchronize(dev)
     graph_digest = tensor_digest(g_out)
+    graph_matches_eager = torch.allclose(g_out, torch.relu(g_in @ g_w), rtol=1e-4, atol=1e-5)
 
     return {
         "fp32_gemm_digest": tensor_digest(c32),
@@ -149,6 +150,7 @@ def run_single_gpu_suite(device_idx: int = 0) -> dict:
         "transformer_losses": losses,
         "transformer_weight_digest": transformer_weight_digest,
         "cuda_graph_digest": graph_digest,
+        "cuda_graph_matches_eager": graph_matches_eager,
     }
 
 
@@ -289,7 +291,7 @@ def main() -> int:
         }
 
     out = {
-        "passed": True if (nccl_results is None or nccl_results["all_synced"]) else False,
+        "passed": single["cuda_graph_matches_eager"] and (nccl_results is None or nccl_results["all_synced"]),
         "torch_version": torch.__version__,
         "cuda_version": torch.version.cuda,
         "cudnn_version": torch.backends.cudnn.version(),

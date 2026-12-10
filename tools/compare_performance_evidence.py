@@ -8,6 +8,7 @@ not the authenticity of hardware observations or correctness attestations.
 import argparse
 import hashlib
 import json
+from evidence_json import loads as load_evidence
 import math
 from pathlib import Path
 import statistics
@@ -203,7 +204,7 @@ def main():
     parser.add_argument("--artifact-dir", type=Path, help="verify each capture's artifact_path and SHA256 under this directory")
     args = parser.parse_args()
     try:
-        manifest = json.loads(args.manifest.read_text())
+        manifest = load_evidence(args.manifest.read_text())
         result = compare(manifest)
         if args.artifact_dir is not None:
             result["verified_artifact_count"] = verify_artifacts(manifest, args.artifact_dir)

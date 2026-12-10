@@ -28,6 +28,7 @@
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 #include "dmabuf_p2p.h"
+#include "pci_adapter.h"
 
 #if defined(NV_RS_HAVE_MODULE_IMPORT_NS_STR) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
 MODULE_IMPORT_NS("DMA_BUF");
@@ -912,8 +913,8 @@ struct dma_buf *nv_rs_dmabuf_export_bar1(struct pci_dev *pdev,
     if (!pdev || size == 0 || (size & (PAGE_SIZE - 1)) || (bar1_offset & (PAGE_SIZE - 1)))
         return ERR_PTR(-EINVAL);
 
-    bar1_start = pci_resource_start(pdev, 1);
-    bar1_len = pci_resource_len(pdev, 1);
+    bar1_start = pci_resource_start(pdev, nv_rs_pci_bar_index(pdev, 1));
+    bar1_len = pci_resource_len(pdev, nv_rs_pci_bar_index(pdev, 1));
     if (!bar1_start || bar1_offset >= (u64)bar1_len || size > (u64)bar1_len - bar1_offset)
         return ERR_PTR(-ERANGE);
 
@@ -957,8 +958,8 @@ int nv_rs_p2p_get_pages(struct pci_dev *pdev,
         (length & (NV_RS_P2P_PAGE_SIZE_64KB - 1)))
         return -EINVAL;
 
-    bar1_start = pci_resource_start(pdev, 1);
-    bar1_len = pci_resource_len(pdev, 1);
+    bar1_start = pci_resource_start(pdev, nv_rs_pci_bar_index(pdev, 1));
+    bar1_len = pci_resource_len(pdev, nv_rs_pci_bar_index(pdev, 1));
     if (!bar1_start || bar1_offset >= (u64)bar1_len || length > (u64)bar1_len - bar1_offset)
         return -ERANGE;
 

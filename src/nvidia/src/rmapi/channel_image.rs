@@ -118,17 +118,18 @@ pub fn dummy_words(address: u64) -> PdbWords {
 /// directory of a valid subcontext, 1 / 1 for an invalid one), each followed by a flush
 /// (one `kgmmuInstBlkInit` per subcontext); then the valid mask, low word then high word. `space_of` gives the directory words of a valid subcontext.
 pub fn subcontext_words(
-    space_of: &dyn Fn(u32) -> Option<PdbWords>,
+    space_of: &mut dyn FnMut(u32) -> Result<Option<PdbWords>, NvStatus>,
     sink: &mut dyn FnMut(Op) -> NvStatus,
 ) -> NvStatus {
     let mut valid = 0u64;
     for veid in 0..MAX_SUBCONTEXTS {
         let (lo, hi) = match space_of(veid) {
-            Some(words) => {
+            Ok(Some(words)) => {
                 valid |= 1 << veid;
                 (words.lo, words.hi)
             }
-            None => SC_INVALID,
+            Ok(None) => SC_INVALID,
+            Err(status) => return status,
         };
         let offset = RAMIN_SC_PAGE_DIR_BASE + 16 * veid;
         let result = sink(Op::Write(&[(offset + 4, hi), (offset, lo)]));

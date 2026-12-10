@@ -867,8 +867,7 @@ static int check_crtc_crc32_errno(int fd, uint32_t crtc_id, int expected_errno)
 
 static int check_crtc_crc32(int fd, struct smoke_result *r)
 {
-	struct drm_nvidia_get_crtc_crc32_params v1;
-	struct drm_nvidia_get_crtc_crc32_v2_params v2;
+	struct drm_mode_crtc crtc = { .crtc_id = r->first_crtc_id };
 
 	if (r->first_crtc_id == 0)
 		return 0;
@@ -880,24 +879,12 @@ static int check_crtc_crc32(int fd, struct smoke_result *r)
 		       check_crtc_crc32_errno(fd, 0, ENOENT);
 	}
 
-	memset(&v1, 0, sizeof(v1));
-	v1.crtc_id = r->first_crtc_id;
-	/* In the unsupported-operation path, v2 reports supported=0. */
-	if (ioctl(fd, DRM_IOCTL_NVIDIA_GET_CRTC_CRC32, &v1) == 0 || errno != EOPNOTSUPP)
+	/* Before modeset, stock NVKMS rejects CRC queries on inactive heads. */
+	if (!check_crtc_crc32_errno(fd, r->first_crtc_id, ENODEV))
 		return 0;
 
-	memset(&v2, 0, sizeof(v2));
-	v2.crtc_id = r->first_crtc_id;
-	/* Pre-fill nonzero sentinels to prove the ioctl actively writes supported=0. */
-	v2.crc32.compositorCrc32.supported = 1;
-	v2.crc32.rasterGeneratorCrc32.supported = 1;
-	v2.crc32.outputCrc32.supported = 1;
-	if (ioctl(fd, DRM_IOCTL_NVIDIA_GET_CRTC_CRC32_V2, &v2) != 0)
-		return 0;
-
-	return (v2.crc32.compositorCrc32.supported == 0 &&
-		v2.crc32.rasterGeneratorCrc32.supported == 0 &&
-		v2.crc32.outputCrc32.supported == 0);
+	/* ENODEV alone does not distinguish an inactive head from a lost device. */
+	return ioctl(fd, DRM_IOCTL_MODE_GETCRTC, &crtc) == 0 && !crtc.mode_valid;
 }
 
 static int check_unique_id(int fd, const char *drm_path, struct smoke_result *r)
@@ -1406,6 +1393,36 @@ static int nvkms_call(int ms_fd, uint32_t cmd, void *buf, uint32_t sz)
 	return ioctl(ms_fd, NVKMS_IOCTL_IOWR, &req);
 }
 
+/* Physical GPUs: the first connector is often an unconnected DP/eDP, unlike the always-connected virtual DP of a
+ * headless device. Returns the first connector handle whose dpy reports connected, or 0. */
+static uint32_t nvkms_first_connected_conn(int ms_fd, uint32_t dev_h, uint32_t disp_h, uint32_t nconns)
+{
+	uint8_t sbuf[44], *dbuf = calloc(1, 37160);
+	uint32_t h, found = 0;
+
+	if (!dbuf)
+		return 0;
+	for (h = 1; h <= nconns && !found; h++) {
+		uint32_t dpy = 0;
+
+		memset(sbuf, 0, sizeof(sbuf));
+		memcpy(sbuf + 0, &dev_h, 4);
+		memcpy(sbuf + 4, &disp_h, 4);
+		memcpy(sbuf + 8, &h, 4);
+		if (nvkms_call(ms_fd, 3, sbuf, sizeof(sbuf)) != 0)
+			continue;
+		memcpy(&dpy, sbuf + 12, 4);
+		memset(dbuf, 0, 37160);
+		memcpy(dbuf + 0, &dev_h, 4);
+		memcpy(dbuf + 4, &disp_h, 4);
+		memcpy(dbuf + 8, &dpy, 4);
+		if (nvkms_call(ms_fd, 6, dbuf, 37160) == 0 && dbuf[0x818 + 0x084] == 1)
+			found = h;
+	}
+	free(dbuf);
+	return found;
+}
+
 static int check_modeset_ioctl(const char *override_path, int drm_fd,
 			       struct smoke_result *r)
 {
@@ -1497,6 +1514,12 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		memcpy(&conn_h, buf + 28, 4);
 		if (valid_dpys == 0 || nconns < 1 || conn_h == 0)
 			MS_FAIL(7);
+		if (r->gpu_id != 0) {
+			uint32_t c = nvkms_first_connected_conn(ms_fd, dev_h, disp_h, nconns);
+
+			if (c)
+				conn_h = c;
+		}
 
 		memset(sbuf, 0, sizeof(sbuf));
 		memcpy(sbuf + 0, &dev_h, 4);
@@ -1513,8 +1536,9 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 			/* Stock 580: virtual DP is NVKMS_CONNECTOR_TYPE_DP (0) and
 			 * NVKMS_CONNECTOR_SIGNAL_FORMAT_DP (3), isDP=1, isLvds=0. */
 			if (rep_dpy == 0 || (valid_dpys & rep_dpy) != rep_dpy ||
-			    sbuf[12 + 4] != 1 || sbuf[12 + 5] != 0 ||
-			    ctype != 0u || sigfmt != 3u)
+			    (r->gpu_id == 0 &&
+			     (sbuf[12 + 4] != 1 || sbuf[12 + 5] != 0 ||
+			      ctype != 0u || sigfmt != 3u)))
 				MS_FAIL(9);
 		}
 		dpy_id = rep_dpy;
@@ -1587,7 +1611,8 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 			MS_FAIL(16);
 		memcpy(&hv0, mbuf + 0xd0 + 8 + 12, 2);
 		memcpy(&vv0, mbuf + 0xd0 + 8 + 22, 2);
-		if (mbuf[0xd0 + 0] != 0 || mbuf[0xd0 + 1] != 1 || hv0 != 1920 || vv0 != 1080)
+		if (mbuf[0xd0 + 0] != 0 || mbuf[0xd0 + 1] != 1 ||
+		    (r->gpu_id == 0 ? (hv0 != 1920 || vv0 != 1080) : (hv0 == 0 || vv0 == 0))) /* real panel: its own mode 0 */
 			MS_FAIL(17);
 
 		/* Verify a second distinct index (1) and end-of-list (99). */
@@ -1864,7 +1889,7 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		if (nvkms_call(ms_fd, 23, gbuf, sizeof(gbuf)) != 0)
 			MS_FAIL(47);
 		memcpy(&got_v, gbuf + 16, 8);
-		if (got_v != 0)
+		if (r->gpu_id == 0 && got_v != 0) /* a real connector may report a live value */
 			MS_FAIL(48);
 
 		memset(vbuf, 0, sizeof(vbuf));
@@ -1898,7 +1923,7 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 			if (nvkms_call(ms_fd, 23, gbuf, sizeof(gbuf)) != 0)
 				MS_FAIL(47);
 			memcpy(&got_v, gbuf + 16, 8);
-			if (got_v != 2)
+			if (r->gpu_id == 0 && got_v != 2) /* HDMI reports TMDS, not DP */
 				MS_FAIL(48);
 		}
 

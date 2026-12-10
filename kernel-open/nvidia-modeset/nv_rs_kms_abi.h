@@ -30,6 +30,9 @@ struct nv_rs_nvkms_ioctl_params {
 	_IOWR(NV_RS_NVKMS_IOCTL_MAGIC, NV_RS_NVKMS_IOCTL_CMD, \
 	      struct nv_rs_nvkms_ioctl_params)
 
+/* Bitmask for nv_rs_kms_gpu_caps::rm_abi_flags. */
+#define NV_RS_KMS_ABI_FLAG_GMC  (1U << 0)
+
 /* Must match Rust #[repr(C)] NvRsKmsGpuCaps in src/nvidia/kernel/modeset_ffi.rs. */
 struct nv_rs_kms_gpu_caps {
 	u32 gpu_id;
@@ -49,7 +52,7 @@ struct nv_rs_kms_gpu_caps {
 	u32 window_channel_class;
 	u32 window_imm_channel_class;
 	u32 cursor_channel_class;
-	u32 reserved;
+	u32 rm_abi_flags;
 	u64 bar0_phys;
 	u64 bar0_size;
 	u64 bar1_phys;

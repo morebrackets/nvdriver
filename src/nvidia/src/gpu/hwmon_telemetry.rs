@@ -61,6 +61,15 @@ pub const UTIL_DOMAIN_FB: u32 = 0x0000_0010;
 pub const CMD_PERF_GET_CURRENT_PSTATE: u32 = 0x2080_2068;
 pub const LEN_PERF_GET_CURRENT_PSTATE: usize = 4;
 
+/// `NV2080_CTRL_CMD_VOLT_RAILS_GET_INFO` (2188 B).
+pub const CMD_VOLT_RAILS_GET_INFO: u32 = 0x2080_b201;
+pub const LEN_VOLT_RAILS_GET_INFO: usize = 2188;
+
+/// `NV2080_CTRL_CMD_VOLT_RAILS_GET_STATUS` (3232 B).
+pub const CMD_VOLT_RAILS_GET_STATUS: u32 = 0x2080_b202;
+pub const LEN_VOLT_RAILS_GET_STATUS: usize = 3232;
+pub const VOLT_RAIL_DOMAIN_LOGIC: u8 = 1;
+
 /// `HwmonSample::valid_mask` bits.
 pub const VALID_TEMP: u32 = 1 << 0;
 pub const VALID_TEMP_MAX: u32 = 1 << 1;
@@ -398,8 +407,13 @@ pub fn encode_perf_util_v2_req(buf: &mut [u8]) -> bool {
 }
 
 /// Decodes `(gpu_util_pct, mem_util_pct)` from a `0x2080_a097` reply.
+///
+/// Both `GP100` stock 580.178.04 and `AD106M` GSP-RM 580.178.04 return a populated
+/// `samplingPeriodUs` (`+0x488`, e.g. `167_000` / `200_000`) with `bValid` (`+0x48c`) set
+/// to `0`, while `nvdriver`'s native handler sets `+0x48c = 1`. Reject only when both
+/// trailing words are zero (untouched request buffer).
 pub fn decode_perf_util_v2(buf: &[u8]) -> (Option<u32>, Option<u32>) {
-    if rd32(buf, 0x48c).unwrap_or(0) == 0 {
+    if rd32(buf, 0x488).unwrap_or(0) == 0 && rd32(buf, 0x48c).unwrap_or(0) == 0 {
         return (None, None);
     }
     let Some(n) = rd32(buf, 0x00) else {
@@ -434,6 +448,61 @@ pub fn decode_current_pstate(buf: &[u8]) -> Option<u32> {
     (idx <= 15).then_some(idx)
 }
 
+/// Extracts `(rail_mask, primary_rail_idx)` from a `0x2080_b201` (`VOLT_RAILS_GET_INFO`) reply.
+///
+/// Prefers the first rail whose `voltDomain` (`+0x3f + idx * 0x44`) equals
+/// [`VOLT_RAIL_DOMAIN_LOGIC`], falling back to the lowest set bit in `railMask` (`+0x04`).
+pub fn parse_volt_rails_info(buf: &[u8]) -> Option<(u32, u8)> {
+    if buf.len() < LEN_VOLT_RAILS_GET_INFO {
+        return None;
+    }
+    let mask = rd32(buf, 0x04)?;
+    if mask == 0 {
+        return None;
+    }
+    for idx in 0..32usize {
+        if (mask & (1u32 << idx)) != 0 && buf[0x3f + idx * 0x44] == VOLT_RAIL_DOMAIN_LOGIC {
+            return Some((mask, idx as u8));
+        }
+    }
+    Some((mask, mask.trailing_zeros() as u8))
+}
+
+/// Encodes a `0x2080_b202` (`VOLT_RAILS_GET_STATUS`) request for `rail_mask`.
+pub fn encode_volt_rails_status_req(buf: &mut [u8], rail_mask: u32) -> bool {
+    if buf.len() < LEN_VOLT_RAILS_GET_STATUS || rail_mask == 0 {
+        return false;
+    }
+    wr32(buf, 0x00, 0xff);
+    wr32(buf, 0x04, rail_mask);
+    true
+}
+
+/// Decodes GPU core voltage in millivolts from a `0x2080_b202` reply.
+pub fn decode_volt_rails_status_mv(buf: &[u8], rail_idx: Option<u8>) -> Option<u32> {
+    if buf.len() < LEN_VOLT_RAILS_GET_STATUS {
+        return None;
+    }
+    let mask = rd32(buf, 0x04).unwrap_or(0);
+    let idx = match rail_idx {
+        Some(c) => {
+            if c < 32 && (mask == 0 || (mask & (1u32 << c)) != 0) {
+                c as usize
+            } else {
+                return None;
+            }
+        }
+        None if mask != 0 => mask.trailing_zeros() as usize,
+        None => return None,
+    };
+    let uv = rd32(buf, 0x24 + idx * 0x64)?;
+    if (100_000..=2_500_000).contains(&uv) {
+        Some(uv / 1000)
+    } else {
+        None
+    }
+}
+
 /// Zero-extra-RPC reply sniffer: extracts any hwmon telemetry from a successful GSP-RM
 /// `RM_CONTROL` reply already issued by an NVML/CUDA client.
 ///
@@ -445,6 +514,19 @@ pub fn mirror_control_reply(
     cmd: u32,
     params: &[u8],
     primary_therm_ch: Option<u8>,
+    out: &mut HwmonSample,
+) -> bool {
+    mirror_control_reply_with_volt(cmd, params, primary_therm_ch, None, out)
+}
+
+/// Variant of [`mirror_control_reply`] that also mirrors `0x2080_b202` (`VOLT_RAILS_GET_STATUS`)
+/// using the discovered primary logic voltage rail index.
+#[inline(never)]
+pub fn mirror_control_reply_with_volt(
+    cmd: u32,
+    params: &[u8],
+    primary_therm_ch: Option<u8>,
+    primary_volt_rail: Option<u8>,
     out: &mut HwmonSample,
 ) -> bool {
     match cmd {
@@ -508,6 +590,13 @@ pub fn mirror_control_reply(
                 return true;
             }
         }
+        CMD_VOLT_RAILS_GET_STATUS => {
+            if let Some(mv) = decode_volt_rails_status_mv(params, primary_volt_rail) {
+                out.volt_mv = mv;
+                out.valid_mask |= VALID_VOLT;
+                return true;
+            }
+        }
         _ => {}
     }
     false
@@ -550,6 +639,7 @@ pub struct HwmonDiscovery {
     pub pwr_mon_state: u8,
     pub pwr_pol_info_state: u8,
     pub pwr_pol_limit_state: u8,
+    pub volt_rail_state: u8,
     pub backoff: u8,
     pub skip_remaining: u8,
 }
@@ -563,6 +653,7 @@ impl HwmonDiscovery {
             || self.pwr_mon_state == PROBE_PENDING
             || self.pwr_pol_info_state == PROBE_PENDING
             || self.pwr_pol_limit_state == PROBE_PENDING
+            || self.volt_rail_state == PROBE_PENDING
     }
 
     /// Returns `true` if a poll cycle should attempt still-pending static discovery queries now.
@@ -785,9 +876,14 @@ mod tests {
         ));
         assert_eq!(s_invalid.valid_mask, 0);
 
-        // Non-zero validity word with 0% utilization must report Some(0).
+        // Non-zero validity word or samplingPeriodUs with 0% utilization must report Some(0).
         wr32(&mut util_invalid, 0x48c, 1);
         assert_eq!(decode_perf_util_v2(&util_invalid), (Some(0), Some(0)));
+        wr32(&mut util_invalid, 0x48c, 0);
+        wr32(&mut util_invalid, 0x488, 200_000);
+        wr32(&mut util_invalid, 8, 27);
+        wr32(&mut util_invalid, 24, 11);
+        assert_eq!(decode_perf_util_v2(&util_invalid), (Some(27), Some(11)));
 
         let mut ps = [0u8; LEN_PERF_GET_CURRENT_PSTATE];
         wr32(&mut ps, 0, 1 << 8); // P8
@@ -880,6 +976,7 @@ mod tests {
         d.pwr_mon_state = PROBE_READY;
         d.pwr_pol_info_state = PROBE_UNSUPPORTED;
         d.pwr_pol_limit_state = PROBE_UNSUPPORTED;
+        d.volt_rail_state = PROBE_READY;
         d.finish_probe(true);
         assert!(!d.has_pending());
         assert!(!d.should_probe());
@@ -932,5 +1029,36 @@ mod tests {
         assert_eq!(full.gpu_util_pct, 0);
         assert_eq!(full.mem_util_pct, 100);
         assert_eq!(full.valid_mask & VALID_VOLT, 0);
+    }
+
+    #[test]
+    fn volt_rails_info_status_and_mirror_roundtrip() {
+        let mut info = vec![0u8; LEN_VOLT_RAILS_GET_INFO];
+        wr32(&mut info, 0x00, 0xff);
+        wr32(&mut info, 0x04, 0b11);
+        info[0x3f + 0x44] = VOLT_RAIL_DOMAIN_LOGIC;
+        assert_eq!(parse_volt_rails_info(&info), Some((0b11, 1)));
+
+        let mut st = vec![0u8; LEN_VOLT_RAILS_GET_STATUS];
+        assert!(encode_volt_rails_status_req(&mut st, 0b11));
+        wr32(&mut st, 0x24 + 0x64, 670_000);
+        assert_eq!(decode_volt_rails_status_mv(&st, Some(1)), Some(670));
+
+        let mut sample = HwmonSample::default();
+        assert!(mirror_control_reply_with_volt(
+            CMD_VOLT_RAILS_GET_STATUS,
+            &st,
+            Some(0),
+            Some(1),
+            &mut sample,
+        ));
+        assert_eq!(sample.volt_mv, 670);
+        assert_ne!(sample.valid_mask & VALID_VOLT, 0);
+
+        // Out-of-range / zero voltage is rejected safely.
+        wr32(&mut st, 0x24 + 0x64, 0);
+        assert_eq!(decode_volt_rails_status_mv(&st, Some(1)), None);
+        wr32(&mut st, 0x24 + 0x64, 5_000_000);
+        assert_eq!(decode_volt_rails_status_mv(&st, Some(1)), None);
     }
 }

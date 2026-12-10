@@ -20,6 +20,7 @@
 #include <linux/miscdevice.h>
 #include <linux/version.h>
 #include <linux/firmware.h>
+#include <crypto/hash.h>
 #include "firmware_store.h"
 #include "pci_adapter.h"
 #include "gpu_owner.h"
@@ -56,6 +57,7 @@ struct nv_rs_gpu_owner {
     bool runtime_stopping;
     bool aer_recovering;
     struct mutex runtime_gr_reset_lock;
+    spinlock_t runtime_gr_reset_spin;
     atomic_t runtime_gr_reset_state; /* 0=idle, 1=pending, 2=in_flight, 3=preparing */
     int runtime_gr_reset_rc;
     bool runtime_hshub_req;
@@ -71,6 +73,73 @@ static bool hardware_inventory;
 module_param(hardware_inventory, bool, 0400);
 MODULE_PARM_DESC(hardware_inventory, "Log a read-only register inventory at first open");
 bool nv_rs_hardware_inventory(void) { return hardware_inventory; }
+/* Diagnostic capture only: do not change firmware admission or startup on
+ * missing crypto support, allocation failure, or digest failure. */
+static bool firmware_provenance;
+module_param(firmware_provenance, bool, 0400);
+MODULE_PARM_DESC(firmware_provenance, "Record staged firmware SHA-256 and observed startup facts (default: 0)");
+static atomic64_t provenance_attempt = ATOMIC64_INIT(0);
+
+u64 nv_rs_provenance_begin(struct nv_rs_pci *pci, u64 generation);
+u64 nv_rs_provenance_begin(struct nv_rs_pci *pci, u64 generation)
+{
+    u64 attempt;
+    if (!firmware_provenance || !pci)
+        return 0;
+    attempt = (u64)atomic64_inc_return(&provenance_attempt);
+    if (!attempt)
+        return 0;
+    dev_info(nv_rs_pci_device(pci),
+             "provenance v1 begin attempt=%llu generation=%llu\n",
+             (unsigned long long)attempt, (unsigned long long)generation);
+    return attempt;
+}
+
+/* The caller holds the original loader handle and invokes this only after
+ * successful staging. This hashes the requested container, not transformed
+ * DMA contents, and does not assert signature or physical qualification. */
+void nv_rs_provenance_staged(struct nv_rs_pci *pci, u64 attempt, u32 role,
+                            const void *handle, const u8 *version, u32 version_len);
+void nv_rs_provenance_staged(struct nv_rs_pci *pci, u64 attempt, u32 role,
+                            const void *handle, const u8 *version, u32 version_len)
+{
+    const struct firmware *fw = handle;
+    u8 digest[32];
+    int error = -EOPNOTSUPP;
+    if (!attempt || !pci || !fw || !version || !version_len || version_len > 32 ||
+        role > 1 || !fw->data || !fw->size)
+        return;
+#if IS_REACHABLE(CONFIG_CRYPTO_HASH)
+    if (fw->size <= UINT_MAX) {
+        struct crypto_shash *tfm = crypto_alloc_shash("sha256", 0, 0);
+        if (IS_ERR(tfm)) {
+            error = PTR_ERR(tfm);
+        } else {
+            struct shash_desc *desc = kmalloc(sizeof(*desc) + crypto_shash_descsize(tfm), GFP_KERNEL);
+            if (!desc) {
+                error = -ENOMEM;
+            } else {
+                desc->tfm = tfm;
+                error = crypto_shash_digest(desc, fw->data, (unsigned int)fw->size, digest);
+                kfree(desc);
+            }
+            crypto_free_shash(tfm);
+        }
+    } else {
+        error = -EOVERFLOW;
+    }
+#endif
+    if (error) {
+        dev_info(nv_rs_pci_device(pci),
+                 "provenance v1 staged attempt=%llu role=%u version=%.*s size=%zu digest_error=%d\n",
+                 (unsigned long long)attempt, role, (int)version_len, version, fw->size, error);
+    } else {
+        dev_info(nv_rs_pci_device(pci),
+                 "provenance v1 staged attempt=%llu role=%u version=%.*s size=%zu sha256=%*phN\n",
+                 (unsigned long long)attempt, role, (int)version_len, version, fw->size, 32, digest);
+    }
+}
+
 static bool open_trace;
 module_param(open_trace, bool, 0644);
 MODULE_PARM_DESC(open_trace, "Print first-open/remove path trace lines for bring-up diagnostics (default: 0)");
@@ -865,14 +934,29 @@ int nv_rs_runtime_request_hshub_update(struct nv_rs_pci *pci, u32 cfg0, u32 cfg1
     return owner->runtime_hshub_rc;
 }
 
+bool nv_rs_runtime_gr_reset_in_flight(struct nv_rs_pci *pci)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+    if (!owner)
+        return false;
+    return atomic_read_acquire(&owner->runtime_gr_reset_state) != 0;
+}
+
 void nv_rs_runtime_gr_reset_complete(struct nv_rs_pci *pci, int rc)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
     if (!owner)
         return;
+    /* Serialize rc publication, completion wakeup, and slot-idle transition
+     * under runtime_gr_reset_spin so a subsequent requester cannot reinit the
+     * completion before this signal finishes, without ever taking the
+     * requester's sleeping mutex. */
+    spin_lock(&owner->runtime_gr_reset_spin);
     owner->runtime_gr_reset_rc = rc;
     atomic_set_release(&owner->runtime_gr_reset_state, 0);
     complete(&owner->runtime_gr_reset_done);
+    atomic_set_release(&owner->runtime_gr_reset_state, 0);
+    spin_unlock(&owner->runtime_gr_reset_spin);
 }
 
 int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci)
@@ -884,16 +968,19 @@ int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci)
         return -ENODEV;
     if (!mutex_trylock(&owner->runtime_gr_reset_lock))
         return -EBUSY;
-    /* Reserve state 3 (preparing) so the worker cannot claim the request before
-     * completion/rc are initialized, and reject if a prior timed-out reset is
-     * still in-flight (state != 0). */
+    /* Reserve state 3 (preparing) under runtime_gr_reset_spin so the worker
+     * cannot claim an uninitialized request and a prior worker completion
+     * cannot race with reinit_completion(). */
+    spin_lock(&owner->runtime_gr_reset_spin);
     if (atomic_cmpxchg(&owner->runtime_gr_reset_state, 0, 3) != 0) {
+        spin_unlock(&owner->runtime_gr_reset_spin);
         mutex_unlock(&owner->runtime_gr_reset_lock);
         return -EBUSY;
     }
     reinit_completion(&owner->runtime_gr_reset_done);
     owner->runtime_gr_reset_rc = -EIO;
     atomic_set_release(&owner->runtime_gr_reset_state, 1);
+    spin_unlock(&owner->runtime_gr_reset_spin);
     wake_up(&owner->runtime_wq);
     left = wait_for_completion_timeout(&owner->runtime_gr_reset_done, msecs_to_jiffies(5000));
     if (left == 0) {
@@ -911,7 +998,9 @@ int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci)
             return -ETIMEDOUT;
         }
     }
+    spin_lock(&owner->runtime_gr_reset_spin);
     rc = owner->runtime_gr_reset_rc;
+    spin_unlock(&owner->runtime_gr_reset_spin);
     mutex_unlock(&owner->runtime_gr_reset_lock);
     return rc;
 }
@@ -1182,6 +1271,17 @@ void nv_rs_gsp_falcon_stop_error(struct nv_rs_pci *pci, u32 status)
 {
     dev_err(nv_rs_pci_device(pci), "GSP Falcon stop failed (NvStatus 0x%08x)\n", status);
 }
+void nv_rs_legacy_fw_log(struct nv_rs_pci *pci, const char *what, int err)
+{
+    struct device *dev = pci ? nv_rs_pci_device(pci) : NULL;
+
+    if (!what)
+        what = "";
+    if (dev)
+        dev_err(dev, "%s: %d\n", what, err);
+    else
+        pr_err("nvidia_rs: %s: %d\n", what, err);
+}
 void nv_rs_open_trace(const char *where)
 {
     if (!READ_ONCE(open_trace))
@@ -1302,13 +1402,8 @@ int nv_rs_gpu_owner_queue_init(void)
 }
 void nv_rs_gpu_owner_queue_destroy(void)
 {
-    /* External GPU leases pin this module, but the driver's base reference
-     * must not: idle bound devices still need to reach PCI remove at unload.
-     * PCI unregister has stopped new owners before this call. Retained base
-     * cleanup can still have a delayed timer during MODULE_STATE_GOING, so
-     * wait for owners before destroying the queue; destroy_workqueue alone
-     * cannot drain delayed work whose timer has not yet queued the work.
-     * The final destroy also joins a worker finishing after the zero wakeup. */
+    /* DMA ownership pins the module until the PCI lease retires. Join owners
+     * finishing after their final put, including delayed Rust cleanup. */
     if (cleanup_queue) {
         wait_event(owner_wait, atomic_read(&pending_owners) == 0);
         destroy_workqueue(cleanup_queue);
@@ -1333,6 +1428,8 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     init_waitqueue_head(&owner->diagnostic_wait);
     mutex_init(&owner->runtime_lock);
     mutex_init(&owner->runtime_gr_reset_lock);
+    spin_lock_init(&owner->runtime_gr_reset_spin);
+    atomic_set(&owner->runtime_gr_reset_state, 0);
     init_completion(&owner->runtime_stopped);
     atomic_set(&owner->operation_waiters,0);
     INIT_DELAYED_WORK(&owner->retry, retry_worker);

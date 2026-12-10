@@ -13,7 +13,6 @@
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 #include "pci_adapter.h"
-#include "dma_adapter.h"
 #include "pci_driver.h"
 #include "platform_driver.h"
 #include "sriov_reveal.h"
@@ -352,26 +351,18 @@ static void nv_rs_remove(struct pci_dev *pdev)
                      "final GSP/GA10x teardown reported error during remove (%d)\n",
                      clean_err);
     }
-    nv_rs_gpu_owner_remove(owner);
-    /* Production recovery path for abandoned DMA quarantine contexts (#1038):
-     * while `pdev->dev` is still registered on the PCI bus with an intact IOMMU
-     * domain, verify PCIe Bus Master is cleared and reclaim any abandoned
-     * contexts belonging to this device so retained quota does not permanently
-     * wedge subsequent devices. Fails closed if config space is unreadable or
-     * Bus Master remains set. */
+#ifndef NV_RS_PCI_TEST_EDU
     {
-        u16 pci_cmd = 0xffff;
-        unsigned int reclaimed = 0;
-        bool isolated = (pci_read_config_word(pdev, PCI_COMMAND, &pci_cmd) == 0) &&
-                        pci_cmd != 0xffff && (pci_cmd & PCI_COMMAND_MASTER) == 0;
-        if (isolated) {
-            (void)nv_rs_dma_reclaim_device_abandoned(&pdev->dev, true, &reclaimed);
-            if (reclaimed > 0)
-                dev_info(&pdev->dev,
-                         "nvidia_rs: reclaimed %u abandoned DMA context(s) on verified PCIe remove\n",
-                         reclaimed);
+        struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
+
+        if (lease) {
+            if (!nv_rs_rmapi_defer_pci_dma_unmap(lease))
+                nv_rs_rmapi_unmap_pci_dma(lease);
+            nv_rs_pci_put(lease);
         }
     }
+#endif
+    nv_rs_gpu_owner_remove(owner);
     nv_rs_open_trace("remove-exit");
 }
 
@@ -1252,6 +1243,7 @@ int nv_rs_pci_driver_register(void)
     }
     error = nv_rs_platform_driver_register();
     if (error) {
+        nv_rs_rmapi_stop_backing_reclaim();
         pci_unregister_driver(&nv_rs_driver);
         nv_rs_acpi_power_exit();
 #ifdef CONFIG_PCI_IOV
@@ -1263,6 +1255,7 @@ int nv_rs_pci_driver_register(void)
 }
 void nv_rs_pci_driver_unregister(void)
 {
+    nv_rs_rmapi_stop_backing_reclaim();
     nv_rs_platform_driver_unregister();
     pci_unregister_driver(&nv_rs_driver);
     nv_rs_acpi_power_exit();
@@ -1272,8 +1265,7 @@ void nv_rs_pci_driver_unregister(void)
     /* External GPU leases and active/unrestored GV100 P0/VOLT recovery slots
      * pin THIS_MODULE so rmmod returns -EBUSY until the same die rebinds with
      * verified restoration or completes a verified cold reset (a permanently
-     * removed die keeps the pin until host reboot). Base-only removal may still
-     * queue cleanup during exit; the owner queue waits for every pending
-     * timer/worker owner. */
+     * removed die keeps the pin until host reboot). PCI DMA also pins the module
+     * until the function is unbound and any retained DMA drains or disconnects. */
     nv_rs_gpu_owner_queue_destroy();
 }

@@ -23,7 +23,42 @@ lsmod() {
     cat /work/modules
 }
 systemctl() { return 0; }
-mountpoint() { return 1; }
+mountpoint() {
+    case "$ALIAS_CASE" in
+        legacy-*) printf '%s is not a mountpoint\n' "${@: -1}"; return 1 ;;
+        custom-owned|custom-foreign|custom-same-rdev|custom-missing-source|custom-inspect-error)
+            [ "${@: -1}" = /dev/nvidia0-backup ] || return 32 ;;
+        none) return 32 ;;
+        *) [ "${@: -1}" = /dev/nvidia0 ] || return 32 ;;
+    esac
+    case "$ALIAS_CASE" in
+        inspect-error|custom-inspect-error) return 1 ;;
+        inspect-error-before-rm)
+            if [ -e /work/mount-inspected ]; then return 1; fi
+            touch /work/mount-inspected
+            return 32 ;;
+        owned-inspect-error-after) [ ! -e /work/alias-detached ] || return 1 ;;
+    esac
+    # Successful unmount removes the top layer, unless a lower mount remains.
+    [ "$ALIAS_CASE" = owned-stack ] || [ ! -e /work/alias-detached ] || return 32
+}
+findmnt() {
+    case "$ALIAS_CASE" in
+        legacy-conflict) printf '%s\n' "${@: -1}" ;;
+        legacy-findmnt-error) return 1 ;;
+        *) command findmnt "$@" ;;
+    esac
+}
+# Simulate a distinct character inode with the same GPU device number,
+# without creating a real GPU node or requiring CAP_MKNOD.
+stat() {
+    if [ "$FUSER_SAME_RDEV" = 1 ] && [ "${@: -1}" = /dev/nvidia0-backup ] &&
+        [[ "$*" == *%t:%T* ]]; then
+        command stat --format='%t:%T' -- /dev/nvidia-rs-rmapi-gpu0
+    else
+        command stat "$@"
+    fi
+}
 dkms() { return 0; }
 sudo() {
     case "$1" in
@@ -33,6 +68,11 @@ sudo() {
             elif [ "$FUSER_STOCK_RM" = 1 ]; then
                 for node in "${@:3}"; do
                     case "$node" in /dev/nvidiactl|'/dev/nvidia*') return 0 ;; esac
+                done
+                return 1
+            elif [ -n "$FUSER_MATCH_NODE" ]; then
+                for node in "${@:3}"; do
+                    [ "$node" != "$FUSER_MATCH_NODE" ] || return 0
                 done
                 return 1
             elif [ "$FUSER_LATE" = 1 ]; then grep -q '^unbind:' /work/events
@@ -51,6 +91,9 @@ sudo() {
         rmmod)
             printf 'rmmod:%s\n' "$2" >> /work/events
             [ "$FAIL_RMMOD" != "$2" ] ;;
+        umount) printf 'alias-umount:%s\n' "${@: -1}" >> /work/events;
+            [ "$ALIAS_CASE" != owned-busy ] || return 1
+            touch /work/alias-detached ;;
         rm)
             case "$*" in
                 "rm -f -- /dev/nvidia"[012]) command "$@" ;;
@@ -85,12 +128,19 @@ class UninstallUnbindOrder(unittest.TestCase):
                  fuser_busy='0', fail_bind='0', fuser_missing='0', fuser_late='0',
                  stop_persistenced=None, fail_initial_lsmod='0', compat_chardev=None,
                  fuser_stock_rm='0', stock_state='Live', stock_bound=True,
-                 check_placeholders=False):
+                 alias_case='none', check_placeholders=False, expected_rc=0,
+                 fuser_match_node='', fuser_same_rdev=False,
+                 missing_private_source=False, custom_registry_name='zero'):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             driver = work / 'sys/bus/pci/drivers/nvidia_rs'
             driver.mkdir(parents=True)
             (work / 'etc').mkdir()
+            if custom_registry_name is not None:
+                rdev = os.stat('/dev/zero').st_rdev
+                registry = work / f'sys/dev/char/{os.major(rdev)}:{os.minor(rdev)}'
+                registry.mkdir(parents=True)
+                (registry / 'uevent').write_text(f'DEVNAME={custom_registry_name}\n')
             (work / 'proc-modules').write_text(
                 f'nvidia 4096 0 - {stock_state} 0x0\n' if 'nvidia' in modules else '')
             if 'nvidia' in modules and stock_bound:
@@ -109,7 +159,13 @@ class UninstallUnbindOrder(unittest.TestCase):
             (work / 'modules').write_text(''.join(f'{m} 4096 2\n' for m in modules))
             (work / 'hooks.sh').write_text(HOOKS)
             (work / 'events').touch()
-            shutil.copyfile(ROOT / 'uninstall.sh', work / 'uninstall.sh')
+            source = (ROOT / 'uninstall.sh').read_text()
+            if alias_case in ('same-rdev', 'custom-same-rdev'):
+                # Unprivileged namespaces cannot create a second character inode.
+                # Use equal-rdev regular stand-ins for this inode-only case; the
+                # other cases exercise the real character-device predicates.
+                source = source.replace(' -c ', ' -f ')
+            (work / 'uninstall.sh').write_text(source)
             entrypoint = '/work/uninstall.sh'
             if check_placeholders:
                 (work / 'placeholder-case.sh').write_text(
@@ -141,16 +197,121 @@ class UninstallUnbindOrder(unittest.TestCase):
                        '--setenv', 'FAIL_BIND', fail_bind,
                        '--setenv', 'FUSER_MISSING', fuser_missing,
                        '--setenv', 'FUSER_LATE', fuser_late,
-                       '/bin/bash', entrypoint]
+                       '--setenv', 'ALIAS_CASE', alias_case,
+                       '--setenv', 'FUSER_MATCH_NODE', fuser_match_node,
+                       '--setenv', 'FUSER_SAME_RDEV', str(int(fuser_same_rdev))]
+            if fuser_match_node:
+                # Private fixture devices; never open a host GPU node.
+                command += ['--dev-bind', '/dev/zero', '/dev/nvidia0-backup',
+                            '--dev-bind', '/dev/null', '/dev/nvidiactl']
+                if not missing_private_source:
+                    command += ['--dev-bind', '/dev/null', '/dev/nvidia-rs-rmapi-gpu0']
+            if alias_case != 'none':
+                if alias_case not in ('missing-source', 'source-symlink', 'same-rdev',
+                                      'custom-same-rdev', 'custom-missing-source'):
+                    command += ['--dev-bind', '/dev/null', '/dev/nvidia-rs-rmapi-gpu0']
+                if alias_case in ('owned', 'owned-busy', 'owned-stack', 'owned-inspect-error-after', 'foreign', 'missing-source', 'source-symlink'):
+                    node = '/dev/zero' if alias_case == 'foreign' else '/dev/null'
+                    command += ['--dev-bind', node, '/dev/nvidia0']
+                if alias_case in ('custom-owned', 'custom-foreign', 'custom-missing-source', 'custom-inspect-error'):
+                    node = '/dev/null' if alias_case == 'custom-owned' else '/dev/zero'
+                    command += ['--dev-bind', node, '/dev/nvidia0-backup']
+            if alias_case in ('inspect-error', 'inspect-error-before-rm',
+                              'legacy-conflict', 'legacy-findmnt-error'):
+                (work / 'inspect-case.sh').write_text(
+                    ': > /dev/nvidia0\n'
+                    'bash /work/uninstall.sh\n'
+                    'rc=$?\n'
+                    '[ -f /dev/nvidia0 ] || exit 90\n'
+                    'exit "$rc"\n')
+                entrypoint = '/work/inspect-case.sh'
+            setup = {
+                'same-rdev': 'touch /dev/nvidia0 /dev/nvidia-rs-rmapi-gpu0; '
+                             '[ ! /dev/nvidia0 -ef /dev/nvidia-rs-rmapi-gpu0 ] || exit 90; '
+                             '[ "$(stat -c %t:%T /dev/nvidia0)" = '
+                             '"$(stat -c %t:%T /dev/nvidia-rs-rmapi-gpu0)" ] || exit 91; ',
+                'custom-same-rdev': 'touch /dev/nvidia0-backup /dev/nvidia-rs-rmapi-gpu0; '
+                                    '[ ! /dev/nvidia0-backup -ef /dev/nvidia-rs-rmapi-gpu0 ] || exit 90; '
+                                    '[ "$(stat -c %t:%T /dev/nvidia0-backup)" = '
+                                    '"$(stat -c %t:%T /dev/nvidia-rs-rmapi-gpu0)" ] || exit 91; ',
+                'source-symlink': 'ln -s /dev/nvidia0 /dev/nvidia-rs-rmapi-gpu0; ',
+                'target-symlink': 'ln -s /dev/nvidia-rs-rmapi-gpu0 /dev/nvidia0; ',
+            }.get(alias_case, '')
+            if fuser_same_rdev:
+                setup += '[ ! /dev/nvidia0-backup -ef /dev/nvidia-rs-rmapi-gpu0 ] || exit 90; '
+            command += ['/bin/bash', '-c', setup + 'exec /bin/bash ' + entrypoint]
             proc = subprocess.run(command, capture_output=True, text=True, timeout=15)
             events = (work / 'events').read_text().splitlines()
-            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.returncode, expected_rc, proc.stderr)
             self.assertFalse([e for e in events if e.startswith('unexpected:')], events)
             if stop_persistenced is not None:
                 stops = events.count('service:systemctl stop nvidia-persistenced')
                 self.assertEqual(stops, int(stop_persistenced), events)
+            alias_unmounts = [e for e in events if e.startswith('alias-umount:')]
+            self.assertEqual(alias_unmounts,
+                             ['alias-umount:/dev/nvidia0'] if alias_case in ('owned', 'owned-busy', 'owned-stack', 'owned-inspect-error-after') else [], events)
             operations = [e for e in events if e.startswith(('unbind:', 'bind:', 'rmmod:'))]
+            if expected_rc:
+                self.assertEqual(operations, [], events)
+                self.assertNotIn('== remove modules ==', proc.stdout)
+                self.assertNotIn('== remove host configuration ==', proc.stdout)
+                self.assertNotIn('nvdriver uninstalled', proc.stdout)
             return operations, proc.stderr
+
+    def test_manual_cleanup_only_unmounts_the_owned_inode(self):
+        for alias_case in ('owned', 'foreign', 'same-rdev', 'missing-source',
+                           'source-symlink', 'target-symlink'):
+            with self.subTest(alias_case=alias_case):
+                unresolved = alias_case not in ('owned', 'target-symlink')
+                _, stderr = self.exercise(modules=[], devices=(), alias_case=alias_case,
+                                          expected_rc=int(unresolved))
+                if alias_case not in ('owned', 'target-symlink'):
+                    self.assertIn('preserving unrelated or unverified mount', stderr)
+
+    def test_unresolved_manual_alias_blocks_device_handoff(self):
+        for alias_case in ('missing-source', 'foreign', 'same-rdev', 'owned-busy'):
+            with self.subTest(alias_case=alias_case):
+                _, stderr = self.exercise(modules=[CORE], alias_case=alias_case,
+                                          fuser_busy='1', expected_rc=1)
+                self.assertIn('manual alias cleanup incomplete', stderr)
+                self.assertNotIn('has open clients', stderr)
+
+    def test_remaining_lower_mount_blocks_device_handoff(self):
+        _, stderr = self.exercise(modules=[CORE], alias_case='owned-stack',
+                                  fuser_busy='1', expected_rc=1)
+        self.assertIn('still mounted after verified unmount', stderr)
+        self.assertIn('manual alias cleanup incomplete', stderr)
+        self.assertNotIn('has open clients', stderr)
+
+    def test_legacy_mountpoint_accepts_confirmed_unmounted_placeholders(self):
+        self.exercise(modules=[], devices=(), alias_case='legacy-unmounted', check_placeholders=True)
+
+    def test_mount_inspection_error_blocks_teardown(self):
+        for alias_case in ('inspect-error', 'inspect-error-before-rm', 'custom-inspect-error',
+                           'owned-inspect-error-after', 'legacy-conflict', 'legacy-findmnt-error'):
+            with self.subTest(alias_case=alias_case):
+                _, stderr = self.exercise(modules=[CORE], alias_case=alias_case, expected_rc=1)
+                self.assertIn('cannot inspect mount state', stderr)
+                self.assertIn('manual alias cleanup incomplete', stderr)
+
+    def test_custom_owned_mount_blocks_teardown(self):
+        _, stderr = self.exercise(modules=[CORE], alias_case='custom-owned', expected_rc=1)
+        self.assertIn('custom nvdriver mount', stderr)
+
+    def test_custom_same_device_number_blocks_teardown(self):
+        _, stderr = self.exercise(modules=[CORE], alias_case='custom-same-rdev', expected_rc=1)
+        self.assertIn('custom nvdriver mount', stderr)
+
+    def test_custom_foreign_mount_is_preserved(self):
+        ops, _ = self.exercise(modules=[CORE], devices=(), alias_case='custom-foreign')
+        self.assertEqual(ops, ['rmmod:nvidia_rs'])
+
+    def test_custom_mount_without_private_path_blocks_teardown(self):
+        for name in ('nvidia-rs-rmapi-gpu0', None):
+            with self.subTest(registration=name):
+                _, stderr = self.exercise(modules=[CORE], alias_case='custom-missing-source',
+                                          custom_registry_name=name, expected_rc=1)
+                self.assertIn('custom nvdriver mount', stderr)
 
     def test_cleanup_removes_only_empty_regular_placeholders(self):
         self.exercise(modules=[], devices=(), check_placeholders=True)
@@ -245,6 +406,38 @@ class UninstallUnbindOrder(unittest.TestCase):
         _, stderr = self.exercise(modules=[CORE], fail_rmmod=CORE, fail_bind='1')
         for bdf in ('0000:01:00.0', '0000:02:00.0'):
             self.assertIn(f'echo {bdf} | sudo tee /sys/bus/pci/drivers/nvidia_rs/bind', stderr)
+
+    def test_noncanonical_numeric_alias_is_not_a_client(self):
+        ops, stderr = self.exercise(modules=[CORE], devices=(),
+                                    fuser_match_node='/dev/nvidia0-backup')
+        self.assertEqual(ops, ['rmmod:nvidia_rs'])
+        self.assertNotIn('has open clients', stderr)
+
+    def test_custom_gpu_holder_blocks_unbind_even_with_stock_live(self):
+        for modules, compat in (([CORE], None), ([CORE, 'nvidia'], 'N')):
+            with self.subTest(modules=modules):
+                ops, stderr = self.exercise(modules=modules, compat_chardev=compat,
+                                            fuser_match_node='/dev/nvidia0-backup',
+                                            fuser_same_rdev=True)
+                self.assertEqual(ops, [])
+                self.assertIn('has open clients', stderr)
+
+    def test_custom_holder_without_private_path_blocks_unbind(self):
+        for modules, compat in (([CORE], None), ([CORE, 'nvidia'], 'N')):
+            for name in ('nvidia-rs-rmapi-gpu0', None):
+                with self.subTest(modules=modules, registration=name):
+                    ops, stderr = self.exercise(
+                        modules=modules, compat_chardev=compat,
+                        fuser_match_node='/dev/nvidia0-backup',
+                        missing_private_source=True, custom_registry_name=name)
+                    self.assertEqual(ops, [])
+                    self.assertIn('has open clients', stderr)
+
+    def test_canonical_control_alias_is_still_a_client(self):
+        ops, stderr = self.exercise(modules=[CORE], devices=(),
+                                    fuser_match_node='/dev/nvidiactl')
+        self.assertEqual(ops, [])
+        self.assertIn('has open clients', stderr)
 
     def test_open_clients_leave_gpus_bound_and_core_loaded(self):
         ops, stderr = self.exercise(modules=[CORE], fuser_busy='1')

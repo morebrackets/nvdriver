@@ -80,7 +80,7 @@ def original_image(path):
     return text, start, hooks, function_map
 
 
-def generate(path):
+def generate(path, chip):
     text, start, hooks, function_map = original_image(path)
     cpu = Uc(UC_ARCH_X86, UC_MODE_64)
     for base, size in ((TEXT, (len(text) + 4095) & ~4095), (DATA, 0x25000), (STACK, 0x10000), (STOP, 0x3000)):
@@ -160,7 +160,7 @@ def generate(path):
         emu.reg_write(UC_X86_REG_RSP, sp + 8)
         emu.reg_write(UC_X86_REG_RAX, result)
 
-    put(CHIP + 0x10, "H", 0x18)
+    put(CHIP + 0x10, "H", chip)
     put(RM + 0x10, "H", 2)
     invoke(start[BINDER], GPIO, RM, CHIP)
     assert qword(GPIO + 0x1f0) == start[PIN]
@@ -253,7 +253,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
-    vectors, count, routing, routing_count = generate(resolve_580_binary(verify=True))
+    binary = resolve_580_binary(verify=True)
+    gm107 = generate(binary, 0x18)
+    assert generate(binary, 0x19) == gm107, "GM108 GPIO replay differs from GM107"
+    vectors, count, routing, routing_count = gm107
     path = (Path(__file__).resolve().parents[1] /
             "src/nvidia/src/gpu/vbios_devinit/gm107_gpio/gpio_vectors.rs")
     for file, expected in ((path, vectors), (path.with_name("gpio_routing_vectors.rs"), routing)):
@@ -261,7 +264,7 @@ def main():
             assert file.read_text() == expected, file
         else:
             file.write_text(expected)
-    print(f"{count} stock GM107 GPIO pin and trigger vectors")
+    print(f"{count} matching stock GM107 and GM108 GPIO pin and trigger vectors")
     print(f"256 stock primary GPIO translations and {routing_count} selection vectors")
 
 

@@ -742,6 +742,7 @@ mod tests {
     fn satisfies_page_table_contract() {
         let (mut table, _) = new::<8>();
         crate::mmu::page_table::exercise(&mut table, 0x1000, pte()).unwrap();
+        crate::mmu::page_table::exercise_transitions(&mut table, 0x2000, pte());
     }
     #[test]
     fn bottom_up_published_tree_and_adjacent_mapping() {
@@ -934,6 +935,33 @@ mod tests {
         assert_eq!(other.freeze_retaining(&mut pins), Err(Error::Busy));
         assert_eq!(other.state(), State::Editable);
         assert!(tree.thaw(pins.take().unwrap()).is_ok());
+        tree.drain().unwrap();
+        other.drain().unwrap();
+    }
+    #[test]
+    fn partial_freeze_retaining_recovers_by_thawing_the_retained_pins() {
+        let (mut tree, _) = new::<5>();
+        tree.initialize().unwrap();
+        tree.map_4k(0, pte()).unwrap();
+        // Replace the leaf's handle with one from another manager so the pin loop
+        // fails after pinning the upper levels: the documented partial state.
+        let leaf = tree.nodes.iter().rposition(|n| n.is_some()).unwrap();
+        let original = tree.nodes[leaf].as_ref().unwrap().handle;
+        let (mut other, _) = new::<5>();
+        other.initialize().unwrap();
+        let foreign = other.nodes.iter().find_map(|n| n.as_ref()).unwrap().handle;
+        tree.nodes[leaf].as_mut().unwrap().handle = foreign;
+
+        let mut pins = None;
+        assert!(tree.freeze_retaining(&mut pins).is_err());
+        assert!(pins.is_some(), "the partial pins stay retained");
+        assert_eq!(tree.state(), State::Frozen);
+        // Thawing the retained set releases the pins that were taken and returns
+        // the tree to editable.
+        assert!(tree.thaw(pins.take().unwrap()).is_ok());
+        assert_eq!(tree.state(), State::Editable);
+
+        tree.nodes[leaf].as_mut().unwrap().handle = original;
         tree.drain().unwrap();
         other.drain().unwrap();
     }

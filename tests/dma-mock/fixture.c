@@ -128,6 +128,12 @@ static void abandon_pci_on_quarantine(void)
    CHECK(nv_rs_dma_context_reclaim_abandoned(c,false,&freed)==-EBUSY);
    CHECK(mock_live_allocations==before+1&&device.dev.refs==dev_refs_before+1);
    CHECK(nv_rs_dma_retained_context_count()==1&&nv_rs_dma_retained_bytes()==4096);
+   /* Once the device has left its bus (IOMMU domain torn down), reclamation refuses with -ENODEV. */
+   device.dev.detached=true;
+   CHECK(nv_rs_dma_context_reclaim_abandoned(c,true,&freed)==-ENODEV);
+   CHECK(nv_rs_dma_reclaim_device_abandoned(&device.dev,true,&freed)==-ENODEV);
+   CHECK(nv_rs_dma_retained_context_count()==1&&nv_rs_dma_retained_bytes()==4096);
+   device.dev.detached=false;
  }
  /* Verified reclamation frees coherent backing BEFORE releasing struct device reference. */
  { unsigned int pinned_frees_before=mock_free_dev_refs_nonzero;
@@ -143,7 +149,7 @@ static void abandon_pci_retention_bounds(void)
 {
  struct nv_rs_dma_context *ctxs[NV_RS_DMA_MAX_RETAINED_CONTEXTS+1]={0};
  struct nv_rs_dma_backing b;
- unsigned int i,freed=0,before=mock_live_allocations;
+ unsigned int i,freed=0,reclaimed_ctxs=0,before=mock_live_allocations;
  for(i=0;i<NV_RS_DMA_MAX_RETAINED_CONTEXTS;i++){
    CHECK(nv_rs_dma_context_create(&device,32,&ctxs[i])==0);
    CHECK(nv_rs_dma_allocate(ctxs[i],4096,4096,&b)==0);
@@ -162,10 +168,10 @@ static void abandon_pci_retention_bounds(void)
  CHECK(nv_rs_dma_context_abandon_pci(ctxs[NV_RS_DMA_MAX_RETAINED_CONTEXTS])==0);
  CHECK(device.refs==1&&device.dma_users==0);
  CHECK(nv_rs_dma_retained_context_count()==NV_RS_DMA_MAX_RETAINED_CONTEXTS);
- /* Reclaim all remaining contexts and confirm clean zero state. */
- for(i=1;i<=NV_RS_DMA_MAX_RETAINED_CONTEXTS;i++){
-   CHECK(nv_rs_dma_context_reclaim_abandoned(ctxs[i],true,&freed)==0&&freed==1);
- }
+ /* Device-wide production recovery (invoked on PCI .remove() while IOMMU is intact)
+  * reclaims every abandoned context owned by this device and restores full quota. */
+ CHECK(nv_rs_dma_reclaim_device_abandoned(&device.dev,false,&reclaimed_ctxs)==-EBUSY);
+ CHECK(nv_rs_dma_reclaim_device_abandoned(&device.dev,true,&reclaimed_ctxs)==0&&reclaimed_ctxs==NV_RS_DMA_MAX_RETAINED_CONTEXTS);
  CHECK(nv_rs_dma_retained_context_count()==0&&nv_rs_dma_retained_bytes()==0);
  CHECK(mock_live_allocations==before&&device.dev.refs==0);
  /* Byte ceiling enforcement: filling near NV_RS_DMA_MAX_RETAINED_BYTES rejects overflow with -ENOSPC. */

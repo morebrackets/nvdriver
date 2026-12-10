@@ -46,6 +46,19 @@ struct nv_rs_dma_context {
 static DEFINE_MUTEX(nv_rs_dma_quarantine_lock);
 static unsigned int nv_rs_dma_retained_contexts;
 static u64 nv_rs_dma_retained_bytes_total;
+static struct nv_rs_dma_context *nv_rs_dma_abandoned[NV_RS_DMA_MAX_RETAINED_CONTEXTS];
+static bool nv_rs_dma_device_can_unmap(struct device *dev)
+{
+    if (!dev) return false;
+#ifdef NV_RS_DMA_HOST_FIXTURE
+    return !dev->detached;
+#else
+    /* Coherent DMA unmap requires the device to still be registered on its bus
+     * with an intact IOMMU group/domain (true during PCI .remove(), false after
+     * device_del() tears down bus/IOMMU state). */
+    return device_is_registered(dev) && dev->bus != NULL;
+#endif
+}
 static atomic64_t nv_rs_dma_next_token = ATOMIC64_INIT(1);
 static u64 allocate_token(void)
 {
@@ -232,8 +245,16 @@ int nv_rs_dma_context_abandon_pci(struct nv_rs_dma_context *ctx)
         return quiesce_err;
     }
     if (live > 0) {
+        unsigned int slot_idx = NV_RS_DMA_MAX_RETAINED_CONTEXTS;
         mutex_lock(&nv_rs_dma_quarantine_lock);
-        if (nv_rs_dma_retained_contexts >= NV_RS_DMA_MAX_RETAINED_CONTEXTS ||
+        for (i = 0; i < NV_RS_DMA_MAX_RETAINED_CONTEXTS; ++i) {
+            if (!nv_rs_dma_abandoned[i]) {
+                slot_idx = i;
+                break;
+            }
+        }
+        if (slot_idx >= NV_RS_DMA_MAX_RETAINED_CONTEXTS ||
+            nv_rs_dma_retained_contexts >= NV_RS_DMA_MAX_RETAINED_CONTEXTS ||
             check_add_overflow(nv_rs_dma_retained_bytes_total, (u64)bytes, &next_bytes) ||
             next_bytes > NV_RS_DMA_MAX_RETAINED_BYTES) {
             mutex_unlock(&nv_rs_dma_quarantine_lock);
@@ -244,10 +265,12 @@ int nv_rs_dma_context_abandon_pci(struct nv_rs_dma_context *ctx)
             return -ENOSPC;
         }
         /* Pin struct device BEFORE dropping the PCI lease so a later verified
-         * reclamation can safely call dma_free_coherent (#1038). */
+         * reclamation during .remove() (while the IOMMU domain is still live)
+         * can safely call dma_free_coherent (#1038). */
         get_device(ctx->device);
         ctx->device_ref_held = true;
         ctx->retained_bytes = bytes;
+        nv_rs_dma_abandoned[slot_idx] = ctx;
         nv_rs_dma_retained_contexts++;
         nv_rs_dma_retained_bytes_total = next_bytes;
         mutex_unlock(&nv_rs_dma_quarantine_lock);
@@ -262,15 +285,12 @@ int nv_rs_dma_context_abandon_pci(struct nv_rs_dma_context *ctx)
     nv_rs_pci_put(pci);
     return 0;
 }
-int nv_rs_dma_context_reclaim_abandoned(struct nv_rs_dma_context *ctx,
-                                        bool isolation_verified,
-                                        unsigned int *freed)
+static int nv_rs_dma_reclaim_claimed(struct nv_rs_dma_context *ctx,
+                                     unsigned int *freed)
 {
     unsigned int i, count = 0;
     size_t retained;
     bool accounted;
-    if (!ctx) return -EINVAL;
-    if (!isolation_verified) return -EBUSY;
     mutex_lock(&ctx->lock);
     if (!ctx->pci_abandoned) {
         mutex_unlock(&ctx->lock);
@@ -301,6 +321,62 @@ int nv_rs_dma_context_reclaim_abandoned(struct nv_rs_dma_context *ctx,
     /* context_destroy frees ctx and drops the retained struct device reference
      * AFTER every dma_free_coherent call above has completed. */
     context_destroy(ctx);
+    return 0;
+}
+int nv_rs_dma_context_reclaim_abandoned(struct nv_rs_dma_context *ctx,
+                                        bool isolation_verified,
+                                        unsigned int *freed)
+{
+    unsigned int i;
+    bool abandoned, accounted;
+    if (!ctx) return -EINVAL;
+    if (!isolation_verified) return -EBUSY;
+    mutex_lock(&ctx->lock);
+    abandoned = ctx->pci_abandoned;
+    accounted = ctx->device_ref_held;
+    mutex_unlock(&ctx->lock);
+    if (!abandoned) return -EINVAL;
+    /* Refuse reclamation once the device has left its bus and its IOMMU domain
+     * may already be torn down. */
+    if (!nv_rs_dma_device_can_unmap(ctx->device)) return -ENODEV;
+    if (accounted) {
+        bool claimed = false;
+        mutex_lock(&nv_rs_dma_quarantine_lock);
+        for (i = 0; i < NV_RS_DMA_MAX_RETAINED_CONTEXTS; ++i) {
+            if (nv_rs_dma_abandoned[i] == ctx) {
+                nv_rs_dma_abandoned[i] = NULL;
+                claimed = true;
+                break;
+            }
+        }
+        mutex_unlock(&nv_rs_dma_quarantine_lock);
+        if (!claimed) return -EINVAL;
+    }
+    return nv_rs_dma_reclaim_claimed(ctx, freed);
+}
+int nv_rs_dma_reclaim_device_abandoned(struct device *dev,
+                                       bool isolation_verified,
+                                       unsigned int *reclaimed_contexts)
+{
+    struct nv_rs_dma_context *claimed[NV_RS_DMA_MAX_RETAINED_CONTEXTS];
+    unsigned int i, count = 0;
+    if (reclaimed_contexts) *reclaimed_contexts = 0;
+    if (!dev) return -EINVAL;
+    if (!isolation_verified) return -EBUSY;
+    if (!nv_rs_dma_device_can_unmap(dev)) return -ENODEV;
+    mutex_lock(&nv_rs_dma_quarantine_lock);
+    for (i = 0; i < NV_RS_DMA_MAX_RETAINED_CONTEXTS; ++i) {
+        if (nv_rs_dma_abandoned[i] && nv_rs_dma_abandoned[i]->device == dev) {
+            claimed[count++] = nv_rs_dma_abandoned[i];
+            nv_rs_dma_abandoned[i] = NULL;
+        }
+    }
+    mutex_unlock(&nv_rs_dma_quarantine_lock);
+    for (i = 0; i < count; ++i) {
+        unsigned int freed = 0;
+        (void)nv_rs_dma_reclaim_claimed(claimed[i], &freed);
+    }
+    if (reclaimed_contexts) *reclaimed_contexts = count;
     return 0;
 }
 unsigned int nv_rs_dma_retained_context_count(void)

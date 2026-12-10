@@ -48,11 +48,19 @@ void nv_rs_dma_context_leaked(struct nv_rs_dma_context *);
 int nv_rs_dma_context_abandon_pci(struct nv_rs_dma_context *);
 /* Reclaims coherent allocations from an abandoned DMA context once permanent
  * device isolation or a confirmed Falcon stop has been verified (#1038). Fails
- * closed with -EBUSY if `isolation_verified` is false. Frees every coherent
- * allocation before releasing the retained `struct device` reference. */
+ * closed with -EBUSY if `isolation_verified` is false, or -ENODEV if the device
+ * has already left its bus and no longer has a valid IOMMU domain. Frees every
+ * coherent allocation before releasing the retained `struct device` reference. */
 int nv_rs_dma_context_reclaim_abandoned(struct nv_rs_dma_context *,
                                         bool isolation_verified,
                                         unsigned int *freed);
+/* Production recovery path invoked from PCI .remove() while `dev` is still
+ * registered on its bus with an intact IOMMU group/domain: reclaims every
+ * abandoned context owned by `dev` once bus-master isolation is verified,
+ * freeing coherent backing and restoring the global retention quota (#1038). */
+int nv_rs_dma_reclaim_device_abandoned(struct device *dev,
+                                       bool isolation_verified,
+                                       unsigned int *reclaimed_contexts);
 unsigned int nv_rs_dma_retained_context_count(void);
 u64 nv_rs_dma_retained_bytes(void);
 int nv_rs_dma_allocate(struct nv_rs_dma_context *, u64 bytes, u64 alignment,

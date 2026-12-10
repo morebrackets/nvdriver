@@ -13,6 +13,7 @@
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 #include "pci_adapter.h"
+#include "dma_adapter.h"
 #include "pci_driver.h"
 #include "platform_driver.h"
 #include "sriov_reveal.h"
@@ -352,6 +353,25 @@ static void nv_rs_remove(struct pci_dev *pdev)
                      clean_err);
     }
     nv_rs_gpu_owner_remove(owner);
+    /* Production recovery path for abandoned DMA quarantine contexts (#1038):
+     * while `pdev->dev` is still registered on the PCI bus with an intact IOMMU
+     * domain, verify PCIe Bus Master is cleared and reclaim any abandoned
+     * contexts belonging to this device so retained quota does not permanently
+     * wedge subsequent devices. Fails closed if config space is unreadable or
+     * Bus Master remains set. */
+    {
+        u16 pci_cmd = 0xffff;
+        unsigned int reclaimed = 0;
+        bool isolated = (pci_read_config_word(pdev, PCI_COMMAND, &pci_cmd) == 0) &&
+                        pci_cmd != 0xffff && (pci_cmd & PCI_COMMAND_MASTER) == 0;
+        if (isolated) {
+            (void)nv_rs_dma_reclaim_device_abandoned(&pdev->dev, true, &reclaimed);
+            if (reclaimed > 0)
+                dev_info(&pdev->dev,
+                         "nvidia_rs: reclaimed %u abandoned DMA context(s) on verified PCIe remove\n",
+                         reclaimed);
+        }
+    }
     nv_rs_open_trace("remove-exit");
 }
 

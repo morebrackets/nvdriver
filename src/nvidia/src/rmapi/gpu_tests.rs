@@ -19002,8 +19002,8 @@ mod pr10_tests {
             // `class_stage` must stub all 9 copy engines (removing 0xc3b5).
             let stage = f.class_stage().expect("class_stage present");
             let mut list = [0u8; 800];
-            let count = class_db::class_list_for_arch(f.arch(), stage, 200, &mut list)
-                .expect("class list");
+            let count =
+                class_db::class_list_for_arch(f.arch(), stage, 200, &mut list).expect("class list");
             let classes: Vec<u32> = (0..count as usize)
                 .map(|i| u32::from_le_bytes(list[4 * i..4 * i + 4].try_into().unwrap()))
                 .collect();

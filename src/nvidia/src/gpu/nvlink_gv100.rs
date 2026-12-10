@@ -1526,8 +1526,9 @@ mod tests {
         assert_eq!(regs.pce2lce, GV100_NVLINK_PCE2LCE);
         assert_eq!(regs.grce, GV100_NVLINK_GRCE);
         assert_eq!(regs.pmc, 0x4200_1120);
-        // Already bonded: nothing to do, and the later configure skips the CE reset.
+        // Already bonded: nothing to do, and the later configure (after MC enables CEs) skips the CE reset.
         assert!(!prebond_gv100_ce_pce2lce(&mut regs));
+        regs.pmc = 0x1fec_dff1;
         let mut delays = 0;
         reset_and_configure_gv100_ce_pce2lce(
             &mut regs,

@@ -783,6 +783,10 @@ pub struct LiveEngine {
     /// hardware topology switch committed. Retried without repeating the hardware switch once
     /// each bit clears from `scrub_ce.pending_sched_restore_mask`.
     pub ce_topo_async_sched_restore_mask: u32,
+    /// Bitmask of preempted client/UVM/GR runlists whose post-switch resubmission was deferred
+    /// alongside a channel RC scheduler hold; promoted to `ce_topo_resubmit_mask` once their
+    /// deferred scheduler restoration is confirmed.
+    pub ce_topo_deferred_resubmit_mask: u32,
     /// Preserves the requirement to reinitialize the internal CE3 scrubber after a topology
     /// switch (or failed preempt rollback) across retries once `stop_scrub_ce` has cleared
     /// `scrub_ce.active`. Cleared only after confirmed retirement and scrubber restart.
@@ -992,6 +996,7 @@ impl LiveEngine {
             ce_topo_resubmit_mask: 0,
             ce_topo_gr0_sched_restore: None,
             ce_topo_async_sched_restore_mask: 0,
+            ce_topo_deferred_resubmit_mask: 0,
             ce_topo_restart_scrub: false,
             bar1_ext_pdb: 0,
             bar1_ext_pde1: 0,
@@ -5008,6 +5013,7 @@ impl LiveEngine {
         self.ce_topo_resubmit_mask = 0;
         self.ce_topo_gr0_sched_restore = None;
         self.ce_topo_async_sched_restore_mask = 0;
+        self.ce_topo_deferred_resubmit_mask = 0;
         self.ce_topo_restart_scrub = false;
         // VRAM window is reset below; previously allocated scrubber backing and pending
         // scheduling masks belong to the prior activation and must not be reused.
@@ -9383,8 +9389,44 @@ impl LiveEnginePool {
             || eng.ce_topo_resubmit_mask != 0
             || eng.ce_topo_gr0_sched_restore.is_some()
             || eng.ce_topo_async_sched_restore_mask != 0
+            || eng.ce_topo_deferred_resubmit_mask != 0
             || eng.ce_topo_restart_scrub
             || eng.scrub_ce.pending_sched_restore_mask != 0
+    }
+
+    fn read_bar0_valid(eng: &LiveEngine, reg: u64) -> Option<u32> {
+        let v = eng.pci_read32_checked(reg).ok()?;
+        if v == u32::MAX || (v >> 20) == 0xbad {
+            None
+        } else {
+            Some(v)
+        }
+    }
+
+    fn restore_sched_disable_bit(eng: &LiveEngine, bit: u32, disabled: bool) -> bool {
+        let Some(sched_now) = Self::read_bar0_valid(eng, SCHED_DISABLE_REG) else {
+            return false;
+        };
+        let want = if disabled {
+            sched_now | bit
+        } else {
+            sched_now & !bit
+        };
+        if eng.pci_write32_checked(SCHED_DISABLE_REG, want).is_err() {
+            return false;
+        }
+        Self::read_bar0_valid(eng, SCHED_DISABLE_REG)
+            .is_some_and(|after| ((after & bit) != 0) == disabled)
+    }
+
+    fn finish_gr0_sched_restore(eng: &mut LiveEngine, orig_gr0_disabled: bool) {
+        eng.ce_topo_gr0_sched_restore = None;
+        if (eng.ce_topo_deferred_resubmit_mask & 1) != 0 {
+            eng.ce_topo_deferred_resubmit_mask &= !1;
+            if !orig_gr0_disabled {
+                eng.ce_topo_resubmit_mask |= 1;
+            }
+        }
     }
 
     /// Retries any pending GV100 CE topology switch, failed CE reset recovery, unconfirmed
@@ -9468,25 +9510,24 @@ impl LiveEnginePool {
                         if scrub_busy || uvm_busy || runlists.has_client_entries(gid, rl) {
                             continue;
                         }
-                        let orig_disabled = (orig & bit) != 0;
-                        let sched_now = eng
-                            .pci_read32_checked(SCHED_DISABLE_REG)
-                            .unwrap_or(u32::MAX);
-                        if sched_now != u32::MAX {
-                            let want = if orig_disabled {
-                                sched_now | bit
-                            } else {
-                                sched_now & !bit
-                            };
-                            if eng.pci_write32_checked(SCHED_DISABLE_REG, want).is_ok() {
-                                let after = eng
-                                    .pci_read32_checked(SCHED_DISABLE_REG)
-                                    .unwrap_or(u32::MAX);
-                                if after != u32::MAX && ((after & bit) != 0) == orig_disabled {
-                                    eng.scrub_ce.pending_sched_restore_mask &= !bit;
-                                    eng.scrub_ce.pending_sched_orig_mask &= !bit;
-                                }
+                        // While CE hardware is dirty after an unconfirmed topology switch,
+                        // topology recovery still owns keeping async CE runlists (6..=12)
+                        // disabled until the map is verified: release the RC hold once the
+                        // disable bit is confirmed set without re-enabling the runlist.
+                        let is_async_ce = (6..=12).contains(&rl);
+                        if eng.ce_topo_hw_dirty && is_async_ce {
+                            if Self::read_bar0_valid(eng, SCHED_DISABLE_REG)
+                                .is_some_and(|s| (s & bit) != 0)
+                            {
+                                eng.scrub_ce.pending_sched_restore_mask &= !bit;
+                                eng.scrub_ce.pending_sched_orig_mask &= !bit;
                             }
+                            continue;
+                        }
+                        let orig_disabled = (orig & bit) != 0;
+                        if Self::restore_sched_disable_bit(eng, bit, orig_disabled) {
+                            eng.scrub_ce.pending_sched_restore_mask &= !bit;
+                            eng.scrub_ce.pending_sched_orig_mask &= !bit;
                         }
                     }
                 }
@@ -9526,10 +9567,9 @@ impl LiveEnginePool {
                                 0
                             };
                             let disable_mask = GV100_ASYNC_CE_RUNLIST_MASK | gr_active_bit;
-                            let sched0 =
-                                eng.pci_read32_checked(SCHED_DISABLE_REG).unwrap_or(u32::MAX);
-                            let mut preempt_ok = sched0 != u32::MAX;
-                            if preempt_ok {
+                            let sched0_opt = Self::read_bar0_valid(eng, SCHED_DISABLE_REG);
+                            let mut preempt_ok = false;
+                            if let Some(sched0) = sched0_opt {
                                 if gr_active_bit != 0 && eng.ce_topo_gr0_sched_restore.is_none() {
                                     // Record the true original GR0 disable bit: when channel RC
                                     // already holds bit 0, derive from `pending_sched_orig_mask`
@@ -9546,11 +9586,8 @@ impl LiveEnginePool {
                                     .pci_write32_checked(SCHED_DISABLE_REG, sched0 | disable_mask)
                                     .is_ok();
                                 if preempt_ok {
-                                    let disabled_sched = eng
-                                        .pci_read32_checked(SCHED_DISABLE_REG)
-                                        .unwrap_or(u32::MAX);
-                                    preempt_ok = disabled_sched != u32::MAX
-                                        && (disabled_sched & disable_mask) == disable_mask;
+                                    preempt_ok = Self::read_bar0_valid(eng, SCHED_DISABLE_REG)
+                                        .is_some_and(|s| (s & disable_mask) == disable_mask);
                                 }
                                 if preempt_ok {
                                     let active_to_preempt = user_ce_runlists | gr_active_bit;
@@ -9564,12 +9601,11 @@ impl LiveEnginePool {
                                             .is_ok()
                                         {
                                             for _ in 0..20_000u32 {
-                                                let v = eng
-                                                    .pci_read32_checked(RUNLIST_PREEMPT_REG)
-                                                    .unwrap_or(u32::MAX);
-                                                if v == u32::MAX {
+                                                let Some(v) =
+                                                    Self::read_bar0_valid(eng, RUNLIST_PREEMPT_REG)
+                                                else {
                                                     break;
-                                                }
+                                                };
                                                 if (v & active_to_preempt) == 0 {
                                                     preempt_ok = true;
                                                     break;
@@ -9605,11 +9641,10 @@ impl LiveEnginePool {
                                     } else {
                                         None
                                     };
-                                    let sched_now = eng
-                                        .pci_read32_checked(SCHED_DISABLE_REG)
-                                        .unwrap_or(u32::MAX);
                                     let mut sched_ok = false;
-                                    if sched_now != u32::MAX {
+                                    if let Some(sched_now) =
+                                        Self::read_bar0_valid(eng, SCHED_DISABLE_REG)
+                                    {
                                         let mut target_sched =
                                             (sched_now & !confirmed_async) | rc_held;
                                         if let Some(orig_gr0_disabled) = gr0_restore {
@@ -9623,19 +9658,18 @@ impl LiveEnginePool {
                                             .pci_write32_checked(SCHED_DISABLE_REG, target_sched)
                                             .is_ok()
                                         {
-                                            let after = eng
-                                                .pci_read32_checked(SCHED_DISABLE_REG)
-                                                .unwrap_or(u32::MAX);
-                                            let async_ok = after != u32::MAX
-                                                && (after & confirmed_async) == 0;
-                                            let gr0_ok = match gr0_restore {
-                                                Some(orig_disabled) => {
-                                                    after != u32::MAX
-                                                        && ((after & 1) != 0) == orig_disabled
-                                                }
-                                                None => true,
-                                            };
-                                            sched_ok = async_ok && gr0_ok;
+                                            if let Some(after) =
+                                                Self::read_bar0_valid(eng, SCHED_DISABLE_REG)
+                                            {
+                                                let async_ok = (after & confirmed_async) == 0;
+                                                let gr0_ok = match gr0_restore {
+                                                    Some(orig_disabled) => {
+                                                        ((after & 1) != 0) == orig_disabled
+                                                    }
+                                                    None => true,
+                                                };
+                                                sched_ok = async_ok && gr0_ok;
+                                            }
                                         }
                                     }
                                     if sched_ok {
@@ -9645,20 +9679,35 @@ impl LiveEnginePool {
                                         // complete so subsequent escapes do not re-stop the
                                         // scrubber or preempt active runlists while waiting for
                                         // any surviving channel RC holds to clear. Deferred
-                                        // scheduler restores are retried independently below.
+                                        // scheduler restores and their runlist resubmissions are
+                                        // retried independently below.
                                         eng.ce_topo_hw_dirty = false;
                                         eng.ce_topo_switch_pending = false;
-                                        eng.ce_topo_async_sched_restore_mask =
-                                            exposed_async & rc_held;
+                                        let deferred_async = exposed_async & rc_held;
+                                        let deferred_gr0 = if (rc_held & 1) != 0
+                                            && eng.ce_topo_gr0_sched_restore == Some(false)
+                                        {
+                                            1
+                                        } else {
+                                            0
+                                        };
+                                        let deferred_mask = deferred_async | deferred_gr0;
+                                        eng.ce_topo_async_sched_restore_mask = deferred_async;
                                         if (rc_held & 1) == 0 {
                                             eng.ce_topo_gr0_sched_restore = None;
                                         }
                                         // Track all preempted client/UVM/GR runlists for
-                                        // confirmed resubmission below.
+                                        // confirmed resubmission once their scheduler bit is
+                                        // restored (immediately or after RC hold release).
+                                        let preempted = user_ce_runlists | gr_active_bit;
                                         let reenable_mask = confirmed_async
                                             | if gr0_restore == Some(false) { 1 } else { 0 };
-                                        eng.ce_topo_resubmit_mask |=
-                                            (user_ce_runlists | gr_active_bit) & reenable_mask;
+                                        eng.ce_topo_resubmit_mask |= (preempted
+                                            | eng.ce_topo_deferred_resubmit_mask)
+                                            & reenable_mask;
+                                        eng.ce_topo_deferred_resubmit_mask =
+                                            (eng.ce_topo_deferred_resubmit_mask | preempted)
+                                                & deferred_mask;
                                     }
                                 } else if let Some(orig_gr0_disabled) =
                                     eng.ce_topo_gr0_sched_restore
@@ -9666,61 +9715,43 @@ impl LiveEnginePool {
                                     // Unconfirmed reset: keep `ce_topo_hw_dirty` and
                                     // `ce_topo_switch_pending` set with CE runlists stopped;
                                     // restore GR0 only when not held by channel RC recovery.
-                                    if (eng.scrub_ce.pending_sched_restore_mask & 1) == 0 {
-                                        let sched_now = eng
-                                            .pci_read32_checked(SCHED_DISABLE_REG)
-                                            .unwrap_or(u32::MAX);
-                                        if sched_now != u32::MAX {
-                                            let want = if orig_gr0_disabled {
-                                                sched_now | 1
-                                            } else {
-                                                sched_now & !1
-                                            };
-                                            if eng
-                                                .pci_write32_checked(SCHED_DISABLE_REG, want)
-                                                .is_ok()
-                                            {
-                                                let after = eng
-                                                    .pci_read32_checked(SCHED_DISABLE_REG)
-                                                    .unwrap_or(u32::MAX);
-                                                if after != u32::MAX
-                                                    && ((after & 1) != 0) == orig_gr0_disabled
-                                                {
-                                                    eng.ce_topo_gr0_sched_restore = None;
-                                                }
-                                            }
-                                        }
+                                    if (eng.scrub_ce.pending_sched_restore_mask & 1) == 0
+                                        && Self::restore_sched_disable_bit(
+                                            eng,
+                                            1,
+                                            orig_gr0_disabled,
+                                        )
+                                    {
+                                        Self::finish_gr0_sched_restore(eng, orig_gr0_disabled);
                                     }
                                 }
-                            } else if sched0 != u32::MAX {
+                            } else if let Some(sched0) = sched0_opt {
                                 // Preempt or disable confirmation failed: restore prior scheduling
                                 // bits not currently held by channel RC recovery and verify before
                                 // treating hardware as clean.
                                 let rc_held = eng.scrub_ce.pending_sched_restore_mask;
                                 let restore_target = sched0 | rc_held;
                                 let verify_mask = disable_mask & !rc_held;
-                                let restore_ok = eng
+                                let restore_after = if eng
                                     .pci_write32_checked(SCHED_DISABLE_REG, restore_target)
                                     .is_ok()
-                                    && eng
-                                        .pci_read32_checked(SCHED_DISABLE_REG)
-                                        .is_ok_and(|after| {
-                                            after != u32::MAX
-                                                && (after & verify_mask)
-                                                    == (restore_target & verify_mask)
-                                        });
-                                if restore_ok {
+                                {
+                                    Self::read_bar0_valid(eng, SCHED_DISABLE_REG).filter(|&after| {
+                                        (after & verify_mask) == (restore_target & verify_mask)
+                                    })
+                                } else {
+                                    None
+                                };
+                                if let Some(after) = restore_after {
                                     if (rc_held & 1) == 0 {
                                         if let Some(orig_gr0_disabled) =
                                             eng.ce_topo_gr0_sched_restore
                                         {
-                                            let after = eng
-                                                .pci_read32_checked(SCHED_DISABLE_REG)
-                                                .unwrap_or(u32::MAX);
-                                            if after != u32::MAX
-                                                && ((after & 1) != 0) == orig_gr0_disabled
-                                            {
-                                                eng.ce_topo_gr0_sched_restore = None;
+                                            if ((after & 1) != 0) == orig_gr0_disabled {
+                                                Self::finish_gr0_sched_restore(
+                                                    eng,
+                                                    orig_gr0_disabled,
+                                                );
                                             }
                                         }
                                     }
@@ -9739,58 +9770,43 @@ impl LiveEnginePool {
                 if let Some(orig_gr0_disabled) = eng.ce_topo_gr0_sched_restore {
                     if !eng.ce_topo_hw_dirty
                         && (eng.scrub_ce.pending_sched_restore_mask & 1) == 0
+                        && Self::restore_sched_disable_bit(eng, 1, orig_gr0_disabled)
                     {
-                        let sched_now = eng
-                            .pci_read32_checked(SCHED_DISABLE_REG)
-                            .unwrap_or(u32::MAX);
-                        if sched_now != u32::MAX {
-                            let want = if orig_gr0_disabled {
-                                sched_now | 1
-                            } else {
-                                sched_now & !1
-                            };
-                            if eng.pci_write32_checked(SCHED_DISABLE_REG, want).is_ok() {
-                                let after = eng
-                                    .pci_read32_checked(SCHED_DISABLE_REG)
-                                    .unwrap_or(u32::MAX);
-                                if after != u32::MAX && ((after & 1) != 0) == orig_gr0_disabled {
-                                    eng.ce_topo_gr0_sched_restore = None;
-                                }
-                            }
-                        }
+                        Self::finish_gr0_sched_restore(eng, orig_gr0_disabled);
                     }
                 }
                 if !eng.ce_topo_hw_dirty && eng.ce_topo_async_sched_restore_mask != 0 {
                     eng.ce_topo_async_sched_restore_mask &= exposed_async;
+                    eng.ce_topo_deferred_resubmit_mask &= exposed_async | 1;
                     let rc_held = eng.scrub_ce.pending_sched_restore_mask;
                     let ready = eng.ce_topo_async_sched_restore_mask & !rc_held;
                     if ready != 0 {
-                        let sched_now = eng
-                            .pci_read32_checked(SCHED_DISABLE_REG)
-                            .unwrap_or(u32::MAX);
-                        if sched_now != u32::MAX {
+                        if let Some(sched_now) = Self::read_bar0_valid(eng, SCHED_DISABLE_REG) {
                             let target_sched = (sched_now & !ready) | rc_held;
                             if eng
                                 .pci_write32_checked(SCHED_DISABLE_REG, target_sched)
                                 .is_ok()
+                                && Self::read_bar0_valid(eng, SCHED_DISABLE_REG)
+                                    .is_some_and(|after| (after & ready) == 0)
                             {
-                                let after = eng
-                                    .pci_read32_checked(SCHED_DISABLE_REG)
-                                    .unwrap_or(u32::MAX);
-                                if after != u32::MAX && (after & ready) == 0 {
-                                    eng.ce_topo_async_sched_restore_mask &= !ready;
-                                }
+                                eng.ce_topo_async_sched_restore_mask &= !ready;
+                                let promote = eng.ce_topo_deferred_resubmit_mask & ready;
+                                eng.ce_topo_deferred_resubmit_mask &= !promote;
+                                eng.ce_topo_resubmit_mask |= promote;
                             }
                         }
                     }
                 }
                 if !eng.ce_topo_hw_dirty && eng.ce_topo_resubmit_mask != 0 {
+                    let rc_held = eng.scrub_ce.pending_sched_restore_mask;
                     let mut remaining = 0u32;
                     for rl in 0..13u32 {
-                        if (eng.ce_topo_resubmit_mask & (1u32 << rl)) != 0
-                            && runlists.submit_runlist(eng, gid, rl) != status::OK
+                        let bit = 1u32 << rl;
+                        if (eng.ce_topo_resubmit_mask & bit) != 0
+                            && ((rc_held & bit) != 0
+                                || runlists.submit_runlist(eng, gid, rl) != status::OK)
                         {
-                            remaining |= 1u32 << rl;
+                            remaining |= bit;
                         }
                     }
                     eng.ce_topo_resubmit_mask = remaining;
@@ -9829,6 +9845,7 @@ impl LiveEnginePool {
             || eng.ce_topo_resubmit_mask != 0
             || eng.ce_topo_gr0_sched_restore.is_some()
             || eng.ce_topo_async_sched_restore_mask != 0
+            || eng.ce_topo_deferred_resubmit_mask != 0
             || eng.scrub_ce.pending_sched_restore_mask != 0
         {
             return None;
@@ -9838,9 +9855,9 @@ impl LiveEnginePool {
             let mut ce_words = [0u32; 11];
             let mut ce_valid = true;
             for (i, &reg) in ce_regs.iter().enumerate() {
-                match eng.pci_read32_checked(u64::from(reg)) {
-                    Ok(v) if v != u32::MAX => ce_words[i] = v,
-                    _ => {
+                match Self::read_bar0_valid(eng, u64::from(reg)) {
+                    Some(v) => ce_words[i] = v,
+                    None => {
                         ce_valid = false;
                         break;
                     }

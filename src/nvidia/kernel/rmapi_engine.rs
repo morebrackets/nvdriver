@@ -444,6 +444,21 @@ struct PascalUserdBar1 {
     ready: bool,
 }
 
+/// Sentinel TSG group id for internal/UVM CE channels whose fault method buffers live until `deactivate()`.
+const METHOD_BUF_GROUP_INTERNAL: u32 = u32::MAX;
+
+/// Default GV100 fault method buffer size (`ce_fault_method_buffer_bytes(0x1ff)` = 16 KiB).
+const DEFAULT_GV100_METHOD_BUF_BYTES: u32 = 0x4000;
+
+/// One GV100 hidden-BAR2 fault method buffer slot (`kchangrpAllocFaultMethodBuffers`).
+#[derive(Clone, Copy)]
+pub struct Bar2MethodBuf {
+    pub group: u32,
+    pub va: u64,
+    pub vram: u64,
+    pub in_use: bool,
+}
+
 /// Live hardware state of one initialized GPU behind the RM API node.
 pub struct LiveEngine {
     pub active: bool,
@@ -452,6 +467,13 @@ pub struct LiveEngine {
     pub arch_mode: EngineArchMode,
     pub bar1_identity_base: u64,
     pub bar1_identity_bytes: u64,
+    /// Bound GV100 BAR2 layout (`bar2_setup::Plan`) used to map per-TSG/CE fault method buffers
+    /// into the hidden BAR2 VA aperture (`0x0200_0000..=0x0a09_0fff`) so `HUB_CE_SHIM` (`0x38`)
+    /// never faults on `BAR2` (`ENG_ID = 5`) during TSG preemption.
+    pub bar2_plan: Option<nv_rs_core::mmu::bar2_setup::Plan>,
+    pub bar2_hidden_next: u64,
+    pub method_buf_bytes: u32,
+    pub method_bufs: KernelVec<Bar2MethodBuf>,
     pascal_userd_bar1: Option<PascalUserdBar1>,
     pub num_channels: u32,
     /// Top-down internal VRAM allocator (instance blocks, dummy page, runlists).
@@ -601,6 +623,10 @@ impl LiveEngine {
             arch_mode: EngineArchMode::VoltaGv100,
             bar1_identity_base: 0,
             bar1_identity_bytes: 0,
+            bar2_plan: None,
+            bar2_hidden_next: 0,
+            method_buf_bytes: DEFAULT_GV100_METHOD_BUF_BYTES,
+            method_bufs: KernelVec::new(),
             pascal_userd_bar1: None,
             num_channels: 0x1000,
             vram_cursor: 0x7_fd00_0000,
@@ -693,6 +719,7 @@ impl LiveEngine {
         self.tsg_gr_ctxs.clear_and_free();
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
+        self.method_bufs.clear_and_free();
         for rl in self.uvm_rl_entries.iter_mut() {
             rl.clear_and_free();
         }
@@ -1731,9 +1758,8 @@ impl LiveEngine {
             return None;
         }
         let inst = self.alloc_vram(0x1000, 0x1000)?;
-        let mb = self.alloc_vram(0x1000, 0x1000)?;
+        let mb = self.alloc_gv100_method_buffer_single(METHOD_BUF_GROUP_INTERNAL)?;
         self.pramin_zero(inst, 0x1000);
-        self.pramin_zero(mb, 0x1000);
 
         let pdb_lo = ((pde3 as u32) & !0xfff) | 0xc00;
         let pdb_hi = (pde3 >> 32) as u32;
@@ -2163,11 +2189,28 @@ impl LiveEngine {
         bar1_bytes: u64,
         vram_usable: u64,
         golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
+        bar2_plan: &nv_rs_core::mmu::bar2_setup::Plan,
         runlists: &dyn RunlistOwner,
     ) {
         self.gpu_id = gpu_id;
         self.pci = pci;
         self.arch_mode = EngineArchMode::VoltaGv100;
+        let ce_caps = self.rd32(u64::from(
+            nv_rs_core::mmu::placement::COPY_ENGINE_0_CAPABILITIES,
+        ));
+        let computed_mb = if ce_caps != 0 && ce_caps != u32::MAX {
+            nv_rs_core::mmu::placement::ce_fault_method_buffer_bytes(ce_caps)
+        } else {
+            0
+        };
+        self.bar2_plan = Some(*bar2_plan);
+        self.bar2_hidden_next = bar2_plan.inputs().hidden_base;
+        self.method_buf_bytes = if computed_mb >= 0x1000 && (computed_mb & 0xfff) == 0 {
+            computed_mb
+        } else {
+            DEFAULT_GV100_METHOD_BUF_BYTES
+        };
+        self.method_bufs.clear_and_free();
         let mut hw_pce_key = 0u64;
         for i in 0..9u64 {
             hw_pce_key |= u64::from(self.rd32(0x10_4040 + i * 4) & 0xf) << (i * 4);
@@ -2455,14 +2498,13 @@ impl LiveEngine {
             unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 4) };
             return;
         };
-        let Some(mb_vram) = self.alloc_vram(0x1000, 0x1000) else {
+        let Some(mb_va) = self.alloc_gv100_method_buffer_single(METHOD_BUF_GROUP_INTERNAL) else {
             unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 5) };
             return;
         };
         self.pramin_zero(ring_vram, 0x3000);
         self.pramin_zero(userd_vram, 0x1000);
         self.pramin_zero(inst_vram, 0x1000);
-        self.pramin_zero(mb_vram, 0x1000);
 
         if self
             .map_v2_range_in_pde0(pde0, SCRUB_GPFIFO_VA, ring_vram, 0x3000)
@@ -2511,8 +2553,8 @@ impl LiveEngine {
         self.pramin_write32(inst_vram + 0xf8, 0x1000_3080);
         self.pramin_write32(inst_vram + 0xfc, 0);
         self.pramin_write32(inst_vram + 0x218, 0);
-        self.pramin_write32(inst_vram + 0x220, mb_vram as u32);
-        self.pramin_write32(inst_vram + 0x224, (mb_vram >> 32) as u32);
+        self.pramin_write32(inst_vram + 0x220, mb_va as u32);
+        self.pramin_write32(inst_vram + 0x224, (mb_va >> 32) as u32);
         self.flush_bus();
         if !self.flush_tlb(pde3) {
             unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 8) };
@@ -3052,7 +3094,10 @@ impl LiveEngine {
             let _ = self.rd32(0x2100);
             self.flush_bus();
             let _ = nv_rs_core::gpu::gr_golden::wait_gr_idle(self);
+            self.unmap_bar2_method_buffers(None);
         }
+        self.bar2_plan = None;
+        self.bar2_hidden_next = 0;
         self.disarm_pgraph_irq();
         // Keep `bound_irq_handle` intact across deactivate/reactivate: `irq_adapter`
         // keeps `owner->context` bound to this `LiveEngine` slot and returns `-EBUSY`
@@ -3128,6 +3173,20 @@ impl LiveEngine {
         self.wr32(0x13_9064 + off, 0x7_ffff);
     }
 
+    #[inline(never)]
+    fn poll_mmu_invalidate_ctrl(&self, mask: u32) -> Result<(), NvStatus> {
+        for _ in 0..10_000 {
+            let v = self.pci_read32_checked(0x10_0c80)?;
+            if v == u32::MAX {
+                return Err(status::INVALID_STATE);
+            }
+            if v & mask != 0 {
+                return Ok(());
+            }
+        }
+        Err(status::TIMEOUT)
+    }
+
     /// Issues an architecture-exact GPU MMU TLB invalidate + FB flush:
     /// - Maxwell (`GM107`–`GM206`): `_nv040940rm` + `_nv040663rm` (`0x100cb8` only, never `0x100cec`).
     /// - Pascal (`GP100`–`GP108`): `_nv040941rm` + `_nv040663rm` (`0x100cb8` + `0x100cec`).
@@ -3191,39 +3250,13 @@ impl LiveEngine {
             }
             EngineArchMode::VoltaGv100 | EngineArchMode::GspRm(_) => {}
         }
-        let mut ready = false;
-        for _ in 0..10_000 {
-            let v = self.pci_read32_checked(0x10_0c80)?;
-            if v == u32::MAX {
-                return Err(status::INVALID_STATE);
-            }
-            if v & 0x00ff_0000 != 0 {
-                ready = true;
-                break;
-            }
-        }
-        if !ready {
-            return Err(status::TIMEOUT);
-        }
+        self.poll_mmu_invalidate_ctrl(0x00ff_0000)?;
         let lo = (((pdb_phys >> 12) as u32) << 4) | 0x2;
         let hi = ((pdb_phys >> 40) & 0xf_ffff) as u32;
         self.pci_write32_checked(0x10_0cb8, lo)?;
         self.pci_write32_checked(0x10_0cec, hi)?;
         self.pci_write32_checked(0x10_0cbc, 0x8000_00c3)?;
-        let mut acked = false;
-        for _ in 0..10_000 {
-            let v = self.pci_read32_checked(0x10_0c80)?;
-            if v == u32::MAX {
-                return Err(status::INVALID_STATE);
-            }
-            if v & 0x8000 != 0 {
-                acked = true;
-                break;
-            }
-        }
-        if !acked {
-            return Err(status::TIMEOUT);
-        }
+        self.poll_mmu_invalidate_ctrl(0x8000)?;
         // GV100 requires 2 post-invalidate membars to flush HSHUB (`uvm_volta.c:73-76`, bug 1975028).
         self.flush_bus_checked()?;
         self.flush_bus_checked()?;
@@ -3745,6 +3778,10 @@ impl LiveEngine {
         } else {
             EngineArchMode::Pascal(profile.id)
         };
+        self.bar2_plan = None;
+        self.bar2_hidden_next = 0;
+        self.method_buf_bytes = 0x1000;
+        self.method_bufs.clear_and_free();
         self.num_channels = profile.max_channels;
         let (cursor, floor, _video_last) = nv_rs_core::mmu::vram::legacy_vram_window(vram_bytes);
         self.vram_floor = floor;
@@ -4269,6 +4306,223 @@ fn preempt_wait_loop(
     }
 }
 
+impl LiveEngine {
+    #[inline(never)]
+    fn bar2_write_pte(
+        &self,
+        plan: &nv_rs_core::mmu::bar2_setup::Plan,
+        va: u64,
+        pte: u64,
+    ) -> Result<(), NvStatus> {
+        let at = plan
+            .entry_offset(va)
+            .map_err(nv_rs_core::mmu::bar2_setup::status)?;
+        crate::bar2_io::write32(self.pci, at, pte as u32)?;
+        crate::bar2_io::write32(self.pci, at + 4, (pte >> 32) as u32)
+    }
+
+    /// Flushes BAR2 PTE updates and invalidates GV100's BAR2 HUB TLB (`_nv040843rm`:
+    /// `INVALIDATE_BAR = 0x8000_0005` on `plan.page_directory()`).
+    #[inline(never)]
+    fn bar2_flush_and_invalidate(
+        &mut self,
+        plan: &nv_rs_core::mmu::bar2_setup::Plan,
+    ) -> Result<(), NvStatus> {
+        if let Some(flush_va) = plan.flush_pointer_va() {
+            let _ = crate::bar2_io::read32(self.pci, flush_va as u32)?;
+        }
+        self.flush_bus_checked()?;
+        self.poll_mmu_invalidate_ctrl(0x00ff_0000)?;
+        let root = plan.page_directory();
+        self.pci_write32_checked(0x10_0cb8, ((root >> 12) as u32) << 4)?;
+        self.pci_write32_checked(0x10_0cec, ((root >> 40) as u32) & 0xf_ffff)?;
+        self.pci_write32_checked(0x10_0cbc, 0x8000_0005)?;
+        self.poll_mmu_invalidate_ctrl(0x8000)?;
+        self.flush_bus_checked()
+    }
+
+    #[inline(never)]
+    fn bar2_map_method_buf_pages(
+        &self,
+        plan: &nv_rs_core::mmu::bar2_setup::Plan,
+        va: u64,
+        vram: u64,
+        bytes: u32,
+    ) -> Result<(), NvStatus> {
+        let pages = bytes / 0x1000;
+        let mut p = 0u32;
+        while p < pages {
+            let off = u64::from(p) * 0x1000;
+            let pte = nv_rs_core::mmu::bar2_setup::page_entry(vram + off)
+                .map_err(nv_rs_core::mmu::bar2_setup::status)?;
+            if let Err(err) = self.bar2_write_pte(plan, va + off, pte) {
+                let mut r = 0u32;
+                while r < p {
+                    let _ = self.bar2_write_pte(
+                        plan,
+                        va + u64::from(r) * 0x1000,
+                        nv_rs_core::mmu::bar2_setup::SPARSE_PTE,
+                    );
+                    r += 1;
+                }
+                return Err(err);
+            }
+            p += 1;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn bar2_unmap_method_buf_pages(
+        &self,
+        plan: &nv_rs_core::mmu::bar2_setup::Plan,
+        va: u64,
+        bytes: u32,
+    ) {
+        let pages = bytes / 0x1000;
+        let mut p = 0u32;
+        while p < pages {
+            let _ = self.bar2_write_pte(
+                plan,
+                va + u64::from(p) * 0x1000,
+                nv_rs_core::mmu::bar2_setup::SPARSE_PTE,
+            );
+            p += 1;
+        }
+    }
+
+    #[inline(never)]
+    fn rollback_method_buf_slot(&mut self, plan: &nv_rs_core::mmu::bar2_setup::Plan, idx: usize) {
+        if let Some(slot) = self.method_bufs.as_mut_slice().get_mut(idx) {
+            let va = slot.va;
+            slot.in_use = false;
+            slot.group = 0;
+            let bytes = self.method_buf_bytes;
+            self.bar2_unmap_method_buf_pages(plan, va, bytes);
+        }
+    }
+
+    /// Allocates or recycles one `method_buf_bytes` (16 KiB on GV100) VRAM fault method buffer
+    /// and writes its hidden-BAR2 PTEs without issuing the BAR2 flush/TLB invalidate yet.
+    #[inline(never)]
+    fn alloc_bar2_method_buf_slot(
+        &mut self,
+        plan: &nv_rs_core::mmu::bar2_setup::Plan,
+        group: u32,
+    ) -> Result<usize, NvStatus> {
+        let bytes = self.method_buf_bytes;
+        let bytes_u64 = u64::from(bytes);
+        if bytes < 0x1000 || (bytes & 0xfff) != 0 {
+            return Err(status::INVALID_STATE);
+        }
+        let mut reuse_idx: Option<usize> = None;
+        for (idx, slot) in self.method_bufs.as_slice().iter().enumerate() {
+            if !slot.in_use {
+                reuse_idx = Some(idx);
+                break;
+            }
+        }
+        if let Some(idx) = reuse_idx {
+            let (va, vram) = {
+                let slot = self.method_bufs.as_slice()[idx];
+                (slot.va, slot.vram)
+            };
+            self.pramin_zero_checked(vram, bytes_u64)?;
+            self.flush_bus_checked()?;
+            self.bar2_map_method_buf_pages(plan, va, vram, bytes)?;
+            let slot = &mut self.method_bufs.as_mut_slice()[idx];
+            slot.group = group;
+            slot.in_use = true;
+            return Ok(idx);
+        }
+        let hidden_base = plan.inputs().hidden_base;
+        let hidden_limit = plan.inputs().hidden_limit;
+        let va = self.bar2_hidden_next;
+        if hidden_base == 0
+            || hidden_limit < hidden_base
+            || va < hidden_base
+            || va
+                .checked_add(bytes_u64 - 1)
+                .is_none_or(|end| end > hidden_limit)
+        {
+            return Err(status::NO_MEMORY);
+        }
+        let saved_cursor = self.vram_cursor;
+        let vram = self.alloc_vram(bytes_u64, 0x1000).ok_or(status::NO_MEMORY)?;
+        if let Err(err) = self
+            .pramin_zero_checked(vram, bytes_u64)
+            .and_then(|()| self.flush_bus_checked())
+            .and_then(|()| self.bar2_map_method_buf_pages(plan, va, vram, bytes))
+        {
+            self.vram_cursor = saved_cursor;
+            return Err(err);
+        }
+        let idx = self.method_bufs.len();
+        if self
+            .method_bufs
+            .push(Bar2MethodBuf {
+                group,
+                va,
+                vram,
+                in_use: true,
+            })
+            .is_none()
+        {
+            self.bar2_unmap_method_buf_pages(plan, va, bytes);
+            let _ = self.bar2_flush_and_invalidate(plan);
+            self.vram_cursor = saved_cursor;
+            return Err(status::NO_MEMORY);
+        }
+        self.bar2_hidden_next = va + bytes_u64;
+        Ok(idx)
+    }
+
+    #[inline(never)]
+    fn alloc_gv100_method_buffer_single(&mut self, group: u32) -> Option<u64> {
+        let Some(plan) = self.bar2_plan else {
+            let vram = self.alloc_vram(0x1000, 0x1000)?;
+            self.pramin_zero(vram, 0x1000);
+            return Some(vram);
+        };
+        let idx = self.alloc_bar2_method_buf_slot(&plan, group).ok()?;
+        if self.bar2_flush_and_invalidate(&plan).is_err() {
+            self.rollback_method_buf_slot(&plan, idx);
+            let _ = self.bar2_flush_and_invalidate(&plan);
+            return None;
+        }
+        Some(self.method_bufs.as_slice()[idx].va)
+    }
+
+    #[inline(never)]
+    fn unmap_bar2_method_buffers(&mut self, group: Option<u32>) {
+        let Some(plan) = self.bar2_plan else {
+            return;
+        };
+        let bytes = self.method_buf_bytes;
+        let mut any = false;
+        let len = self.method_bufs.len();
+        for idx in 0..len {
+            let (matched, va) = {
+                let slot = self.method_bufs.as_slice()[idx];
+                (
+                    slot.in_use && group.is_none_or(|target| slot.group == target),
+                    slot.va,
+                )
+            };
+            if matched {
+                self.bar2_unmap_method_buf_pages(&plan, va, bytes);
+                let slot = &mut self.method_bufs.as_mut_slice()[idx];
+                slot.in_use = false;
+                slot.group = 0;
+                any = true;
+            }
+        }
+        if any {
+            let _ = self.bar2_flush_and_invalidate(&plan);
+        }
+    }
+}
+
 impl Engine for LiveEngine {
     fn present(&self, gpu: u32) -> bool {
         self.active && self.gpu_id == gpu
@@ -4486,8 +4740,27 @@ impl Engine for LiveEngine {
     fn method_buffers_alloc(
         &mut self,
         _gpu: u32,
-        _group: u32,
+        group: u32,
     ) -> Result<[u64; RUNQUEUES], NvStatus> {
+        if let Some(plan) = self.bar2_plan {
+            let s0 = self.alloc_bar2_method_buf_slot(&plan, group)?;
+            let s1 = match self.alloc_bar2_method_buf_slot(&plan, group) {
+                Ok(s) => s,
+                Err(err) => {
+                    self.rollback_method_buf_slot(&plan, s0);
+                    let _ = self.bar2_flush_and_invalidate(&plan);
+                    return Err(err);
+                }
+            };
+            if let Err(err) = self.bar2_flush_and_invalidate(&plan) {
+                self.rollback_method_buf_slot(&plan, s1);
+                self.rollback_method_buf_slot(&plan, s0);
+                let _ = self.bar2_flush_and_invalidate(&plan);
+                return Err(err);
+            }
+            let slice = self.method_bufs.as_slice();
+            return Ok([slice[s0].va, slice[s1].va]);
+        }
         let b0 = self.alloc_vram(0x1000, 0x1000).ok_or(status::NO_MEMORY)?;
         let b1 = self.alloc_vram(0x1000, 0x1000).ok_or(status::NO_MEMORY)?;
         self.pramin_zero(b0, 0x1000);
@@ -4501,6 +4774,7 @@ impl Engine for LiveEngine {
                 slot.active = false;
             }
         }
+        self.unmap_bar2_method_buffers(Some(group));
     }
 
     fn instance_alloc(&mut self, _gpu: u32, _channel: u32) -> Result<Instance, NvStatus> {
@@ -5258,6 +5532,7 @@ impl LiveEnginePool {
         bar1_bytes: u64,
         vram_usable: u64,
         golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
+        bar2_plan: &nv_rs_core::mmu::bar2_setup::Plan,
         runlists: &dyn RunlistOwner,
     ) {
         if self
@@ -5285,6 +5560,7 @@ impl LiveEnginePool {
                 bar1_bytes,
                 vram_usable,
                 golden,
+                bar2_plan,
                 runlists,
             );
         }

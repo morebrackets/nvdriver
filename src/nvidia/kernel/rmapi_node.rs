@@ -1877,6 +1877,7 @@ pub(crate) unsafe fn activate_runtime(
     vram_usable: u64,
     nvlink_ready: bool,
     golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
+    bar2_plan: &nv_rs_core::mmu::bar2_setup::Plan,
 ) {
     unsafe {
         unsafe extern "C" {
@@ -1912,6 +1913,7 @@ pub(crate) unsafe fn activate_runtime(
             bar1_bytes,
             clamped_vram,
             golden,
+            bar2_plan,
             &node.classes.channels,
         );
         if nvlink_ready {

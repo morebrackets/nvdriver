@@ -770,6 +770,7 @@ pub(crate) fn run_runtime_hold(
                 computed.usable,
                 nvlink_ready,
                 golden,
+                plan,
             );
             loop {
                 match nv_rs_runtime_park_wait(pci) {

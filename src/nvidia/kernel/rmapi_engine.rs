@@ -778,6 +778,11 @@ pub struct LiveEngine {
     /// disabled GR0; retained across retries until GR0 scheduling restoration is verified
     /// independently of whether GR0 still has active client channels.
     pub ce_topo_gr0_sched_restore: Option<bool>,
+    /// Bitmask of exposed async CE runlists (bits 6..=12) whose post-switch scheduler re-enable
+    /// was deferred because channel RC recovery still held their `SCHED_DISABLE` bits when the
+    /// hardware topology switch committed. Retried without repeating the hardware switch once
+    /// each bit clears from `scrub_ce.pending_sched_restore_mask`.
+    pub ce_topo_async_sched_restore_mask: u32,
     /// Preserves the requirement to reinitialize the internal CE3 scrubber after a topology
     /// switch (or failed preempt rollback) across retries once `stop_scrub_ce` has cleared
     /// `scrub_ce.active`. Cleared only after confirmed retirement and scrubber restart.
@@ -986,6 +991,7 @@ impl LiveEngine {
             ce_topo_hw_dirty: false,
             ce_topo_resubmit_mask: 0,
             ce_topo_gr0_sched_restore: None,
+            ce_topo_async_sched_restore_mask: 0,
             ce_topo_restart_scrub: false,
             bar1_ext_pdb: 0,
             bar1_ext_pde1: 0,
@@ -5001,6 +5007,7 @@ impl LiveEngine {
         self.ce_topo_hw_dirty = false;
         self.ce_topo_resubmit_mask = 0;
         self.ce_topo_gr0_sched_restore = None;
+        self.ce_topo_async_sched_restore_mask = 0;
         self.ce_topo_restart_scrub = false;
         // VRAM window is reset below; previously allocated scrubber backing and pending
         // scheduling masks belong to the prior activation and must not be reused.
@@ -9360,18 +9367,24 @@ impl LiveEnginePool {
     }
 
     /// Returns `true` if any active NVLink-ready engine still has an unconfirmed CE topology
-    /// switch, dirty CE hardware state, pending runlist resubmission, or scrubber restart.
+    /// switch, dirty CE hardware state, pending scheduler restoration, runlist resubmission,
+    /// or scrubber restart.
     pub fn any_ce_topology_pending(&self) -> bool {
         self.engines.iter().any(|eng| {
             eng.active
                 && eng.nvlink_ready
-                && (eng.ce_topo_switch_pending
-                    || eng.ce_topo_hw_dirty
-                    || eng.ce_topo_resubmit_mask != 0
-                    || eng.ce_topo_gr0_sched_restore.is_some()
-                    || eng.ce_topo_restart_scrub
-                    || eng.scrub_ce.pending_sched_restore_mask != 0)
+                && Self::has_pending_ce_topology(eng)
         })
+    }
+
+    fn has_pending_ce_topology(eng: &LiveEngine) -> bool {
+        eng.ce_topo_switch_pending
+            || eng.ce_topo_hw_dirty
+            || eng.ce_topo_resubmit_mask != 0
+            || eng.ce_topo_gr0_sched_restore.is_some()
+            || eng.ce_topo_async_sched_restore_mask != 0
+            || eng.ce_topo_restart_scrub
+            || eng.scrub_ce.pending_sched_restore_mask != 0
     }
 
     /// Retries any pending GV100 CE topology switch, failed CE reset recovery, unconfirmed
@@ -9422,12 +9435,7 @@ impl LiveEnginePool {
                     }
                 }
             }
-            let has_pending_recovery = eng.ce_topo_hw_dirty
-                || eng.ce_topo_switch_pending
-                || eng.ce_topo_resubmit_mask != 0
-                || eng.ce_topo_gr0_sched_restore.is_some()
-                || eng.ce_topo_restart_scrub
-                || eng.scrub_ce.pending_sched_restore_mask != 0;
+            let has_pending_recovery = Self::has_pending_ce_topology(eng);
             if num_peers > 0 || has_pending_recovery {
                 let mut max_links = 0u32;
                 for p in 0..num_peers {
@@ -9438,6 +9446,7 @@ impl LiveEnginePool {
                 let fused_off = nvl::nvlink_is_fused_off(eng);
                 let topo =
                     nvl::select_gv100_pce2lce_topology(fused_off, 0, max_links, num_peers as u32);
+                let exposed_async = ((topo.expose_ce_mask & 0xfc) >> 2) << 6;
                 let mut topo_key = 0u64;
                 for i in 0..9usize {
                     topo_key |= u64::from(topo.pce2lce[i] & 0xf) << (i * 4);
@@ -9590,8 +9599,7 @@ impl LiveEnginePool {
                                     // Honor any outstanding channel RC scheduler-disable holds:
                                     // never clear a bit still owned by RC recovery.
                                     let rc_held = eng.scrub_ce.pending_sched_restore_mask;
-                                    let confirmed_async =
-                                        (((topo.expose_ce_mask & 0xfc) >> 2) << 6) & !rc_held;
+                                    let confirmed_async = exposed_async & !rc_held;
                                     let gr0_restore = if (rc_held & 1) == 0 {
                                         eng.ce_topo_gr0_sched_restore
                                     } else {
@@ -9631,19 +9639,17 @@ impl LiveEnginePool {
                                         }
                                     }
                                     if sched_ok {
-                                        let exposed_async =
-                                            ((topo.expose_ce_mask & 0xfc) >> 2) << 6;
-                                        let rc_held_exposed = rc_held & (exposed_async | 1);
                                         eng.ce_pce2lce_key = topo_key;
                                         // Hardware map verification and non-held scheduler
-                                        // restoration succeeded: clear `ce_topo_hw_dirty` so
-                                        // unaffected runlists recover and CE3 restarts, while
-                                        // `pending_sched_restore_mask` keeps snapshot blocking
-                                        // and topology retries active until RC holds clear.
+                                        // restoration succeeded: mark the hardware switch itself
+                                        // complete so subsequent escapes do not re-stop the
+                                        // scrubber or preempt active runlists while waiting for
+                                        // any surviving channel RC holds to clear. Deferred
+                                        // scheduler restores are retried independently below.
                                         eng.ce_topo_hw_dirty = false;
-                                        if rc_held_exposed == 0 {
-                                            eng.ce_topo_switch_pending = false;
-                                        }
+                                        eng.ce_topo_switch_pending = false;
+                                        eng.ce_topo_async_sched_restore_mask =
+                                            exposed_async & rc_held;
                                         if (rc_held & 1) == 0 {
                                             eng.ce_topo_gr0_sched_restore = None;
                                         }
@@ -9726,9 +9732,10 @@ impl LiveEnginePool {
                         }
                     }
                 }
-                // Independently retry any unresolved GR0 scheduler restore obligation (when not
-                // held by channel RC recovery), post-switch runlist resubmissions, and pending
-                // scrubber restarts.
+                // Independently retry any unresolved GR0 or exposed-async-CE scheduler restore
+                // obligations (once not held by channel RC recovery), post-switch runlist
+                // resubmissions, and pending scrubber restarts without repeating the hardware
+                // topology switch.
                 if let Some(orig_gr0_disabled) = eng.ce_topo_gr0_sched_restore {
                     if !eng.ce_topo_hw_dirty
                         && (eng.scrub_ce.pending_sched_restore_mask & 1) == 0
@@ -9748,6 +9755,30 @@ impl LiveEnginePool {
                                     .unwrap_or(u32::MAX);
                                 if after != u32::MAX && ((after & 1) != 0) == orig_gr0_disabled {
                                     eng.ce_topo_gr0_sched_restore = None;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !eng.ce_topo_hw_dirty && eng.ce_topo_async_sched_restore_mask != 0 {
+                    eng.ce_topo_async_sched_restore_mask &= exposed_async;
+                    let rc_held = eng.scrub_ce.pending_sched_restore_mask;
+                    let ready = eng.ce_topo_async_sched_restore_mask & !rc_held;
+                    if ready != 0 {
+                        let sched_now = eng
+                            .pci_read32_checked(SCHED_DISABLE_REG)
+                            .unwrap_or(u32::MAX);
+                        if sched_now != u32::MAX {
+                            let target_sched = (sched_now & !ready) | rc_held;
+                            if eng
+                                .pci_write32_checked(SCHED_DISABLE_REG, target_sched)
+                                .is_ok()
+                            {
+                                let after = eng
+                                    .pci_read32_checked(SCHED_DISABLE_REG)
+                                    .unwrap_or(u32::MAX);
+                                if after != u32::MAX && (after & ready) == 0 {
+                                    eng.ce_topo_async_sched_restore_mask &= !ready;
                                 }
                             }
                         }
@@ -9797,6 +9828,7 @@ impl LiveEnginePool {
             || eng.ce_topo_hw_dirty
             || eng.ce_topo_resubmit_mask != 0
             || eng.ce_topo_gr0_sched_restore.is_some()
+            || eng.ce_topo_async_sched_restore_mask != 0
             || eng.scrub_ce.pending_sched_restore_mask != 0
         {
             return None;

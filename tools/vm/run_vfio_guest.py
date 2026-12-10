@@ -893,17 +893,56 @@ def run_qemu_streaming(
         )
         assert proc.stdout is not None
         fd = proc.stdout.fileno()
+
+        def _drain_available(wait_s: float = 0.0) -> bool:
+            """Read and fsync any available bytes from `fd`; return False on EOF."""
+            while True:
+                r, _, _ = select.select([fd], [], [], wait_s)
+                if not r:
+                    return True
+                data = os.read(fd, 4096)
+                if not data:
+                    return False
+                chunks.append(data)
+                log_f.write(data)
+                os.fsync(log_f.fileno())
+                wait_s = 0.0
+
+        def _stop_and_drain(drain_output: bool) -> None:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+                term_deadline = time.monotonic() + 5.0
+                while proc.poll() is None and time.monotonic() < term_deadline:
+                    if drain_output:
+                        if not _drain_available(min(0.1, max(0.0, term_deadline - time.monotonic()))):
+                            break
+                    else:
+                        try:
+                            proc.wait(timeout=max(0.0, term_deadline - time.monotonic()))
+                        except subprocess.TimeoutExpired:
+                            pass
+                        break
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+            if drain_output:
+                _drain_available(0.0)
+
         try:
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     timed_out = True
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.wait(timeout=5)
+                    _stop_and_drain(drain_output=True)
                     break
                 ready, _, _ = select.select([fd], [], [], min(0.25, remaining))
                 if ready:
@@ -914,19 +953,11 @@ def run_qemu_streaming(
                     log_f.write(data)
                     os.fsync(log_f.fileno())
                 elif proc.poll() is not None:
-                    # Drain any trailing buffered bytes after child exit.
-                    while True:
-                        r2, _, _ = select.select([fd], [], [], 0)
-                        if not r2:
-                            break
-                        data = os.read(fd, 4096)
-                        if not data:
-                            break
-                        chunks.append(data)
-                        log_f.write(data)
-                        os.fsync(log_f.fileno())
+                    _drain_available(0.0)
                     break
         finally:
+            if proc.poll() is None:
+                _stop_and_drain(drain_output=False)
             proc.stdout.close()
         rc = None if timed_out else proc.wait(timeout=5)
     return b"".join(chunks).decode(errors="replace"), rc, timed_out

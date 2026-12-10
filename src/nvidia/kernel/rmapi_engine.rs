@@ -5002,6 +5002,9 @@ impl LiveEngine {
         self.ce_topo_resubmit_mask = 0;
         self.ce_topo_gr0_sched_restore = None;
         self.ce_topo_restart_scrub = false;
+        // VRAM window is reset below; previously allocated scrubber backing and pending
+        // scheduling masks belong to the prior activation and must not be reused.
+        self.scrub_ce = ScrubCeState::empty();
         self.reset_mig_and_pmu_defaults(false);
         self.bar1_identity_base = bar1_base;
         self.bar1_identity_bytes = bar1_bytes;
@@ -9615,7 +9618,16 @@ impl LiveEnginePool {
                                                     == (sched0 & disable_mask)
                                         });
                                 if restore_ok {
-                                    eng.ce_topo_gr0_sched_restore = None;
+                                    if let Some(orig_gr0_disabled) = eng.ce_topo_gr0_sched_restore {
+                                        let after = eng
+                                            .pci_read32_checked(SCHED_DISABLE_REG)
+                                            .unwrap_or(u32::MAX);
+                                        if after != u32::MAX
+                                            && ((after & 1) != 0) == orig_gr0_disabled
+                                        {
+                                            eng.ce_topo_gr0_sched_restore = None;
+                                        }
+                                    }
                                 } else {
                                     eng.ce_topo_hw_dirty = true;
                                     on_ce_changed(gid);

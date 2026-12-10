@@ -496,6 +496,15 @@ impl PowerCapGovernor {
         self.closed_loop_cap = cap.clamp(self.floor_ndiv, target_ndiv);
         self.closed_loop_cap
     }
+
+    /// Synchronizes `closed_loop_cap` down to an externally applied clock cap (such as a thermal
+    /// clamp) so releasing that clamp resumes ramping by at most one governor up-step from the
+    /// applied NDIV.
+    pub fn clamp_closed_loop_cap(&mut self, max_ndiv: u16) {
+        if self.closed_loop_cap > max_ndiv {
+            self.closed_loop_cap = max_ndiv;
+        }
+    }
 }
 
 /// Thermal policy thresholds (`SFXP24_8` `NvTemp`) and throttle evaluation.

@@ -2787,21 +2787,12 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         );
                                     }
                                 }
-                                // Upload required VFE/PMGR board-object groups before VOLT
-                                // (`VFE -> PMGR -> VOLT`), deferring optional PMGR copy-out
-                                // polling until after VOLT startup so an absent INA3221 or
-                                // copy-out timeout cannot poison VOLT's shared FBQ transport.
-                                #[cfg(not(nv_rs_edu_guest))]
-                                let pmgr_poll_pending =
-                                    if unsafe { nv_rs_v100_pmu_power() } || ina3221_loc.is_none() {
-                                        runtime_pmu_power_upload_groups(&mut io)
-                                    } else {
-                                        drop(field!(io, pmu_vbios).take());
-                                        None
-                                    };
 
                                 // 3) Optional RM_PMU_UNIT_VOLT (0x0e) Level-3 HS voltage scaling
-                                //    when `v100_p0_volt_uv` is explicitly requested. By default
+                                //    when `v100_p0_volt_uv` is explicitly requested. Run VOLT
+                                //    startup BEFORE optional PMGR table upload/polling so a PMGR
+                                //    timeout cannot latch the shared FBQ transport failed and
+                                //    block VOLT initialization (matching pre-PR startup order). By default
                                 //    (0), keep the PMU untouched for clean detach and cap GPC
                                 //    NDIV to 172 (1290 MHz) so all 8 silicon bins stay 100% stable.
                                 //    Any pending PMU VOLT rollback from an earlier session whose P0
@@ -2862,11 +2853,24 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                             ),
                                         )
                                     };
-                                // 3b) Optional PMGR power copy-out polling after VOLT startup.
+                                // 3b) Optional PMGR board-object upload + power polling after VOLT
+                                //     startup so a PMGR upload/copy-out timeout can never poison
+                                //     VOLT's shared FBQ transport.
                                 #[cfg(not(nv_rs_edu_guest))]
-                                if let Some((mask, count, done)) = pmgr_poll_pending {
-                                    runtime_pmu_power_poll_status(&mut io, mask, count, done);
+                                {
+                                    if unsafe { nv_rs_v100_pmu_power() } || ina3221_loc.is_none() {
+                                        if let Some((mask, count, done)) =
+                                            runtime_pmu_power_upload_groups(&mut io)
+                                        {
+                                            runtime_pmu_power_poll_status(
+                                                &mut io, mask, count, done,
+                                            );
+                                        }
+                                    } else {
+                                        drop(field!(io, pmu_vbios).take());
+                                    }
                                 }
+                                let mut pending_volt_drop_uv: Option<u32> = None;
                                 // The cap is driver policy; when it lowers the operator's
                                 // request and the capped clock is in effect, say so next to
                                 // the boost line instead of letting that line look like the
@@ -3126,9 +3130,17 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         let mut retune_khz = None;
                                         let mut retune_saved = None;
                                         let mut retune_failed = false;
+                                        // Gate clocks above the boot-voltage clamp on the rail
+                                        // actually applied now, not solely the startup flag, so
+                                        // a sysfs write after a power-cap voltage downstep cannot
+                                        // apply a clock above what the live rail supports.
+                                        let live_volt_supports_req = volt_raised
+                                            && live_volt_uv.is_some_and(|v| {
+                                                v >= pmu_volt::target_volt_uv_for_ndiv(new_req_gpc)
+                                            });
                                         let gpc_step = gpc_clamp_notice.retune_with_cap_dirty(
                                             new_req_gpc,
-                                            volt_raised,
+                                            live_volt_supports_req,
                                             tick_volt_cap,
                                             applied_gpc_ndiv,
                                             boost_active,
@@ -3244,7 +3256,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         }
                                         }
                                     } else {
-                                        applied_gpc_ndiv
+                                        last_target_gpc
                                     };
                                     last_target_gpc = new_gpc;
                                     // Poll live BAR0 GV100 FBPA DRAM ECC counters; any new DRAM
@@ -3503,9 +3515,14 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         let pl_gpc = power_cap_gov
                                             .tick(effective_pl_mw, new_gpc, hw_power_mw)
                                             .min(thermal_cap);
+                                        if hw_power_mw.is_some() {
+                                            power_cap_gov.clamp_closed_loop_cap(pl_gpc);
+                                        }
                                         let live_gpc = p0_restore
                                             .as_ref()
                                             .map_or(applied_gpc_ndiv, |st| st.cur_gpc_ndiv);
+                                        let base_volt_floor = pending_pmu_volt
+                                            .map_or(pmu_volt::MIN_SAFE_VOLT_UV, |p| p.target_uv);
                                         if pl_gpc != live_gpc
                                             && pl_gpc > 0
                                             && regs.reserve_gv100_recovery_slot()
@@ -3530,8 +3547,6 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                                 // frequency on ramp-up; lower voltage AFTER lowering
                                                 // frequency on ramp-down (#543, #853).
                                                 let desired_volt_uv = if volt_raised && pmu_volt_loaded {
-                                                    let base_floor = pending_pmu_volt
-                                                        .map_or(pmu_volt::MIN_SAFE_VOLT_UV, |p| p.target_uv);
                                                     let volt_ceil = if override_uv != 0 {
                                                         pmu_volt::clamp_safe_volt_uv(override_uv)
                                                     } else {
@@ -3540,13 +3555,14 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                                     Some(
                                                         pmu_volt::target_volt_uv_for_ndiv(pl_gpc)
                                                             .min(volt_ceil)
-                                                            .max(base_floor),
+                                                            .max(base_volt_floor),
                                                     )
                                                 } else {
                                                     None
                                                 };
                                                 let mut volt_up_ok = true;
                                                 if pl_gpc > prev_gpc {
+                                                    pending_volt_drop_uv = None;
                                                     if let Some(dst_v) = desired_volt_uv {
                                                         if live_volt_uv
                                                             .is_none_or(|cur_v| dst_v > cur_v)
@@ -3606,6 +3622,11 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                                                                 dst_v,
                                                                             );
                                                                     }
+                                                                    if live_volt_uv.is_some_and(|v| v <= dst_v) {
+                                                                        pending_volt_drop_uv = None;
+                                                                    } else {
+                                                                        pending_volt_drop_uv = Some(dst_v);
+                                                                    }
                                                                 }
                                                             }
                                                         }
@@ -3639,6 +3660,38 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                                         }
                                                     }
                                                 }
+                                            }
+                                        } else if let Some(drop_v) = pending_volt_drop_uv {
+                                            // Retry an incomplete post-downstep voltage reduction
+                                            // even when NDIV is unchanged, provided the verified
+                                            // live clock still permits `drop_v`.
+                                            if volt_raised && pmu_volt_loaded {
+                                                let min_safe_v =
+                                                    pmu_volt::target_volt_uv_for_ndiv(live_gpc)
+                                                        .max(base_volt_floor);
+                                                if drop_v < min_safe_v
+                                                    || live_volt_uv.is_some_and(|v| v <= drop_v)
+                                                {
+                                                    pending_volt_drop_uv = None;
+                                                } else {
+                                                    #[cfg(not(nv_rs_edu_guest))]
+                                                    {
+                                                        let mut pio = PmuIo {
+                                                            registers: &mut *regs,
+                                                            parts: unsafe { &mut *parts_ptr },
+                                                        };
+                                                        live_volt_uv = runtime_pmu_volt_step_live(
+                                                            &mut pio,
+                                                            live_volt_uv,
+                                                            drop_v,
+                                                        );
+                                                    }
+                                                    if live_volt_uv.is_some_and(|v| v <= drop_v) {
+                                                        pending_volt_drop_uv = None;
+                                                    }
+                                                }
+                                            } else {
+                                                pending_volt_drop_uv = None;
                                             }
                                         }
                                     }

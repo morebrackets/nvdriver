@@ -305,6 +305,43 @@ impl GpuTable {
         gpu.facts = Some(facts);
         Ok(())
     }
+    /// Attempts to refresh every GPU currently in `CeState::Invalidated` via `read_words`,
+    /// returning `true` if any registered GPU (active or parked) still remains invalidated.
+    pub fn refresh_invalidated_ce(
+        &mut self,
+        mut read_words: impl FnMut(u32) -> Option<[u32; 11]>,
+    ) -> bool {
+        let mut any_remaining = false;
+        for gpu in self.gpus.iter_mut().flatten() {
+            let gpu_id = gpu.card.gpu_id;
+            let Some(facts) = gpu.facts.as_mut() else {
+                continue;
+            };
+            if facts.ce != super::gpu::CeState::Invalidated {
+                continue;
+            }
+            if let Some(mapping) = read_words(gpu_id).and_then(|words| {
+                super::providers::kernel_ce::CeMapping::from_registers_for_arch(
+                    facts.arch(),
+                    &words,
+                )
+            }) {
+                facts.ce = super::gpu::CeState::Loaded(mapping);
+            } else {
+                any_remaining = true;
+            }
+        }
+        any_remaining
+    }
+    /// Returns `true` if any registered GPU (active or parked) currently has
+    /// `CeState::Invalidated`.
+    pub fn any_ce_invalidated(&self) -> bool {
+        self.gpus
+            .iter()
+            .flatten()
+            .filter_map(|gpu| gpu.facts.as_ref())
+            .any(|f| f.ce == super::gpu::CeState::Invalidated)
+    }
     /// GPU ID of an attached GPU instance (`device_id` in class `0x80` alloc params).
     pub fn gpu_id_of_instance(&self, instance: u32) -> Option<u32> {
         self.gpus
@@ -675,5 +712,56 @@ mod tests {
         assert_eq!(sli(0x1300_00a1, 0x15f8_10de), (0x40, 0x40));
         assert_eq!(sli(0x1400_00a1, 0x1db5_10de), (0, 0));
         assert_eq!(sli(0x1320_00a1, 0x1b06_10de), (0, 0));
+    }
+
+    #[test]
+    fn parked_invalidated_ce_gpu_stays_tracked_and_recovers_on_reactivation() {
+        use super::super::gpu::CeState;
+        let mut table = GpuTable::new();
+        for (minor, bus) in [(0u32, 0x04u8), (1u32, 0x06u8)] {
+            let mut facts = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1);
+            facts.ce = CeState::Invalidated;
+            let gpu = Gpu {
+                card: card(bus, minor),
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: Some(facts),
+                opens: 0,
+            };
+            assert_eq!(table.add(gpu), Ok(minor as usize));
+        }
+        assert!(table.any_ce_invalidated());
+
+        // Minimal valid GV100 CE register snapshot: PCE_MAP = 0x1, GRCE_CONFIG = 0,
+        // PCE2LCE_CONFIG0 = 0x0 (PCE0 -> LCE0).
+        let valid_words = [0x1u32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+        // GPU 0 (0x0400) is active and refreshes; GPU 1 (0x0600) is parked (returns None).
+        let still_invalidated =
+            table.refresh_invalidated_ce(|gid| (gid == 0x0400).then_some(valid_words));
+        assert!(still_invalidated);
+        assert!(table.any_ce_invalidated());
+        assert!(matches!(
+            table.facts(0x0400).unwrap().ce,
+            CeState::Loaded(_)
+        ));
+        assert_eq!(table.facts(0x0600).unwrap().ce, CeState::Invalidated);
+
+        // Once GPU 1 reactivates, only GPU 1 is queried and recovers; flag clears cleanly.
+        let mut queried = [0u32; 2];
+        let mut qn = 0usize;
+        let still_invalidated = table.refresh_invalidated_ce(|gid| {
+            queried[qn] = gid;
+            qn += 1;
+            Some(valid_words)
+        });
+        assert!(!still_invalidated);
+        assert!(!table.any_ce_invalidated());
+        assert_eq!(&queried[..qn], &[0x0600]);
+        assert!(matches!(
+            table.facts(0x0600).unwrap().ce,
+            CeState::Loaded(_)
+        ));
     }
 }

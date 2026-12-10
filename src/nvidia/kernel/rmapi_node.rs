@@ -162,28 +162,15 @@ static mut ANY_CE_INVALIDATED: bool = false;
 
 /// Attempts to refresh any GPU currently in `CeState::Invalidated` from live BAR0 CE registers
 /// (called under the RMAPI mutex). Copy-class admission and CE topology controls stay blocked
-/// until a verified `CeMapping` is read back; clears `ANY_CE_INVALIDATED` once none remain.
+/// until a verified `CeMapping` is read back; keeps `ANY_CE_INVALIDATED` true while any active
+/// or parked GPU remains `Invalidated`.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 unsafe fn refresh_invalidated_ce_states(node: &mut Node) {
-    let mut still_invalidated = false;
     let engines = unsafe { &*ptr::addr_of!(LIVE_ENGINES) };
-    engines.for_each_nvlink_state(|gid, _, _, ce_words| {
-        if let Some(f) = node.gpus.facts_mut(gid) {
-            if f.ce == nv_rs_core::rmapi::gpu::CeState::Invalidated {
-                if let Some(mapping) = ce_words.and_then(|words| {
-                    nv_rs_core::rmapi::providers::kernel_ce::CeMapping::from_registers_for_arch(
-                        f.arch(),
-                        &words,
-                    )
-                }) {
-                    f.ce = nv_rs_core::rmapi::gpu::CeState::Loaded(mapping);
-                } else {
-                    still_invalidated = true;
-                }
-            }
-        }
-    });
+    let still_invalidated = node
+        .gpus
+        .refresh_invalidated_ce(|gid| engines.ce_snapshot_for_gpu(gid));
     unsafe { ANY_CE_INVALIDATED = still_invalidated };
 }
 
@@ -1948,10 +1935,18 @@ pub(crate) unsafe fn activate_runtime(
                         // and block topology-dependent CE queries / copy-class admission until
                         // a subsequent on-demand refresh publishes a verified mapping.
                         f.ce = nv_rs_core::rmapi::gpu::CeState::Invalidated;
-                        ANY_CE_INVALIDATED = true;
                     }
                 }
             });
+            ANY_CE_INVALIDATED = node.gpus.any_ce_invalidated();
+        } else if node
+            .gpus
+            .facts(gpu_id)
+            .is_some_and(|f| f.ce == nv_rs_core::rmapi::gpu::CeState::Invalidated)
+        {
+            // A GPU parked while `Invalidated` reactivated without `nvlink_ready`: retry its
+            // live CE register snapshot immediately now that its engine is active again.
+            refresh_invalidated_ce_states(node);
         }
         if let Some(f) = node.gpus.facts_mut(gpu_id) {
             f.gv100_gr_static_info_loaded = (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id).is_some();

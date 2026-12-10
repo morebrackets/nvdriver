@@ -5982,6 +5982,11 @@ impl LiveEnginePool {
     /// Iterates over all active engines with their `(gpu_id, active_mask, links, ce_words)`.
     /// `ce_words` is `None` whenever bounded CE register snapshot reads fail or return
     /// `u32::MAX` (bus loss) so callers never publish an unreadable snapshot as `CeState::Loaded`.
+    /// Reads the live BAR0 CE register snapshot for `gpu_id` if its runtime engine is active.
+    pub fn ce_snapshot_for_gpu(&self, gpu_id: u32) -> Option<[u32; 11]> {
+        self.by_gpu(gpu_id).and_then(Self::read_ce_snapshot_words)
+    }
+
     pub fn for_each_nvlink_state(
         &self,
         mut f: impl FnMut(

@@ -65,11 +65,6 @@ unsafe extern "C" {
     fn nv_rs_dma_context_force_close(ctx: *mut c_void, freed: *mut u32) -> i32;
     fn nv_rs_dma_context_leaked(ctx: *mut c_void);
     fn nv_rs_dma_context_abandon_pci(ctx: *mut c_void) -> i32;
-    fn nv_rs_dma_context_reclaim_abandoned(
-        ctx: *mut c_void,
-        isolation_verified: bool,
-        freed: *mut u32,
-    ) -> i32;
     fn nv_rs_dma_retained_context_count() -> u32;
     fn nv_rs_dma_retained_bytes() -> u64;
     fn nv_rs_dma_allocate(
@@ -324,37 +319,6 @@ impl LinuxDma {
         status(unsafe { nv_rs_dma_context_abandon_pci(context) })?;
         self.context = None;
         Ok(())
-    }
-    /// Same as [`Self::abandon_pci`], but retains the Rust handle so the owner
-    /// can later invoke [`Self::reclaim_abandoned`] once permanent device
-    /// isolation or a confirmed Falcon stop is proven (#1038).
-    #[allow(dead_code)]
-    pub fn abandon_pci_reclaimable(&mut self) -> Result<(), BackendError> {
-        let context = self.context()?;
-        status(unsafe { nv_rs_dma_context_abandon_pci(context) })
-    }
-    /// Reclaims coherent allocations from a previously abandoned DMA context
-    /// once permanent device isolation or a confirmed Falcon stop is verified
-    /// (#1038). Fails closed with `-EBUSY` when `isolation_verified` is false.
-    /// # Safety
-    /// When `isolation_verified` is true, the caller must have established that
-    /// no hardware agent can master DMA to any backing of this context again.
-    #[allow(dead_code)]
-    pub unsafe fn reclaim_abandoned(
-        &mut self,
-        isolation_verified: bool,
-    ) -> Result<u32, BackendError> {
-        unsafe {
-            let context = self.context()?;
-            let mut freed = 0;
-            status(nv_rs_dma_context_reclaim_abandoned(
-                context,
-                isolation_verified,
-                &mut freed,
-            ))?;
-            self.context = None;
-            Ok(freed)
-        }
     }
     /// Number of abandoned DMA contexts currently holding retained allocations (#1038).
     #[allow(dead_code)]

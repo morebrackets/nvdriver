@@ -848,6 +848,14 @@ pub fn set_gv100_idle_clocks<R: RegisterIo, D: FnMut(u32)>(
     if !ramp_naflls(regs, cur_ndiv, targets, &mut delay_us) {
         return false;
     }
+    let mut verify = 0usize;
+    while verify < 4 {
+        let req = rd(regs, NAFLLS[verify] + NAFLL_OFF_SW_FREQ_REQ);
+        if is_bus_error(req) || ((req >> 4) & 0x1ff) as u16 != targets[verify] {
+            return false;
+        }
+        verify += 1;
+    }
     state.cur_gpc_ndiv = idle_gpc_ndiv;
     true
 }

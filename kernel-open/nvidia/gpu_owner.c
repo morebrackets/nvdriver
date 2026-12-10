@@ -55,7 +55,7 @@ struct nv_rs_gpu_owner {
     bool runtime_stop_req;
     bool runtime_stopping;
     bool aer_recovering;
-    bool runtime_gr_reset_req;
+    atomic_t runtime_gr_reset_state; /* 0=idle, 1=pending, 2=in_flight */
     int runtime_gr_reset_rc;
     bool runtime_hshub_req;
     u32 runtime_hshub_cfg[4];
@@ -748,11 +748,11 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
      * nvidia_rs_rtN workers do not inflate load average or appear as D-state tasks. */
     wait_event_idle_timeout(owner->runtime_wq,
                             READ_ONCE(owner->runtime_stop_req) ||
-                                READ_ONCE(owner->runtime_gr_reset_req) ||
+                                atomic_read(&owner->runtime_gr_reset_state) == 1 ||
                                 READ_ONCE(owner->runtime_hshub_req),
                             msecs_to_jiffies(200));
-    if (READ_ONCE(owner->runtime_gr_reset_req) && !READ_ONCE(owner->runtime_stop_req)) {
-        WRITE_ONCE(owner->runtime_gr_reset_req, false);
+    if (!READ_ONCE(owner->runtime_stop_req) &&
+        atomic_cmpxchg(&owner->runtime_gr_reset_state, 1, 2) == 1) {
         return 1;
     }
     if (READ_ONCE(owner->runtime_hshub_req) && !READ_ONCE(owner->runtime_stop_req)) {
@@ -806,11 +806,11 @@ void nv_rs_runtime_wait_stop(struct nv_rs_pci *pci)
     for (;;) {
         wait_event_idle_timeout(owner->runtime_wq,
                                 READ_ONCE(owner->runtime_stop_req) ||
-                                    READ_ONCE(owner->runtime_gr_reset_req) ||
+                                    atomic_read(&owner->runtime_gr_reset_state) == 1 ||
                                     READ_ONCE(owner->runtime_hshub_req),
                                 msecs_to_jiffies(1000));
-        if (READ_ONCE(owner->runtime_gr_reset_req) && !READ_ONCE(owner->runtime_stop_req)) {
-            WRITE_ONCE(owner->runtime_gr_reset_req, false);
+        if (!READ_ONCE(owner->runtime_stop_req) &&
+            atomic_cmpxchg(&owner->runtime_gr_reset_state, 1, 2) == 1) {
             nv_rs_runtime_gr_reset_complete(pci, -ENOSYS);
             continue;
         }
@@ -870,6 +870,7 @@ void nv_rs_runtime_gr_reset_complete(struct nv_rs_pci *pci, int rc)
     if (!owner)
         return;
     owner->runtime_gr_reset_rc = rc;
+    atomic_set(&owner->runtime_gr_reset_state, 0);
     complete(&owner->runtime_gr_reset_done);
 }
 
@@ -879,13 +880,23 @@ int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci)
     unsigned long left;
     if (!owner || !owner->runtime_parked || READ_ONCE(owner->runtime_stop_req))
         return -ENODEV;
+    if (atomic_cmpxchg(&owner->runtime_gr_reset_state, 0, 1) != 0)
+        return -EBUSY;
     reinit_completion(&owner->runtime_gr_reset_done);
     owner->runtime_gr_reset_rc = -EIO;
-    WRITE_ONCE(owner->runtime_gr_reset_req, true);
     wake_up(&owner->runtime_wq);
     left = wait_for_completion_timeout(&owner->runtime_gr_reset_done, msecs_to_jiffies(5000));
-    if (left == 0)
-        return -ETIMEDOUT;
+    if (left == 0) {
+        /* Cancel unstarted work so the worker never executes a stale GR reset
+         * after recovery has timed out. If the worker already claimed the
+         * request (state == 2), drain it before returning. */
+        if (atomic_cmpxchg(&owner->runtime_gr_reset_state, 1, 0) == 1)
+            return -ETIMEDOUT;
+        left = wait_for_completion_timeout(&owner->runtime_gr_reset_done,
+                                           msecs_to_jiffies(5000));
+        if (left == 0)
+            return -ETIMEDOUT;
+    }
     return owner->runtime_gr_reset_rc;
 }
 
@@ -970,7 +981,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     owner->runtime_parked = false;
     owner->runtime_stop_req = false;
     WRITE_ONCE(owner->runtime_stopping, false);
-    owner->runtime_gr_reset_req = false;
+    atomic_set(&owner->runtime_gr_reset_state, 0);
     owner->runtime_gr_reset_rc = 0;
     owner->runtime_hshub_req = false;
     owner->runtime_hshub_rc = 0;

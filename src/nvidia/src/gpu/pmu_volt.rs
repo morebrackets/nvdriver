@@ -164,6 +164,45 @@ pub const fn target_volt_uv_for_ndiv_bounded(
     }
 }
 
+/// Returns the highest safe GPC NDIV `<= requested_ndiv` (floored at `74` / 555 MHz)
+/// whose calibrated V/F voltage requirement fits within `vbios_max_uv`, so a lower
+/// VBIOS voltage ceiling lowers the target clock rather than undervolting `requested_ndiv`.
+#[inline]
+pub const fn max_ndiv_for_volt_ceiling(requested_ndiv: u16, vbios_max_uv: u32) -> u16 {
+    let ceiling = clamp_safe_volt_uv(vbios_max_uv);
+    let mut ndiv = requested_ndiv;
+    let floor = crate::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV;
+    if ndiv <= floor {
+        return ndiv;
+    }
+    while ndiv > floor && target_volt_uv_for_ndiv(ndiv) > ceiling {
+        ndiv -= 1;
+    }
+    ndiv
+}
+
+/// Returns the required LOGIC rail voltage (uV) to safely authorize `ndiv` within the
+/// `[vbios_min_uv, vbios_max_uv]` envelope, or `None` if `vbios_max_uv` is below `ndiv`'s
+/// calibrated voltage requirement.
+#[inline]
+pub const fn required_volt_uv_for_ndiv(
+    ndiv: u16,
+    vbios_min_uv: u32,
+    vbios_max_uv: u32,
+) -> Option<u32> {
+    let lo = clamp_safe_volt_uv(vbios_min_uv);
+    let hi = clamp_safe_volt_uv(vbios_max_uv);
+    let eff_hi = if hi < lo { MAX_SAFE_VOLT_UV } else { hi };
+    let v = target_volt_uv_for_ndiv(ndiv);
+    if v > eff_hi {
+        None
+    } else if v < lo {
+        Some(lo)
+    } else {
+        Some(v)
+    }
+}
+
 /// Computes the next safe voltage step from `current_uv` toward `target_uv` in EITHER direction
 /// (downward from P0 boost or upward from P8 idle) while enforcing
 /// `0 < |current_uv - encoded_uv| <= MAX_VOLT_STEP_UV`.
@@ -1082,5 +1121,21 @@ mod tests {
         assert_eq!(tc_rpc[1], UNIT_THERM);
         assert_eq!(tc_rpc[0x10], CLASS_THERM_CHANNEL);
         assert_eq!(tc_rpc[0x11], 0x00);
+    }
+
+    #[test]
+    fn volt_ceiling_reduces_ndiv_and_rejects_undervolted_request() {
+        // 800 mV ceiling cannot authorize NDIV 190 (837.5 mV required).
+        assert_eq!(required_volt_uv_for_ndiv(190, 625_000, 800_000), None);
+        let capped = max_ndiv_for_volt_ceiling(190, 800_000);
+        assert!((172..190).contains(&capped));
+        assert!(target_volt_uv_for_ndiv(capped) <= 800_000);
+        assert!(required_volt_uv_for_ndiv(capped, 625_000, 800_000).is_some());
+        // Full ceiling preserves NDIV 190 and authorizes 837.5 mV.
+        assert_eq!(max_ndiv_for_volt_ceiling(190, 950_000), 190);
+        assert_eq!(
+            required_volt_uv_for_ndiv(190, 625_000, 950_000),
+            Some(837_500)
+        );
     }
 }

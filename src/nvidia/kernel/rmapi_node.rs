@@ -167,11 +167,12 @@ static mut ANY_CE_INVALIDATED: bool = false;
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 unsafe fn refresh_invalidated_ce_states(node: &mut Node) {
-    let engines = unsafe { &*ptr::addr_of!(LIVE_ENGINES) };
+    let engines = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
+    engines.retry_pending_ce_topology(&node.classes.channels);
     let still_invalidated = node
         .gpus
         .refresh_invalidated_ce(|gid| engines.ce_snapshot_for_gpu(gid));
-    unsafe { ANY_CE_INVALIDATED = still_invalidated };
+    unsafe { ANY_CE_INVALIDATED = still_invalidated || engines.any_ce_topology_pending() };
 }
 
 /// Caller holds the RM API node lock and has no outstanding borrow of the live engines.
@@ -1940,7 +1941,8 @@ pub(crate) unsafe fn activate_runtime(
                     }
                 }
             });
-            ANY_CE_INVALIDATED = node.gpus.any_ce_invalidated();
+            ANY_CE_INVALIDATED =
+                node.gpus.any_ce_invalidated() || engines.any_ce_topology_pending();
         } else if node
             .gpus
             .facts(gpu_id)

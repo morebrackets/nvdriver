@@ -47,6 +47,38 @@ static DEFINE_MUTEX(nv_rs_dma_quarantine_lock);
 static unsigned int nv_rs_dma_retained_contexts;
 static u64 nv_rs_dma_retained_bytes_total;
 static struct nv_rs_dma_context *nv_rs_dma_abandoned[NV_RS_DMA_MAX_RETAINED_CONTEXTS];
+static struct device *nv_rs_dma_swept_devs[NV_RS_DMA_MAX_RETAINED_CONTEXTS];
+static bool nv_rs_dma_device_was_swept_locked(struct device *dev)
+{
+    unsigned int i;
+    for (i = 0; i < NV_RS_DMA_MAX_RETAINED_CONTEXTS; ++i) {
+        if (nv_rs_dma_swept_devs[i] == dev)
+            return true;
+    }
+    return false;
+}
+static void nv_rs_dma_mark_device_swept_locked(struct device *dev)
+{
+    unsigned int i, free_idx = NV_RS_DMA_MAX_RETAINED_CONTEXTS;
+    for (i = 0; i < NV_RS_DMA_MAX_RETAINED_CONTEXTS; ++i) {
+        if (nv_rs_dma_swept_devs[i] == dev)
+            return;
+        if (!nv_rs_dma_swept_devs[i] && free_idx == NV_RS_DMA_MAX_RETAINED_CONTEXTS)
+            free_idx = i;
+    }
+    if (free_idx < NV_RS_DMA_MAX_RETAINED_CONTEXTS)
+        nv_rs_dma_swept_devs[free_idx] = dev;
+}
+static void nv_rs_dma_clear_device_swept(struct device *dev)
+{
+    unsigned int i;
+    mutex_lock(&nv_rs_dma_quarantine_lock);
+    for (i = 0; i < NV_RS_DMA_MAX_RETAINED_CONTEXTS; ++i) {
+        if (nv_rs_dma_swept_devs[i] == dev)
+            nv_rs_dma_swept_devs[i] = NULL;
+    }
+    mutex_unlock(&nv_rs_dma_quarantine_lock);
+}
 static bool nv_rs_dma_device_can_unmap(struct device *dev)
 {
     if (!dev) return false;
@@ -118,6 +150,7 @@ static int context_init(struct device *dev, struct nv_rs_pci *pci, unsigned int 
     ctx->pci = pci;
     mutex_init(&ctx->lock);
     ctx->mask = mask;
+    nv_rs_dma_clear_device_swept(dev);
     *result = ctx;
     return 0;
 fail:
@@ -247,6 +280,15 @@ int nv_rs_dma_context_abandon_pci(struct nv_rs_dma_context *ctx)
     if (live > 0) {
         unsigned int slot_idx = NV_RS_DMA_MAX_RETAINED_CONTEXTS;
         mutex_lock(&nv_rs_dma_quarantine_lock);
+        /* Fail closed if the device has left its bus or already completed its
+         * .remove() reclaim sweep: publishing now would leak a struct device
+         * reference and quota slot with no remaining reclaim caller (#1038). */
+        if (!nv_rs_dma_device_can_unmap(ctx->device) ||
+            (nv_rs_pci_is_removed(pci) && nv_rs_dma_device_was_swept_locked(ctx->device))) {
+            mutex_unlock(&nv_rs_dma_quarantine_lock);
+            mutex_unlock(&ctx->lock);
+            return -ENODEV;
+        }
         for (i = 0; i < NV_RS_DMA_MAX_RETAINED_CONTEXTS; ++i) {
             if (!nv_rs_dma_abandoned[i]) {
                 slot_idx = i;
@@ -365,6 +407,7 @@ int nv_rs_dma_reclaim_device_abandoned(struct device *dev,
     if (!isolation_verified) return -EBUSY;
     if (!nv_rs_dma_device_can_unmap(dev)) return -ENODEV;
     mutex_lock(&nv_rs_dma_quarantine_lock);
+    nv_rs_dma_mark_device_swept_locked(dev);
     for (i = 0; i < NV_RS_DMA_MAX_RETAINED_CONTEXTS; ++i) {
         if (nv_rs_dma_abandoned[i] && nv_rs_dma_abandoned[i]->device == dev) {
             claimed[count++] = nv_rs_dma_abandoned[i];

@@ -182,11 +182,13 @@ pub fn clear_pgraph_exceptions(
     force_all: bool,
 ) -> Result<PgraphExceptionSummary, NvStatus> {
     let ex = io.read32(PGRAPH_EXCEPTION)?;
-    let eff = if force_all || ex == u32::MAX {
-        u32::MAX
-    } else {
-        ex
-    };
+    if !force_all && ex == u32::MAX {
+        return Ok(PgraphExceptionSummary {
+            exception: u32::MAX,
+            gpc_detail: 0,
+        });
+    }
+    let eff = if force_all { u32::MAX } else { ex };
     let mut gpc_detail = 0u32;
 
     if !force_all && ex != u32::MAX && (ex & PGRAPH_EX_GPC) != 0 {
@@ -755,5 +757,19 @@ mod tests {
         assert_eq!(gpu.get(FECS_ECC_STATUS), PGRAPH_ECC_RESET_BIT31);
         // Unrelated unit ESR not touched when force_all=false.
         assert_eq!(gpu.get(0x0040_4600), 0);
+    }
+
+    #[test]
+    fn clear_pgraph_exceptions_ignores_unreadable_word_without_force_all() {
+        let mut gpu = FakeGpu::new();
+        gpu.set(PGRAPH_EXCEPTION, u32::MAX);
+        let summary = clear_pgraph_exceptions(&mut gpu, false).unwrap();
+        assert_eq!(summary.exception, u32::MAX);
+        assert_eq!(summary.gpc_detail, 0);
+        // No broadcast SM ECC or BE resets may be written on an unreadable register.
+        for reg in BCAST_SM_ECC_STATUS_REGS {
+            assert_eq!(gpu.get(reg), 0);
+        }
+        assert_eq!(gpu.get(0x0040_8944), 0);
     }
 }

@@ -229,6 +229,32 @@ pub const fn idle_gpc_ndiv_for_khz_with_vf(khz: u32, vf_active: bool) -> u16 {
     }
 }
 
+/// Returns the safe LOGIC rail voltage (uV) for an idle target `target_ndiv`:
+/// - When `target_ndiv <= MIN_SAFE_GPC_NDIV` (verified P8 low-power idle clocks where
+///   `XBAR/NVD/SYS` are also stepped down to `555 MHz` via `set_gv100_idle_clocks`),
+///   returns `IDLE_VOLT_UV` (`650 mV`, respecting `vbios_min_uv`).
+/// - When an explicit `idle_pstate_gpc_khz` override exceeds `MIN_SAFE_GPC_NDIV`
+///   (e.g. `1290 MHz` / NDIV `172` with P0 fabric clocks), returns the calibrated
+///   V/F voltage for `target_ndiv` instead of dropping the rail to `650 mV`.
+#[inline]
+pub const fn idle_target_volt_uv(target_ndiv: u16, vbios_min_uv: u32, vbios_max_uv: u32) -> u32 {
+    if target_ndiv <= crate::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV {
+        let lo = crate::gpu::pmu_volt::clamp_safe_volt_uv(vbios_min_uv);
+        let idle = crate::gpu::pmu_volt::IDLE_VOLT_UV;
+        if idle < lo {
+            lo
+        } else {
+            idle
+        }
+    } else {
+        crate::gpu::pmu_volt::target_volt_uv_for_ndiv_bounded(
+            target_ndiv,
+            vbios_min_uv,
+            vbios_max_uv,
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IdlePstateGovernor {
     mode: IdlePstateMode,
@@ -756,5 +782,14 @@ mod tests {
                 (IdlePstateMode::LowPower, 100)
             ]
         );
+    }
+
+    #[test]
+    fn idle_target_volt_uses_p8_only_for_p8_clocks() {
+        // Default 300 MHz (40) and 555 MHz (74) use 650 mV P8 rail.
+        assert_eq!(idle_target_volt_uv(40, 625_000, 950_000), 650_000);
+        assert_eq!(idle_target_volt_uv(74, 625_000, 950_000), 650_000);
+        // High explicit idle override (1290 MHz / 172) keeps its calibrated 750 mV rail.
+        assert_eq!(idle_target_volt_uv(172, 625_000, 950_000), 750_000);
     }
 }

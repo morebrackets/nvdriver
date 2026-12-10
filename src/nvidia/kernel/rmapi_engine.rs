@@ -528,6 +528,12 @@ pub struct LiveEngine {
     /// `true` when an attempted GV100 PCE2LCE topology switch did not confirm and must be retried
     /// on subsequent training passes even if no new NVLink peer is discovered.
     pub ce_topo_switch_pending: bool,
+    /// `true` when CE hardware was placed in reset or its scheduling was stopped during a switch
+    /// and recovery has not yet confirmed completion (distinguishes a failed switch from a clean
+    /// pre-hardware deferral where the previous mapping remains operational).
+    pub ce_topo_hw_dirty: bool,
+    /// Bitmask of client/GR runlists whose post-switch resubmission failed and must be retried.
+    pub ce_topo_resubmit_mask: u32,
     /// Preserves the requirement to reinitialize the internal CE3 scrubber after a topology
     /// switch (or failed preempt rollback) across retries once `stop_scrub_ce` has cleared
     /// `scrub_ce.active`. Cleared only after confirmed retirement and scrubber restart.
@@ -601,10 +607,14 @@ impl nv_rs_core::gpu::gv100_ce_scrub::ScrubCeHw for LiveScrubCeIo<'_> {
         st == status::OK
     }
     fn channel_busy_or_loaded(&mut self) -> bool {
-        let gpu_id = self.engine.gpu_id;
-        let ch_flags = nv_rs_core::mmu::gv100_channel::channel_status_flags(
-            self.engine.channel_status(gpu_id, u32::from(SCRUB_CHID)),
-        );
+        let reg = CCSR_BASE + 4 + 8 * u64::from(SCRUB_CHID);
+        let Ok(raw) = self.engine.pci_read32_checked(reg) else {
+            return true;
+        };
+        if raw == u32::MAX {
+            return true;
+        }
+        let ch_flags = nv_rs_core::mmu::gv100_channel::channel_status_flags(raw);
         (ch_flags & (2 | 4 | 8 | 64)) != 0
     }
     fn unbind_channel(&mut self) -> bool {
@@ -664,6 +674,8 @@ impl LiveEngine {
             scrub_ce: ScrubCeState::empty(),
             ce_pce2lce_key: u64::MAX,
             ce_topo_switch_pending: false,
+            ce_topo_hw_dirty: false,
+            ce_topo_resubmit_mask: 0,
             ce_topo_restart_scrub: false,
             bar1_ext_pde1: 0,
             bar1_ext_dir_end: 0,
@@ -2217,6 +2229,8 @@ impl LiveEngine {
         }
         self.ce_pce2lce_key = hw_pce_key;
         self.ce_topo_switch_pending = false;
+        self.ce_topo_hw_dirty = false;
+        self.ce_topo_resubmit_mask = 0;
         self.ce_topo_restart_scrub = false;
         self.reset_mig_and_pmu_defaults(false);
         self.bar1_identity_base = bar1_base;
@@ -6043,6 +6057,35 @@ impl LiveEnginePool {
 
         // 7. Reprogram GV100 CE PCE2LCE topology for the actual discovered peer count,
         //    including retrying any previously unconfirmed switch independently of new discovery.
+        self.reconfigure_ce_topologies(runlists);
+    }
+
+    /// Returns `true` when any active GV100 engine has pending CE topology recovery,
+    /// unconfirmed runlist resubmission, or scrubber restart work.
+    pub fn any_ce_topology_pending(&self) -> bool {
+        self.engines.iter().any(|eng| {
+            eng.active
+                && eng.nvlink_ready
+                && (eng.ce_topo_switch_pending
+                    || eng.ce_topo_hw_dirty
+                    || eng.ce_topo_resubmit_mask != 0
+                    || eng.ce_topo_restart_scrub)
+        })
+    }
+
+    /// Retries any pending GV100 CE topology switch, failed CE reset recovery, unconfirmed
+    /// runlist resubmission, or scrubber restart on active engines without requiring another
+    /// GPU activation pass.
+    #[inline(never)]
+    pub fn retry_pending_ce_topology(&mut self, runlists: &dyn RunlistOwner) {
+        if self.any_ce_topology_pending() {
+            self.reconfigure_ce_topologies(runlists);
+        }
+    }
+
+    #[inline(never)]
+    fn reconfigure_ce_topologies(&mut self, runlists: &dyn RunlistOwner) {
+        use nv_rs_core::gpu::nvlink_gv100 as nvl;
         for eng in self.engines.iter_mut() {
             if !(eng.active && eng.nvlink_ready) {
                 continue;
@@ -6083,53 +6126,48 @@ impl LiveEnginePool {
                 for i in 0..9usize {
                     topo_key |= u64::from(topo.pce2lce[i] & 0xf) << (i * 4);
                 }
-                if eng.ce_topo_switch_pending
+                let needs_switch = eng.ce_topo_switch_pending
+                    || eng.ce_topo_hw_dirty
                     || eng.ce_pce2lce_key != topo_key
-                    || !nvl::gv100_pce2lce_matches(eng, topo)
-                {
+                    || !nvl::gv100_pce2lce_matches(eng, topo);
+                if needs_switch {
                     // Async LCEs 2..=8 map to GV100 runlists 6..=12 (`rl = 4 + lce`).
-                    // Exclude runlist 7 only when it holds solely the internal scrubber
-                    // (active or awaiting retirement, never when a client owns a live channel).
+                    // Determine live CE runlist ownership from current RM channels (including
+                    // `retire_pending` bound channels) plus active UVM paging channels rather
+                    // than sticky `used_runlists`, so freed LCE6 channels do not block shrink
+                    // and active UVM channels on runlist 7 are never misclassified as scrubber-only.
                     const GV100_ASYNC_CE_RUNLIST_MASK: u32 = 0x7fu32 << 6;
                     let scrub_owned = eng.scrub_ce.active || eng.scrub_ce.retire_pending;
-                    let scrub_only_bit: u32 = if scrub_owned
-                        && !runlists.has_client_entries(gid, SCRUB_RUNLIST)
-                    {
-                        1 << 7
-                    } else {
-                        0
-                    };
-                    let user_ce_runlists =
-                        eng.used_runlists & GV100_ASYNC_CE_RUNLIST_MASK & !scrub_only_bit;
+                    let mut user_ce_runlists = 0u32;
+                    for rl in 6..=12u32 {
+                        let has_uvm = !eng.uvm_rl_entries[rl as usize].is_empty();
+                        if runlists.has_client_entries(gid, rl) || has_uvm {
+                            user_ce_runlists |= 1u32 << rl;
+                        }
+                    }
                     let removed_lces = (!topo.expose_ce_mask) & 0xff;
                     let removed_runlists = (removed_lces >> 2) << 6;
                     eng.ce_topo_switch_pending = true;
-                    // Never shrink PCE2LCE out from under a client that already owns a live
-                    // channel on a soon-to-be-stubbed LCE (#735).
+                    // Never shrink PCE2LCE out from under a client that currently owns a live
+                    // or unretired channel on a soon-to-be-stubbed LCE (#735).
                     if (user_ce_runlists & removed_runlists) == 0 {
-                        // Preserve scrubber restart intent across retries once `stop_scrub_ce`
-                        // clears `scrub_ce.active`, and require confirmed retirement whenever
-                        // `scrub_ce.retire_pending` is still set from a prior failed stop.
                         if eng.scrub_ce.active {
                             eng.ce_topo_restart_scrub = true;
                         }
                         let quiesced = !scrub_owned || eng.stop_scrub_ce(runlists);
                         if quiesced {
-                            let user_ce_after_scrub = if runlists.has_client_entries(gid, SCRUB_RUNLIST)
-                            {
-                                user_ce_runlists | (1 << 7)
+                            let gr_active_bit: u32 = if runlists.has_client_entries(gid, 0) {
+                                1
                             } else {
-                                user_ce_runlists
+                                0
                             };
-                            let gr_active_bit: u32 = if (eng.used_runlists & 1) != 0 { 1 } else { 0 };
                             let disable_mask = GV100_ASYNC_CE_RUNLIST_MASK | gr_active_bit;
                             let sched0 = eng.rd32(SCHED_DISABLE_REG);
                             let mut preempt_ok = sched0 != u32::MAX;
                             if preempt_ok {
                                 eng.wr32(SCHED_DISABLE_REG, sched0 | disable_mask);
                                 let _ = eng.rd32(SCHED_DISABLE_REG);
-                                let active_to_preempt =
-                                    eng.used_runlists & (user_ce_after_scrub | gr_active_bit);
+                                let active_to_preempt = user_ce_runlists | gr_active_bit;
                                 if active_to_preempt != 0 {
                                     eng.wr32(RUNLIST_PREEMPT_REG, active_to_preempt);
                                     preempt_ok = false;
@@ -6147,8 +6185,10 @@ impl LiveEnginePool {
                                 }
                             }
                             if preempt_ok {
-                                // Hold CE0..CE8 in reset while writing PCE2LCE/GRCE and confirm
-                                // readback before releasing reset (#134, #486, #735).
+                                // Mark hardware dirty before touching PMC_ENABLE / PCE2LCE so
+                                // CE queries never publish `Loaded` until reset release and
+                                // scheduling restoration are confirmed.
+                                eng.ce_topo_hw_dirty = true;
                                 let switched = nvl::reset_and_configure_gv100_ce_pce2lce(
                                     eng,
                                     topo,
@@ -6156,53 +6196,60 @@ impl LiveEnginePool {
                                 )
                                 .is_ok();
                                 if switched {
-                                    eng.ce_pce2lce_key = topo_key;
-                                    eng.ce_topo_switch_pending = false;
                                     let confirmed_async =
                                         ((topo.expose_ce_mask & 0xfc) >> 2) << 6;
                                     let reenable_mask = confirmed_async | gr_active_bit;
                                     let sched_now = eng.rd32(SCHED_DISABLE_REG);
+                                    let mut sched_ok = false;
                                     if sched_now != u32::MAX {
                                         eng.wr32(SCHED_DISABLE_REG, sched_now & !reenable_mask);
-                                        let _ = eng.rd32(SCHED_DISABLE_REG);
+                                        let after = eng.rd32(SCHED_DISABLE_REG);
+                                        sched_ok =
+                                            after != u32::MAX && (after & reenable_mask) == 0;
                                     }
-                                    // Re-submit any preempted user CE/GR runlists on confirmed LCEs.
-                                    let resubmit =
-                                        (user_ce_after_scrub | gr_active_bit) & reenable_mask;
-                                    for rl in 0..13u32 {
-                                        if (resubmit & (1u32 << rl)) != 0 {
-                                            let _ = runlists.submit_runlist(eng, gid, rl);
-                                        }
+                                    if sched_ok {
+                                        eng.ce_pce2lce_key = topo_key;
+                                        eng.ce_topo_switch_pending = false;
+                                        eng.ce_topo_hw_dirty = false;
+                                        // Track all preempted client/UVM/GR runlists for
+                                        // confirmed resubmission below.
+                                        eng.ce_topo_resubmit_mask |=
+                                            (user_ce_runlists | gr_active_bit) & reenable_mask;
                                     }
-                                    if eng.ce_topo_restart_scrub {
-                                        eng.init_scrub_ce(runlists);
-                                        if eng.scrub_ce.active {
-                                            eng.ce_topo_restart_scrub = false;
-                                        }
-                                    }
-                                } else {
-                                    // Unconfirmed reset: keep ce_topo_switch_pending and any
-                                    // ce_topo_restart_scrub set and leave CE runlists stopped;
+                                } else if gr_active_bit != 0 {
+                                    // Unconfirmed reset: keep `ce_topo_hw_dirty` and
+                                    // `ce_topo_switch_pending` set with CE runlists stopped;
                                     // restore GR0 only if we disabled it.
-                                    if gr_active_bit != 0 {
-                                        let sched_now = eng.rd32(SCHED_DISABLE_REG);
-                                        if sched_now != u32::MAX {
-                                            eng.wr32(SCHED_DISABLE_REG, sched_now & !gr_active_bit);
-                                        }
+                                    let sched_now = eng.rd32(SCHED_DISABLE_REG);
+                                    if sched_now != u32::MAX {
+                                        eng.wr32(SCHED_DISABLE_REG, sched_now & !gr_active_bit);
                                     }
                                 }
                             } else if sched0 != u32::MAX {
                                 // Preempt failed: restore prior scheduling mask without resetting CEs.
                                 eng.wr32(SCHED_DISABLE_REG, sched0);
                                 let _ = eng.rd32(SCHED_DISABLE_REG);
-                                if eng.ce_topo_restart_scrub {
-                                    eng.init_scrub_ce(runlists);
-                                    if eng.scrub_ce.active {
-                                        eng.ce_topo_restart_scrub = false;
-                                    }
-                                }
                             }
                         }
+                    }
+                }
+                // Independently retry any unconfirmed post-switch runlist resubmissions and
+                // pending internal scrubber restarts even when the hardware map already matches.
+                if !eng.ce_topo_hw_dirty && eng.ce_topo_resubmit_mask != 0 {
+                    let mut remaining = 0u32;
+                    for rl in 0..13u32 {
+                        if (eng.ce_topo_resubmit_mask & (1u32 << rl)) != 0
+                            && runlists.submit_runlist(eng, gid, rl) != status::OK
+                        {
+                            remaining |= 1u32 << rl;
+                        }
+                    }
+                    eng.ce_topo_resubmit_mask = remaining;
+                }
+                if !eng.ce_topo_hw_dirty && eng.ce_topo_restart_scrub {
+                    eng.init_scrub_ce(runlists);
+                    if eng.scrub_ce.active {
+                        eng.ce_topo_restart_scrub = false;
                     }
                 }
             }
@@ -6226,7 +6273,7 @@ impl LiveEnginePool {
     /// Reads the 11 GV100 CE mapping registers (`PCE2LCE(0..8)` + `GRCE(0..1)`) with a bounded
     /// 3-attempt retry so a single transient BAR0 read hiccup does not invalidate the mapping.
     fn read_ce_snapshot_words(eng: &LiveEngine) -> Option<[u32; 11]> {
-        if eng.pci.is_null() {
+        if eng.pci.is_null() || eng.ce_topo_hw_dirty || eng.ce_topo_resubmit_mask != 0 {
             return None;
         }
         let ce_regs = nv_rs_core::rmapi::providers::kernel_ce::REGISTERS;

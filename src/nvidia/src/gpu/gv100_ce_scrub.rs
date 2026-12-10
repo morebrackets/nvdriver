@@ -932,15 +932,20 @@ pub fn reset_ce_and_clear_faults<H: ScrubCeHw>(
     hw.wr32(eng_reg, 0);
     hw.wr32(REG_PFIFO_FB_IFACE_CLEAR, rl_bit);
 
-    // 3. Reset CE engine(s) via NV_PMC_ENABLE (0x200) + readback barrier.
-    if pmc_ce_mask != 0 {
+    // 3. Reset CE engine(s) via NV_PMC_ENABLE (0x200) + verified readback barriers.
+    let ce_reset_ok = if pmc_ce_mask != 0 {
         hw.wr32(REG_PMC_ENABLE, pmc & !pmc_ce_mask);
-        let _ = hw.rd32(REG_PMC_ENABLE);
+        let disabled = hw.rd32(REG_PMC_ENABLE);
+        let disable_ok = disabled != u32::MAX && (disabled & pmc_ce_mask) == 0;
         hw.busy_us(20);
         hw.wr32(REG_PMC_ENABLE, pmc | pmc_ce_mask);
-        let _ = hw.rd32(REG_PMC_ENABLE);
+        let enabled = hw.rd32(REG_PMC_ENABLE);
+        let enable_ok = enabled != u32::MAX && (enabled & pmc_ce_mask) == pmc_ce_mask;
         hw.busy_us(20);
-    }
+        disable_ok && enable_ok
+    } else {
+        true
+    };
 
     // 4. Global TLB invalidate + REPLAY_START_ACK_ALL so replayable faults resume cleanly.
     hw.wr32(REG_MMU_INVALIDATE_PDB, 0);
@@ -957,18 +962,18 @@ pub fn reset_ce_and_clear_faults<H: ScrubCeHw>(
     hw.wr32(REG_PFIFO_FB_IFACE_CLEAR, rl_bit);
     let cur_sched = hw.rd32(REG_PFIFO_SCHED_DISABLE);
     let sched_restored = if cur_sched != u32::MAX {
-        hw.wr32(
-            REG_PFIFO_SCHED_DISABLE,
-            (cur_sched & !rl_bit) | (sched & rl_bit),
-        );
-        true
+        let want_sched = (cur_sched & !rl_bit) | (sched & rl_bit);
+        hw.wr32(REG_PFIFO_SCHED_DISABLE, want_sched);
+        let after_sched = hw.rd32(REG_PFIFO_SCHED_DISABLE);
+        after_sched != u32::MAX && (after_sched & rl_bit) == (sched & rl_bit)
     } else {
         false
     };
     let bus_ok = hw.flush_bus();
 
     let eng_rl_reg = REG_PFIFO_ENG_RUNLIST_BASE + 8 * u64::from(runlist & 31);
-    mmu_inv_ok
+    ce_reset_ok
+        && mmu_inv_ok
         && mmu_replay_ok
         && sched_restored
         && bus_ok

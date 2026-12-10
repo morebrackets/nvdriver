@@ -2739,8 +2739,15 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         );
                                         pmu_volt_loaded = outcome.loaded;
                                         if outcome.volt_ambig_or_changed {
-                                            let target_uv = pending_pmu_volt
-                                                .map_or(outcome.orig_uv, |prev| prev.target_uv);
+                                            let baseline_uv = p0_baseline.and_then(|b| {
+                                                nv_rs_core::gpu::gv100_p0_boost::vid_pwm_to_rail_uv(
+                                                    b.vid_pwm0, b.vid_pwm1,
+                                                )
+                                            });
+                                            let target_uv = pending_pmu_volt.map_or_else(
+                                                || baseline_uv.unwrap_or(outcome.orig_uv),
+                                                |prev| prev.target_uv,
+                                            );
                                             let next_cur_uv = pending_pmu_volt.map_or(
                                                 outcome.rollback_uv,
                                                 |prev| outcome.rollback_uv.max(prev.cur_uv),
@@ -4610,10 +4617,13 @@ fn effective_v100_p0_gpc_ndiv(
         mapped.unwrap_or_else(|| unsafe { nv_rs_v100_p0_gpc_ndiv() }.min(511) as u16)
     };
     if raw == nv_rs_core::gpu::gv100_p0_boost::AUTO_VBIOS_GPC_NDIV {
-        vbios_vf.map_or(
-            nv_rs_core::gpu::gv100_p0_boost::DEFAULT_P0_GPC_NDIV,
-            |vf| vf.boost_gpc_ndiv,
-        )
+        // Cap automatic open-loop `SW_OVERRIDE_NDIV` boost at `DEFAULT_P0_GPC_NDIV`
+        // (`1425 MHz` / `190` on V100-SXM2, `1380 MHz` / `184` on V100-PCIe): rigid
+        // `SW_OVERRIDE_NDIV` bypasses GV100 hardware NAFLL ADC/LUT `di/dt` voltage-droop
+        // protection, so weaker silicon bins hit SM LRF ECC errors at rigid `1470–1530 MHz`
+        // under dense SM70 Tensor Core bursts. Explicit `v100_p0_gpc_ndiv=204` still works.
+        let max_auto = nv_rs_core::gpu::gv100_p0_boost::DEFAULT_P0_GPC_NDIV;
+        vbios_vf.map_or(max_auto, |vf| vf.boost_gpc_ndiv.min(max_auto))
     } else {
         raw
     }
@@ -5734,10 +5744,11 @@ fn runtime_pmu_volt_restore_to(
     };
     let mut steps = 0u32;
     let mut step_ok = true;
-    // Skip SETs when the live reading is already within one 6,250 uV PWM quantum of
-    // `target_uv`; otherwise verify `max_limit_uv` via `GET_STATUS` and step safely in
-    // `<= 25 mV` increments in EITHER direction (downward from P0 boost or upward from P8 idle).
-    if cur_uv.abs_diff(target_uv) > 6_250 {
+    // Skip SETs only when the live reading is already strictly within one 6,250 uV PWM
+    // quantum of `target_uv` (so `725_000 -> 718_750`, a full 1-tick difference, still steps
+    // all the way back to the exact boot PWM duty); otherwise verify `max_limit_uv` via
+    // `GET_STATUS` and step safely in `<= 25 mV` increments in EITHER direction.
+    if cur_uv.abs_diff(target_uv) >= pmu_volt::VOLT_STEP_UV {
         let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
         let (_, rail_status) = runtime_pmu_volt_rail_status(io, gpu_id);
         let max_limit_uv = match rail_status {
@@ -5747,7 +5758,7 @@ fn runtime_pmu_volt_restore_to(
                 0
             }
         };
-        while step_ok && cur_uv.abs_diff(target_uv) > 6_250 && steps < 32 {
+        while step_ok && cur_uv.abs_diff(target_uv) >= pmu_volt::VOLT_STEP_UV && steps < 32 {
             let Some(encoded_uv) = pmu_volt::next_safe_restore_step_uv(cur_uv, target_uv) else {
                 step_ok = false;
                 break;
@@ -5778,16 +5789,16 @@ fn runtime_pmu_volt_restore_to(
             steps += 1;
         }
     }
-    // Require the verified final rail reading to be within one 6,250 uV PWM quantum of
-    // `target_uv` in BOTH directions.
-    let verified = if step_ok && cur_uv.abs_diff(target_uv) <= 6_250 {
+    // Require the verified final rail reading to land on the exact PWM quantum
+    // (`< VOLT_STEP_UV` from `target_uv`) so `restore_gv100_p0` confirms the exact boot duty.
+    let verified = if step_ok && cur_uv.abs_diff(target_uv) < pmu_volt::VOLT_STEP_UV {
         let final_uv = if steps > 0 {
             runtime_pmu_volt_get_live_uv(io)
         } else {
             Some(cur_uv)
         };
         match final_uv {
-            Some(uv) if uv.abs_diff(target_uv) <= 6_250 => Ok(()),
+            Some(uv) if uv.abs_diff(target_uv) < pmu_volt::VOLT_STEP_UV => Ok(()),
             Some(uv) => Err(uv),
             None => Err(pending_cur_uv),
         }

@@ -11,7 +11,7 @@ use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
 use nv_rs_core::gpu::gv100_irq_service::{
-    StormGuardedServicer, PMC_BIT_PGRAPH, PMC_INTR_EN_SET_0, XVE_EOI,
+    clear_pgraph_exceptions, StormGuardedServicer, PMC_BIT_PGRAPH, PMC_INTR_EN_SET_0, XVE_EOI,
 };
 use nv_rs_core::gpu::legacy_hal::{
     self,
@@ -276,6 +276,8 @@ const NOTE_GOLDEN_MB0: u32 = 0x474f_0003;
 const NOTE_GOLDEN_STAT: u32 = 0x474f_0004;
 const NOTE_IRQ_SERVICED: u32 = 0x4952_0001;
 const NOTE_IRQ_STORM: u32 = 0x4952_0002;
+const NOTE_PGRAPH_EXCEPTION: u32 = 0x4952_0003;
+const NOTE_PGRAPH_EXCEPTION_DETAIL: u32 = 0x4952_0004;
 const NOTE_SCRUB_CE: u32 = 0x5343_0001;
 const NOTE_BAR1_EXTEND: u32 = 0x4231_0020;
 
@@ -905,6 +907,18 @@ impl LiveEngine {
             self.irq_servicer = servicer;
             if outcome.pgraph_serviced != 0 || outcome.sw_methods_serviced != 0 {
                 unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_SERVICED, outcome.pgraph_serviced) };
+            }
+            if outcome.pgraph_exception != 0 {
+                unsafe {
+                    nv_rs_bringup_note(self.pci, NOTE_PGRAPH_EXCEPTION, outcome.pgraph_exception);
+                    if outcome.pgraph_exception_detail != 0 {
+                        nv_rs_bringup_note(
+                            self.pci,
+                            NOTE_PGRAPH_EXCEPTION_DETAIL,
+                            outcome.pgraph_exception_detail,
+                        );
+                    }
+                }
             }
             if outcome.stuck_mask != 0 {
                 unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, outcome.stuck_mask) };
@@ -3911,35 +3925,15 @@ impl LiveEngine {
         }
     }
 
-    /// Clears GV100 PGRAPH HWW / SM warp+global exception status registers matching
-    /// 580.178.04 (`_nv032269rm` + `_nv032291rm`) so `NV_PGRAPH_INTR` bit 21 (`0x200000`)
-    /// deasserts and FECS can preempt the faulting TSG cleanly.
+    /// Clears GV100 PGRAPH HWW and SM/GPC/FECS ECC exception status registers via
+    /// the shared stock-580.196.07 sequence (`gv100_irq_service::clear_pgraph_exceptions`)
+    /// so `NV_PGRAPH_INTR` bit 21 (`0x200000`) deasserts and FECS can preempt cleanly.
     #[inline(never)]
     pub fn rc_clear_pgraph_exceptions(&mut self) {
         if !self.active || self.pci.is_null() {
             return;
         }
-        // Clear FE / MEMFMT / SKED HWW ESRs (bit 30 = RESET, `_nv032269rm`).
-        for reg in [0x40_4000u64, 0x40_4600, 0x40_4490] {
-            let v = self.rd32(reg);
-            self.wr32(reg, v | 0x4000_0000);
-        }
-        // Broadcast TPC (`0x419800`): GV100 SM0/SM1 HWW warp & global ESRs (`_nv032291rm`).
-        // SM0/SM1 HWW_WARP_ESR (`+0x730` / `+0x7b0`) = 0;
-        // SM0/SM1 HWW_GLOBAL_ESR (`+0x734` / `+0x7b4`) = W1C;
-        // TPC SM_HWW_GLOBAL_ESR (`+0x614`) = W1C.
-        self.wr32(0x41_9f30, 0);
-        self.wr32(0x41_9fb0, 0);
-        self.wr32(0x41_9f34, 0xffff_ffff);
-        self.wr32(0x41_9fb4, 0xffff_ffff);
-        self.wr32(0x41_9e14, 0xffff_ffff);
-        // Broadcast GPC HWW ESRs (`_nv032269rm` / `_nv032296rm` / `_nv032287rm`).
-        for reg in [0x41_8900u64, 0x41_8824, 0x41_9028] {
-            let v = self.rd32(reg);
-            if v != u32::MAX {
-                self.wr32(reg, v | 0x4000_0000);
-            }
-        }
+        let _ = clear_pgraph_exceptions(self, true);
         // Acknowledge PGRAPH_INTR and ensure PGRAPH_FIFO is enabled.
         for _ in 0..16 {
             let gr_intr = self.rd32(0x40_0100);
@@ -4198,6 +4192,9 @@ impl LiveEngine {
                     _ => {}
                 }
                 self.wr32(0x40_0100, 0x10);
+            }
+            if (gr_intr & 0x0020_0000) != 0 {
+                let _ = clear_pgraph_exceptions(self, false);
             }
             let other = gr_intr & !0x10;
             if other != 0 {

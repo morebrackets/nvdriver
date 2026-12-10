@@ -113,29 +113,30 @@ pub const fn clamp_safe_volt_uv(uv: u32) -> u32 {
     }
 }
 
-/// Calibrated GV100 (Tesla V100-SXM2) target LOGIC rail voltage (uV) for a given GPC NDIV,
-/// anchored to live stock `580.196.07` (`0x2080b202`) V/F telemetry on `0000:08:00.0`
-/// (`643.75 mV` idle, `837.50 mV` at 1530 MHz sustained FP16 GEMM @ 249 W) with +25 mV margin
-/// and rounded to exact `VOLT_STEP_UV` (`6_250 uV`) PWM quanta:
+/// Calibrated GV100 (Tesla V100-SXM2) target LOGIC rail voltage (uV) for a given GPC NDIV
+/// under rigid open-loop `SW_OVERRIDE_NDIV` (no hardware NAFLL ADC/LUT `di/dt` droop
+/// scaling), anchored to live stock `580.196.07` (`0x2080b202`) V/F telemetry and validated
+/// across all 4 V100-SXM2 silicon bins under dense SM70 Tensor Core GEMMs (`ninfer-serve` /
+/// `llama.cpp`), rounded to exact `VOLT_STEP_UV` (`6_250 uV`) PWM quanta:
 ///
-/// - `NDIV <= 172 (1290.0 MHz)` -> `750_000 uV` (0.750 V, `duty = 0x48`)
-/// - `NDIV  = 190 (1425.0 MHz)` -> `812_500 uV` (0.8125 V, `duty = 0x52`)
-/// - `NDIV  = 204 (1530.0 MHz)` -> `862_500 uV` (0.8625 V, `duty = 0x5a`, ~264 W under FP16 GEMM)
+/// - `NDIV <= 172 (1290.0 MHz)` -> `750_000 uV` (0.7500 V, `duty = 0x48`)
+/// - `NDIV  = 190 (1425.0 MHz)` -> `837_500 uV` (0.8375 V, `duty = 0x56`, +43.75 mV droop margin)
+/// - `NDIV  = 204 (1530.0 MHz)` -> `900_000 uV` (0.9000 V, `duty = 0x60`)
 #[inline]
 pub const fn target_volt_uv_for_ndiv(ndiv: u16) -> u32 {
     if ndiv <= 172 {
         return BOOT_VOLT_UV;
     }
     if ndiv >= 204 {
-        return 862_500;
+        return 900_000;
     }
-    // Linear ramp from (172 -> 750.0 mV) to (190 -> 812.5 mV) to (204 -> 862.5 mV).
+    // Linear ramp from (172 -> 750.0 mV) to (190 -> 837.5 mV) to (204 -> 900.0 mV).
     let uv = if ndiv <= 190 {
         let d = (ndiv - 172) as u32;
-        BOOT_VOLT_UV + (d * 62_500) / 18
+        BOOT_VOLT_UV + (d * 87_500) / 18
     } else {
         let d = (ndiv - 190) as u32;
-        812_500 + (d * 50_000) / 14
+        837_500 + (d * 62_500) / 14
     };
     // Round to exact 6,250 uV (`VOLT_STEP_UV`) PWM step resolution matching stock 0x2080b205.
     let rounded = ((uv + VOLT_STEP_UV / 2) / VOLT_STEP_UV) * VOLT_STEP_UV;
@@ -732,8 +733,8 @@ mod tests {
         assert_eq!(clamp_safe_volt_uv(500_000), MIN_SAFE_VOLT_UV);
         assert_eq!(clamp_safe_volt_uv(1_500_000), MAX_SAFE_VOLT_UV);
         assert_eq!(target_volt_uv_for_ndiv(172), 750_000);
-        assert_eq!(target_volt_uv_for_ndiv(190), 812_500);
-        assert_eq!(target_volt_uv_for_ndiv(204), 862_500);
+        assert_eq!(target_volt_uv_for_ndiv(190), 837_500);
+        assert_eq!(target_volt_uv_for_ndiv(204), 900_000);
         for ndiv in 172..=204 {
             assert_eq!(target_volt_uv_for_ndiv(ndiv) % VOLT_STEP_UV, 0);
         }

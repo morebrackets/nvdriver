@@ -55,7 +55,8 @@ pub const MIN_IDLE_GPC_NDIV: u16 = 18;
 /// Default GV100 P8 idle GPC NAFLL NDIV when dynamic V/F is active (`40 * 7.5 MHz = 300.0 MHz`).
 pub const DEFAULT_IDLE_P8_GPC_NDIV: u16 = 40;
 /// Sentinel value for `v100_p0_gpc_ndiv` selecting the card's own VBIOS `VPSTATE` boost clock
-/// (`1530 MHz / 204` on SXM2, `1380 MHz / 184` on PCIe) automatically.
+/// capped at `DEFAULT_P0_GPC_NDIV` (`1425 MHz / 190` on SXM2, `1380 MHz / 184` on PCIe)
+/// while NAFLL runs in rigid open-loop `SW_OVERRIDE_NDIV` mode.
 pub const AUTO_VBIOS_GPC_NDIV: u16 = 511;
 pub const MAX_SAFE_GPC_NDIV: u16 = 204; // 1530.0 MHz (V100-SXM2 factory max boost)
 /// Highest GPC NDIV applied while the LOGIC rail is still at its VBIOS boot voltage

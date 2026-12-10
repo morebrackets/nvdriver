@@ -29,11 +29,42 @@ pub const PMC_BIT_NVLINK: u32 = 1 << 28; // 0x1000_0000
 const PFIFO_INTR_0: u32 = 0x0000_2100;
 const PFIFO_INTR_RUNLIST: u32 = 0x0000_2a00;
 const PGRAPH_INTR: u32 = 0x0040_0100;
+const PGRAPH_EXCEPTION: u32 = 0x0040_0108;
+const PGRAPH_EXCEPTION1: u32 = 0x0040_0118;
 const PGRAPH_FIFO: u32 = 0x0040_0500;
 const PGRAPH_TRAPPED_ADDR: u32 = 0x0040_0704;
 const PGRAPH_TRAPPED_DATA_LO: u32 = 0x0040_0708;
 const PGRAPH_SW_023C_REG: u32 = 0x0040_7024;
 const PGRAPH_SW_0238_0250_REG: u32 = 0x0041_9bf0;
+const PGRAPH_INTR_SW_METHOD: u32 = 0x0000_0010;
+const PGRAPH_INTR_EXCEPTION: u32 = 0x0020_0000;
+const PGRAPH_EX_FE: u32 = 1 << 0;
+const PGRAPH_EX_MEMFMT: u32 = 1 << 1;
+const PGRAPH_EX_PD: u32 = 1 << 2;
+const PGRAPH_EX_SCC: u32 = 1 << 3;
+const PGRAPH_EX_DS: u32 = 1 << 4;
+const PGRAPH_EX_MME: u32 = 1 << 7;
+const PGRAPH_EX_SKED: u32 = 1 << 8;
+const PGRAPH_EX_FE_DEBUG: u32 = 1 << 9;
+const PGRAPH_EX_GPC: u32 = 1 << 24;
+const PGRAPH_EX_BE: u32 = 1 << 25;
+const PGRAPH_HWW_RESET_BIT30: u32 = 0x4000_0000;
+const PGRAPH_ECC_RESET_BIT31: u32 = 0x8000_0000;
+const FECS_ECC_STATUS: u32 = 0x0040_9678;
+/// Broadcast TPC SM ECC status registers (RESET = bit 30 `0x4000_0000` in 580.196.07
+/// `_nv032041rm` LRF, `_nv032035rm` L1_DATA, `_nv032038rm` L1_TAG, `_nv032024rm` CBU,
+/// `_nv032032rm` ICACHE).
+const BCAST_SM_ECC_STATUS_REGS: [u32; 5] = [
+    0x0041_9b58, // SM LRF ECC_STATUS
+    0x0041_9b6c, // SM L1_DATA ECC_STATUS
+    0x0041_9e24, // SM L1_TAG ECC_STATUS
+    0x0041_9e38, // SM CBU ECC_STATUS
+    0x0041_9e4c, // SM ICACHE ECC_STATUS
+];
+/// Broadcast GPC ECC status registers (GCC L1.5 `_nv032487rm`, GPCMMU L1TLB `_nv032504rm`
+/// use RESET = bit 30; GPCCS `_nv032497rm` uses RESET = bit 31).
+const BCAST_GPC_ECC_BIT30_REGS: [u32; 2] = [0x0041_9044, 0x0041_8310];
+const BCAST_GPCCS_ECC_STATUS: u32 = 0x0041_a678;
 const PPWR_FALCON_IRQSTAT: u32 = 0x0010_a008;
 const PPWR_FALCON_IRQSCLR: u32 = 0x0010_a004;
 const THERM_INTR_0: u32 = 0x0002_0100;
@@ -119,12 +150,136 @@ impl AccessCounterBuffer {
     }
 }
 
+/// Summary of a cleared GV100 `NV_PGRAPH_EXCEPTION` (`0x400108`) event.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PgraphExceptionSummary {
+    /// Snapshot of `NV_PGRAPH_EXCEPTION` (`0x400108`) before clearing.
+    pub exception: u32,
+    /// Compact GPC/TPC detail when `PGRAPH_EX_GPC` was set:
+    /// `(gpc << 28) | (tpc << 24) | ((g_esr & 0xff) << 16) | (lrf_st & 0xffff)`.
+    pub gpc_detail: u32,
+}
+
+fn rmw_hww_reset_bit30(io: &mut impl RegisterIo, reg: u32) -> Result<(), NvStatus> {
+    let v = io.read32(reg)?;
+    if v != u32::MAX {
+        io.write32(reg, v | PGRAPH_HWW_RESET_BIT30)?;
+    }
+    Ok(())
+}
+
+/// Clears GV100 PGRAPH HWW and SM/GPC/FECS ECC exception status registers matching
+/// stock 580.196.07 (`_nv032271rm`, `_nv032269rm`, `_nv032267rm`, `_nv032293rm`,
+/// `_nv032405rm`, `_nv032041rm`/`_nv032035rm`/`_nv032038rm`/`_nv032024rm`/`_nv032032rm`,
+/// `_nv032487rm`/`_nv032504rm`/`_nv032497rm`, `_nv032018rm`) so level-triggered
+/// `NV_PGRAPH_INTR` bit 21 (`0x0020_0000`) deasserts cleanly.
+///
+/// When `force_all` is `true` (RC fault recovery), clears all FE/MEMFMT/SKED/GPC/TPC
+/// exception status registers unconditionally even if `NV_PGRAPH_EXCEPTION` reads 0.
+#[inline(never)]
+pub fn clear_pgraph_exceptions(
+    io: &mut impl RegisterIo,
+    force_all: bool,
+) -> Result<PgraphExceptionSummary, NvStatus> {
+    let ex = io.read32(PGRAPH_EXCEPTION)?;
+    let eff = if force_all || ex == u32::MAX {
+        u32::MAX
+    } else {
+        ex
+    };
+    let mut gpc_detail = 0u32;
+
+    if !force_all && ex != u32::MAX && (ex & PGRAPH_EX_GPC) != 0 {
+        let gpc_mask = io.read32(PGRAPH_EXCEPTION1)?;
+        if gpc_mask != 0 && gpc_mask != u32::MAX {
+            let gpc = gpc_mask.trailing_zeros();
+            if gpc < 6 {
+                for tpc in 0..7u32 {
+                    let base = 0x0050_4000 + gpc * 0x8000 + tpc * 0x800;
+                    let tpc_ex = io.read32(base + 0x508)?;
+                    if tpc_ex != 0 && tpc_ex != u32::MAX {
+                        let lrf_st = io.read32(base + 0x358)?;
+                        let g_esr = io.read32(base + 0x614)?;
+                        gpc_detail = ((gpc & 0xf) << 28)
+                            | ((tpc & 0xf) << 24)
+                            | ((g_esr & 0xff) << 16)
+                            | (lrf_st & 0xffff);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Non-GPC PGRAPH HWW ESRs (`_nv032271rm` + `_nv032267rm`, bit 30 = RESET).
+    const UNIT_ESRS: [(u32, u32); 8] = [
+        (PGRAPH_EX_FE, 0x0040_4000),
+        (PGRAPH_EX_MEMFMT, 0x0040_4600),
+        (PGRAPH_EX_PD, 0x0040_6018),
+        (PGRAPH_EX_SCC, 0x0040_8030),
+        (PGRAPH_EX_DS, 0x0040_5840),
+        (PGRAPH_EX_MME, 0x0040_4490),
+        (PGRAPH_EX_SKED, 0x0040_7020),
+        (PGRAPH_EX_FE_DEBUG, 0x0040_a790),
+    ];
+    for (bit, reg) in UNIT_ESRS {
+        if (eff & bit) != 0 {
+            rmw_hww_reset_bit30(io, reg)?;
+        }
+    }
+
+    // FECS Falcon ECC status (`_nv032018rm`, bit 31 = RESET).
+    let fecs_ecc = io.read32(FECS_ECC_STATUS)?;
+    if fecs_ecc != 0 && fecs_ecc != u32::MAX {
+        io.write32(FECS_ECC_STATUS, PGRAPH_ECC_RESET_BIT31)?;
+    }
+
+    if (eff & PGRAPH_EX_GPC) != 0 {
+        // Broadcast TPC SM ECC status registers (LRF, L1_DATA, L1_TAG, CBU, ICACHE).
+        for reg in BCAST_SM_ECC_STATUS_REGS {
+            io.write32(reg, PGRAPH_HWW_RESET_BIT30)?;
+        }
+        // Broadcast GPC ECC status registers (GCC L1.5, GPCMMU L1TLB, GPCCS).
+        for reg in BCAST_GPC_ECC_BIT30_REGS {
+            io.write32(reg, PGRAPH_HWW_RESET_BIT30)?;
+        }
+        io.write32(BCAST_GPCCS_ECC_STATUS, PGRAPH_ECC_RESET_BIT31)?;
+
+        // Broadcast TPC (`0x419800`): SM0/SM1 HWW warp & global ESRs + TPC SM global ESR
+        // (`_nv032293rm`) and TPC TEX/PE HWW ESR (`_nv032405rm`).
+        io.write32(0x0041_9f30, 0)?;
+        io.write32(0x0041_9fb0, 0)?;
+        io.write32(0x0041_9f34, u32::MAX)?;
+        io.write32(0x0041_9fb4, u32::MAX)?;
+        io.write32(0x0041_9e14, u32::MAX)?;
+        io.write32(0x0041_9c30, 0x403f_0000)?;
+
+        // Broadcast GPC HWW ESRs (`_nv032269rm` / `gr_load_sequence::unit_enables`).
+        for reg in [0x0041_8900u32, 0x0041_8824, 0x0041_9028, 0x0041_8420] {
+            rmw_hww_reset_bit30(io, reg)?;
+        }
+    }
+
+    if (eff & PGRAPH_EX_BE) != 0 {
+        // Broadcast BE/ROP HWW ESRs (`gr_load_sequence::ltc_enables` / `_nv032247rm`).
+        io.write32(0x0040_8944, PGRAPH_HWW_RESET_BIT30)?;
+        io.write32(0x0040_8870, PGRAPH_HWW_RESET_BIT30)?;
+    }
+
+    Ok(PgraphExceptionSummary {
+        exception: if ex == u32::MAX { 0 } else { ex },
+        gpc_detail,
+    })
+}
+
 /// Result of one storm-guarded top/bottom IRQ service pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ServiceOutcome {
     pub pfifo_serviced: u32,
     pub pgraph_serviced: u32,
     pub sw_methods_serviced: u32,
+    pub pgraph_exception: u32,
+    pub pgraph_exception_detail: u32,
     pub stuck_mask: u32,
     pub rearmed_mask: u32,
 }
@@ -176,6 +331,8 @@ impl StormGuardedServicer {
         let mut pfifo_serviced = 0u32;
         let mut pgraph_serviced = 0u32;
         let mut sw_methods_serviced = 0u32;
+        let mut pgraph_exception = 0u32;
+        let mut pgraph_exception_detail = 0u32;
 
         if (self.active_mask & PMC_BIT_PFIFO) != 0 {
             let fifo = io.read32(PFIFO_INTR_0)?;
@@ -200,7 +357,7 @@ impl StormGuardedServicer {
                     break;
                 }
                 pgraph_serviced |= gr_intr;
-                if (gr_intr & 0x10) != 0 {
+                if (gr_intr & PGRAPH_INTR_SW_METHOD) != 0 {
                     let trap_addr = io.read32(PGRAPH_TRAPPED_ADDR)?;
                     let trap_data = io.read32(PGRAPH_TRAPPED_DATA_LO)?;
                     let method = trap_addr & 0x3ffc;
@@ -243,10 +400,17 @@ impl StormGuardedServicer {
                         }
                         _ => {}
                     }
-                    io.write32(PGRAPH_INTR, 0x10)?;
+                    io.write32(PGRAPH_INTR, PGRAPH_INTR_SW_METHOD)?;
                     sw_methods_serviced += 1;
                 }
-                let other = gr_intr & !0x10;
+                if (gr_intr & PGRAPH_INTR_EXCEPTION) != 0 {
+                    let summary = clear_pgraph_exceptions(io, false)?;
+                    pgraph_exception |= summary.exception;
+                    if pgraph_exception_detail == 0 {
+                        pgraph_exception_detail = summary.gpc_detail;
+                    }
+                }
+                let other = gr_intr & !PGRAPH_INTR_SW_METHOD;
                 if other != 0 {
                     io.write32(PGRAPH_INTR, other)?;
                 }
@@ -306,6 +470,8 @@ impl StormGuardedServicer {
             pfifo_serviced,
             pgraph_serviced,
             sw_methods_serviced,
+            pgraph_exception,
+            pgraph_exception_detail,
             stuck_mask: self.stuck_mask,
             rearmed_mask: self.active_mask,
         })
@@ -497,5 +663,97 @@ mod tests {
         assert_eq!(out.sw_methods_serviced, 0);
         assert_eq!(out.stuck_mask, 0);
         assert_eq!(out.rearmed_mask, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+    }
+
+    #[test]
+    fn services_gpc_sm_lrf_ecc_exception_without_quarantining_pgraph() {
+        struct LevelTriggeredEccGpu {
+            base: FakeGpu,
+            lrf_ecc_pending: bool,
+            g_esr_pending: bool,
+        }
+        impl RegisterIo for LevelTriggeredEccGpu {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    PGRAPH_INTR => {
+                        let mut v = self.base.get(PGRAPH_INTR);
+                        if self.lrf_ecc_pending || self.g_esr_pending {
+                            v |= PGRAPH_INTR_EXCEPTION;
+                        }
+                        Ok(v)
+                    }
+                    PGRAPH_EXCEPTION => {
+                        if self.lrf_ecc_pending || self.g_esr_pending {
+                            Ok(PGRAPH_EX_GPC)
+                        } else {
+                            Ok(0)
+                        }
+                    }
+                    PMC_INTR_0 => {
+                        let mut pmc = self.base.stuck_pmc;
+                        if self.read32(PGRAPH_INTR)? != 0 {
+                            pmc |= PMC_BIT_PGRAPH;
+                        }
+                        Ok(pmc)
+                    }
+                    _ => self.base.read32(offset),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == 0x0041_9b58 && (value & PGRAPH_HWW_RESET_BIT30) != 0 {
+                    self.lrf_ecc_pending = false;
+                }
+                if offset == 0x0041_9e14 && (value & 0x20) != 0 {
+                    self.g_esr_pending = false;
+                }
+                self.base.write32(offset, value)
+            }
+        }
+
+        let mut gpu = LevelTriggeredEccGpu {
+            base: FakeGpu::new(),
+            lrf_ecc_pending: true,
+            g_esr_pending: true,
+        };
+        // Simulate GPU 2 GPC3 TPC0 SM LRF ECC (`+0x358=0x8000`, `+0x614=0x20`).
+        let gpc3_tpc0 = 0x0050_4000 + 3 * 0x8000;
+        gpu.base.set(PGRAPH_EXCEPTION1, 1 << 3);
+        gpu.base.set(gpc3_tpc0 + 0x508, 0x2);
+        gpu.base.set(gpc3_tpc0 + 0x358, 0x8000);
+        gpu.base.set(gpc3_tpc0 + 0x614, 0x20);
+        gpu.base.set(PGRAPH_FIFO, 0x0001_0000);
+
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+        assert!(svc.top_half(&mut gpu).unwrap());
+        let out = svc.thread_service(&mut gpu).unwrap();
+
+        assert_eq!(out.pgraph_serviced, PGRAPH_INTR_EXCEPTION);
+        assert_eq!(out.pgraph_exception, PGRAPH_EX_GPC);
+        assert_eq!(out.pgraph_exception_detail, 0x3020_8000);
+        assert_eq!(out.stuck_mask, 0);
+        assert_eq!(out.rearmed_mask, PMC_BIT_PGRAPH);
+        assert_eq!(gpu.base.get(PMC_INTR_EN_0), PMC_BIT_PGRAPH);
+        assert_eq!(gpu.base.get(PGRAPH_FIFO) & 1, 1);
+        for reg in BCAST_SM_ECC_STATUS_REGS {
+            assert_eq!(gpu.base.get(reg), PGRAPH_HWW_RESET_BIT30);
+        }
+        assert_eq!(gpu.base.get(BCAST_GPCCS_ECC_STATUS), PGRAPH_ECC_RESET_BIT31);
+    }
+
+    #[test]
+    fn clear_pgraph_exceptions_resets_unit_and_fecs_ecc_esrs() {
+        let mut gpu = FakeGpu::new();
+        gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_FE | PGRAPH_EX_SKED);
+        gpu.set(0x0040_4000, 0x0000_0004);
+        gpu.set(0x0040_7020, 0x0000_0001);
+        gpu.set(FECS_ECC_STATUS, 0x0000_0001);
+
+        let summary = clear_pgraph_exceptions(&mut gpu, false).unwrap();
+        assert_eq!(summary.exception, PGRAPH_EX_FE | PGRAPH_EX_SKED);
+        assert_eq!(gpu.get(0x0040_4000), 0x4000_0004);
+        assert_eq!(gpu.get(0x0040_7020), 0x4000_0001);
+        assert_eq!(gpu.get(FECS_ECC_STATUS), PGRAPH_ECC_RESET_BIT31);
+        // Unrelated unit ESR not touched when force_all=false.
+        assert_eq!(gpu.get(0x0040_4600), 0);
     }
 }

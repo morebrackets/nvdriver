@@ -3347,10 +3347,12 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                                                             registers: &mut *regs,
                                                                             parts: unsafe { &mut *parts_ptr },
                                                                         };
-                                                                        let new_v = runtime_pmu_volt_step_live(
-                                                                            &mut pio, cur_v, idle_v,
-                                                                        );
-                                                                        live_volt_uv = Some(new_v);
+                                                                        live_volt_uv =
+                                                                            runtime_pmu_volt_step_live(
+                                                                                &mut pio,
+                                                                                Some(cur_v),
+                                                                                idle_v,
+                                                                            );
                                                                     }
                                                                 }
                                                             }
@@ -3402,36 +3404,38 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                                                     vmax,
                                                                 )
                                                             };
-                                                            if let Some(cur_v) = live_volt_uv {
-                                                                if dst_v > cur_v {
-                                                                    let mut pio = PmuIo {
-                                                                        registers: &mut *regs,
-                                                                        parts: unsafe { &mut *parts_ptr },
-                                                                    };
-                                                                    let new_v = runtime_pmu_volt_step_live(
-                                                                        &mut pio, cur_v, dst_v,
+                                                            if live_volt_uv
+                                                                .is_none_or(|cur_v| dst_v > cur_v)
+                                                            {
+                                                                let mut pio = PmuIo {
+                                                                    registers: &mut *regs,
+                                                                    parts: unsafe { &mut *parts_ptr },
+                                                                };
+                                                                live_volt_uv =
+                                                                    runtime_pmu_volt_step_live(
+                                                                        &mut pio,
+                                                                        live_volt_uv,
+                                                                        dst_v,
                                                                     );
-                                                                    live_volt_uv = Some(new_v);
-                                                                    if let Some(ref mut pv) = pending_pmu_volt {
-                                                                        pv.cur_uv = pv.cur_uv.max(new_v);
-                                                                        regs.retain_gv100_pmu_volt(*pv);
-                                                                    }
-                                                                    wake_volt_ok = new_v >= dst_v
-                                                                        || target_ndiv <= boot_volt_cap;
+                                                                if let (Some(new_v), Some(pv)) =
+                                                                    (live_volt_uv, pending_pmu_volt.as_mut())
+                                                                {
+                                                                    pv.cur_uv = pv.cur_uv.max(new_v);
+                                                                    regs.retain_gv100_pmu_volt(*pv);
                                                                 }
+                                                                wake_volt_ok = live_volt_uv
+                                                                    .is_some_and(|v| v >= dst_v);
                                                             }
                                                         }
-                                                        let wake_ndiv = if wake_volt_ok {
-                                                            target_ndiv
-                                                        } else {
-                                                            target_ndiv.min(boot_volt_cap)
-                                                        };
-                                                        if let nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted {
+                                                        if !wake_volt_ok {
+                                                            idle_failed = true;
+                                                            false
+                                                        } else if let nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted {
                                                             saved,
                                                             ..
                                                         } = nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
                                                             regs,
-                                                            wake_ndiv,
+                                                            target_ndiv,
                                                             |us| unsafe { nv_rs_os_busy_us(us) },
                                                         ) {
                                                             idle_applied = Some((

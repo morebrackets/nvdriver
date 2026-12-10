@@ -2111,18 +2111,22 @@ pub(crate) unsafe fn activate_runtime(
                     for (i, link) in links.iter().enumerate() {
                         f.nvlink_links[i] = *link;
                     }
-                    if let Some(mapping) = ce_words.and_then(|words| {
-                        nv_rs_core::rmapi::providers::kernel_ce::CeMapping::from_registers_for_arch(
-                            f.arch(),
-                            &words,
-                        )
-                    }) {
-                        f.ce = nv_rs_core::rmapi::gpu::CeState::Loaded(mapping);
-                    } else {
-                        // Post-switch snapshot failed: invalidate any stale pre-switch mapping
-                        // and block topology-dependent CE queries / copy-class admission until
-                        // a subsequent on-demand refresh publishes a verified mapping.
-                        f.ce = nv_rs_core::rmapi::gpu::CeState::Invalidated;
+                    // Restrict dynamic PCE2LCE register refreshes to Volta (GV100, arch 0x140)
+                    // so legacy GPUs (such as P100 PCIe) retain their board-specific CE maps.
+                    if f.arch()[0] == 0x140 {
+                        if let Some(mapping) = ce_words.and_then(|words| {
+                            nv_rs_core::rmapi::providers::kernel_ce::CeMapping::from_registers_for_arch(
+                                f.arch(),
+                                &words,
+                            )
+                        }) {
+                            f.ce = nv_rs_core::rmapi::gpu::CeState::Loaded(mapping);
+                        } else {
+                            // Post-switch snapshot failed: invalidate any stale pre-switch mapping
+                            // and block topology-dependent CE queries / copy-class admission until
+                            // a subsequent on-demand refresh publishes a verified mapping.
+                            f.ce = nv_rs_core::rmapi::gpu::CeState::Invalidated;
+                        }
                     }
                 }
             });

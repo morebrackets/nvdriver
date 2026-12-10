@@ -1016,6 +1016,15 @@ def run_qemu_streaming(
         assert proc.stdout is not None
         fd = proc.stdout.fileno()
 
+        def _write_all(buf: bytes) -> None:
+            view = memoryview(buf)
+            while view:
+                written = log_f.write(view)
+                if not written:
+                    raise OSError("short write (0 bytes) persisting QEMU serial log")
+                view = view[written:]
+            os.fsync(log_f.fileno())
+
         def _drain_available(
             wait_s: float = 0.0,
             stop_at: Optional[float] = None,
@@ -1034,8 +1043,7 @@ def run_qemu_streaming(
                 if not data:
                     return False
                 chunks.append(data)
-                log_f.write(data)
-                os.fsync(log_f.fileno())
+                _write_all(data)
                 wait_s = 0.0
 
         def _stop_and_drain(drain_output: bool) -> None:
@@ -1083,8 +1091,7 @@ def run_qemu_streaming(
                     if not data:
                         break
                     chunks.append(data)
-                    log_f.write(data)
-                    os.fsync(log_f.fileno())
+                    _write_all(data)
                 elif proc.poll() is not None:
                     _drain_available(0.0)
                     break

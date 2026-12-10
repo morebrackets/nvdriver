@@ -926,6 +926,14 @@ int nv_rs_runtime_request_hshub_update(struct nv_rs_pci *pci, u32 cfg0, u32 cfg1
     return owner->runtime_hshub_rc;
 }
 
+bool nv_rs_runtime_gr_reset_in_flight(struct nv_rs_pci *pci)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+    if (!owner)
+        return false;
+    return atomic_read_acquire(&owner->runtime_gr_reset_state) != 0;
+}
+
 void nv_rs_runtime_gr_reset_complete(struct nv_rs_pci *pci, int rc)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);

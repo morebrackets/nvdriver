@@ -803,6 +803,11 @@ pub const NOTE_RC_RECOVERED: u32 = 0x5243_0001;
 pub trait ScrubCeHw {
     fn rd32(&self, offset: u64) -> u32;
     fn wr32(&mut self, offset: u64, value: u32);
+    /// Checked register write; returns `false` if the underlying MMIO/PCI write failed.
+    fn wr32_checked(&mut self, offset: u64, value: u32) -> bool {
+        self.wr32(offset, value);
+        true
+    }
     fn busy_us(&mut self, us: u32);
     fn flush_bus(&mut self) -> bool;
     fn disable_channel(&mut self);
@@ -810,9 +815,9 @@ pub trait ScrubCeHw {
     fn submit_and_flush_runlist(&mut self) -> bool;
     fn channel_busy_or_loaded(&mut self) -> bool;
     fn unbind_channel(&mut self) -> bool;
-    /// Optional persistent storage for the original `NV_PFIFO_SCHED_DISABLE` bit for `runlist`
-    /// across retries when scheduling restoration fails.
-    fn pending_sched_restore_mut(&mut self) -> Option<&mut Option<(u32, bool)>> {
+    /// Optional persistent per-runlist `(pending_mask, orig_disabled_mask)` storage for
+    /// `NV_PFIFO_SCHED_DISABLE` bits across retries when scheduling restoration fails.
+    fn pending_sched_restore_masks_mut(&mut self) -> Option<(&mut u32, &mut u32)> {
         None
     }
 }
@@ -905,19 +910,30 @@ pub fn reset_ce_and_clear_faults<H: ScrubCeHw>(
     if sched == u32::MAX {
         return false;
     }
-    let orig_disabled = if let Some(slot) = hw.pending_sched_restore_mut() {
-        match *slot {
-            Some((saved_rl, saved_disabled)) if saved_rl == runlist => saved_disabled,
-            _ => {
+    let orig_disabled =
+        if let Some((pending_mask, orig_mask)) = hw.pending_sched_restore_masks_mut() {
+            if (*pending_mask & rl_bit) != 0 {
+                (*orig_mask & rl_bit) != 0
+            } else {
                 let disabled = (sched & rl_bit) != 0;
-                *slot = Some((runlist, disabled));
+                *pending_mask |= rl_bit;
+                if disabled {
+                    *orig_mask |= rl_bit;
+                } else {
+                    *orig_mask &= !rl_bit;
+                }
                 disabled
             }
-        }
-    } else {
-        (sched & rl_bit) != 0
-    };
-    hw.wr32(REG_PFIFO_SCHED_DISABLE, sched | rl_bit);
+        } else {
+            (sched & rl_bit) != 0
+        };
+    if !hw.wr32_checked(REG_PFIFO_SCHED_DISABLE, sched | rl_bit) {
+        return false;
+    }
+    let disabled_sched = hw.rd32(REG_PFIFO_SCHED_DISABLE);
+    if disabled_sched == u32::MAX || (disabled_sched & rl_bit) == 0 {
+        return false;
+    }
 
     // 1. If a replayable MMU fault (NV_PMC_INTR_0 bit 9) is pending, cancel globally so
     //    stalled CE/PBDMA/PFIFO pipelines can drain.
@@ -965,12 +981,16 @@ pub fn reset_ce_and_clear_faults<H: ScrubCeHw>(
     };
 
     // 4. Global TLB invalidate + REPLAY_START_ACK_ALL so replayable faults resume cleanly.
-    hw.wr32(REG_MMU_INVALIDATE_PDB, 0);
-    hw.wr32(REG_MMU_INVALIDATE_UPPER, 0);
-    hw.wr32(REG_MMU_INVALIDATE, 0x8000_00d3);
-    let mmu_inv_ok = poll_bit_clear(hw, REG_MMU_INVALIDATE, 0x8000_0000, poll_iters.min(10_000));
-    hw.wr32(REG_MMU_INVALIDATE, 0x8000_00c3);
-    let mmu_replay_ok = poll_bit_clear(hw, REG_MMU_INVALIDATE, 0x8000_0000, poll_iters.min(10_000));
+    //    Require checked submission before polling so a failed PCI write never mistakes an
+    //    already-idle trigger bit for a completed MMU command; still restore scheduling below.
+    let mmu_pdb_ok =
+        hw.wr32_checked(REG_MMU_INVALIDATE_PDB, 0) && hw.wr32_checked(REG_MMU_INVALIDATE_UPPER, 0);
+    let mmu_inv_ok = mmu_pdb_ok
+        && hw.wr32_checked(REG_MMU_INVALIDATE, 0x8000_00d3)
+        && poll_bit_clear(hw, REG_MMU_INVALIDATE, 0x8000_0000, poll_iters.min(10_000));
+    let mmu_replay_ok = mmu_pdb_ok
+        && hw.wr32_checked(REG_MMU_INVALIDATE, 0x8000_00c3)
+        && poll_bit_clear(hw, REG_MMU_INVALIDATE, 0x8000_0000, poll_iters.min(10_000));
 
     // 5. Clear any fault bits raised during reset, restore `rl_bit` in `REG_PFIFO_SCHED_DISABLE`
     //    to its entry state in `sched` while preserving every other bit's current value, and flush bus.
@@ -984,17 +1004,19 @@ pub fn reset_ce_and_clear_faults<H: ScrubCeHw>(
         } else {
             cur_sched & !rl_bit
         };
-        hw.wr32(REG_PFIFO_SCHED_DISABLE, want_sched);
-        let after_sched = hw.rd32(REG_PFIFO_SCHED_DISABLE);
-        after_sched != u32::MAX && ((after_sched & rl_bit) != 0) == orig_disabled
+        if hw.wr32_checked(REG_PFIFO_SCHED_DISABLE, want_sched) {
+            let after_sched = hw.rd32(REG_PFIFO_SCHED_DISABLE);
+            after_sched != u32::MAX && ((after_sched & rl_bit) != 0) == orig_disabled
+        } else {
+            false
+        }
     } else {
         false
     };
     if sched_restored {
-        if let Some(slot) = hw.pending_sched_restore_mut() {
-            if matches!(*slot, Some((saved_rl, _)) if saved_rl == runlist) {
-                *slot = None;
-            }
+        if let Some((pending_mask, orig_mask)) = hw.pending_sched_restore_masks_mut() {
+            *pending_mask &= !rl_bit;
+            *orig_mask &= !rl_bit;
         }
     }
     let bus_ok = hw.flush_bus();
@@ -1113,12 +1135,17 @@ pub fn stop_scrub_ce_with_rc<H: ScrubCeHw>(
     }
     // If an earlier recovery left scheduling restoration pending for `runlist`,
     // confirm restoration of the original bit before reporting clean retirement.
-    let pending_orig = hw.pending_sched_restore_mut().and_then(|slot| match *slot {
-        Some((saved_rl, orig_disabled)) if saved_rl == runlist => Some(orig_disabled),
-        _ => None,
-    });
+    let rl_bit = 1u32 << (runlist & 31);
+    let pending_orig =
+        hw.pending_sched_restore_masks_mut()
+            .and_then(|(pending_mask, orig_mask)| {
+                if (*pending_mask & rl_bit) != 0 {
+                    Some((*orig_mask & rl_bit) != 0)
+                } else {
+                    None
+                }
+            });
     if let Some(orig_disabled) = pending_orig {
-        let rl_bit = 1u32 << (runlist & 31);
         let cur_sched = hw.rd32(REG_PFIFO_SCHED_DISABLE);
         let restored = if cur_sched != u32::MAX {
             let want_sched = if orig_disabled {
@@ -1126,15 +1153,19 @@ pub fn stop_scrub_ce_with_rc<H: ScrubCeHw>(
             } else {
                 cur_sched & !rl_bit
             };
-            hw.wr32(REG_PFIFO_SCHED_DISABLE, want_sched);
-            let after_sched = hw.rd32(REG_PFIFO_SCHED_DISABLE);
-            after_sched != u32::MAX && ((after_sched & rl_bit) != 0) == orig_disabled
+            if hw.wr32_checked(REG_PFIFO_SCHED_DISABLE, want_sched) {
+                let after_sched = hw.rd32(REG_PFIFO_SCHED_DISABLE);
+                after_sched != u32::MAX && ((after_sched & rl_bit) != 0) == orig_disabled
+            } else {
+                false
+            }
         } else {
             false
         };
         if restored {
-            if let Some(slot) = hw.pending_sched_restore_mut() {
-                *slot = None;
+            if let Some((pending_mask, orig_mask)) = hw.pending_sched_restore_masks_mut() {
+                *pending_mask &= !rl_bit;
+                *orig_mask &= !rl_bit;
             }
         } else {
             return StopOutcome {

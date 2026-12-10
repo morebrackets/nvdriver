@@ -2786,12 +2786,19 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                             xve_id,
                                         );
                                     }
+                                }
+                                // Upload required VFE/PMGR board-object groups before VOLT
+                                // (`VFE -> PMGR -> VOLT`), deferring optional PMGR copy-out
+                                // polling until after VOLT startup so an absent INA3221 or
+                                // copy-out timeout cannot poison VOLT's shared FBQ transport.
+                                #[cfg(not(nv_rs_edu_guest))]
+                                let pmgr_poll_pending =
                                     if unsafe { nv_rs_v100_pmu_power() } || ina3221_loc.is_none() {
-                                        runtime_pmu_power_bringup(&mut io);
+                                        runtime_pmu_power_upload_groups(&mut io)
                                     } else {
                                         drop(field!(io, pmu_vbios).take());
-                                    }
-                                }
+                                        None
+                                    };
 
                                 // 3) Optional RM_PMU_UNIT_VOLT (0x0e) Level-3 HS voltage scaling
                                 //    when `v100_p0_volt_uv` is explicitly requested. By default
@@ -2855,6 +2862,11 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                             ),
                                         )
                                     };
+                                // 3b) Optional PMGR power copy-out polling after VOLT startup.
+                                #[cfg(not(nv_rs_edu_guest))]
+                                if let Some((mask, count, done)) = pmgr_poll_pending {
+                                    runtime_pmu_power_poll_status(&mut io, mask, count, done);
+                                }
                                 // The cap is driver policy; when it lowers the operator's
                                 // request and the capped clock is in effect, say so next to
                                 // the boost line instead of letting that line look like the
@@ -4767,80 +4779,59 @@ fn pmu_validate_groups(vb: &gv100_pmu_tables::Vbios<'_>) -> Result<(), u32> {
 /// for `pmu_power_read`.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn pmu_built_sequence(
+fn pmu_upload_groups_sequence(
     io: &mut PmuIo<'_, '_>,
     gpu_id: u32,
     vb: &gv100_pmu_tables::Vbios<'_>,
-) -> (u32, u32) {
+) -> Option<(u32, u16, u32)> {
     let log = |stage: u32, a: u32, b: u32, c: u32| unsafe {
         nv_rs_pmu_power_log(gpu_id, stage, a, b, c);
     };
     let Some((mask, count)) = gv100_pmu_tables::pwr_device_status_shape(vb) else {
         log(2, 0xffff, 0, 0);
-        return (0, 0);
+        log(7, 0, 0, 0);
+        return None;
     };
     if let Err(bad_group) = pmu_validate_groups(vb) {
         log(3, bad_group, 4, 0);
-        return (0, 0);
+        log(7, 0, 0, 0);
+        return None;
     }
     log(2, mask, u32::from(count), 0);
     let sets = gv100_pmu_tables::GROUPS.len() as u32;
     let mut k = 0u32;
-    let mut mw = 0u32;
-    while k < sets + 3 {
-        let cmd = if k < sets {
-            if let Err(e) = pmu_write_group(io, vb, k as usize) {
-                log(3, k + 1, e, 0);
-                return (k, 0);
-            }
-            k as usize
-        } else {
-            if pmu_write_copy_out(io, mask, count).is_err() {
-                log(3, k + 1, 0xc0, 0);
-                return (k, 0);
-            }
-            gv100_pmu_tables::COPY_OUT_CMD
-        };
-        let (st, cpuctl) = pmu_send_built(io, cmd);
+    while k < sets {
+        if let Err(e) = pmu_write_group(io, vb, k as usize) {
+            log(3, k + 1, e, 0);
+            log(7, k, 0, 0);
+            return None;
+        }
+        let (st, cpuctl) = pmu_send_built(io, k as usize);
         // Stage 4: (command number attempted, status, CPUCTL).
         log(4, k + 1, st, cpuctl);
         if st != 0 || cpuctl & 0x10 != 0 {
-            // PMU ICD: PC, SP, r14. A halt here is usually the ucode rejecting a group
-            // (it executes `exit` on bad input); the PC locates the check.
             if cpuctl & 0x10 != 0 {
                 pmu_log_halt_icd(io, gpu_id);
             }
-            // Only the commands that completed are counted.
-            return (k, 0);
+            log(7, k, 0, 0);
+            return None;
         }
         k += 1;
-        if k > sets {
-            // Stock reads the record about 1 s after each copy-out.
-            let mut t = 0;
-            while t < 1000 {
-                unsafe { nv_rs_os_busy_us(1_000) };
-                t += 1;
-            }
-            let (p, a) = pmu_status_record(io).unwrap_or((0, 0));
-            mw = p;
-            log(5, k, p, a);
-        }
     }
-    *field!(io, status_shape) = Some((mask, count));
-    (k, mw)
+    Some((mask, count, k))
 }
 
-/// Runs once per GPU after the PMU is up (only with `v100_pmu_power=1`, only on GV100).
+/// Uploads the VFE/PMGR board-object groups before `RM_PMU_UNIT_VOLT` startup (`VFE -> PMGR -> VOLT`).
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn runtime_pmu_power_bringup(io: &mut PmuIo<'_, '_>) {
+fn runtime_pmu_power_upload_groups(io: &mut PmuIo<'_, '_>) -> Option<(u32, u16, u32)> {
     let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
     // Taken here, so the image is freed when this returns.
     let Some(captured) = field!(io, pmu_vbios).take() else {
         // Stage 1, code 8: VBIOS capture was skipped (e.g. PMU already running at init_locked)
         // or failed earlier; PMU power fallback cannot upload VBIOS tables.
         unsafe { nv_rs_pmu_power_log(gpu_id, 1, 8, 0, 0) };
-        return;
+        return None;
     };
     let Some(vb) = gv100_pmu_tables::Vbios::new(
         captured.bytes(),
@@ -4860,13 +4851,60 @@ fn runtime_pmu_power_bringup(io: &mut PmuIo<'_, '_>) {
         let summary = (captured.len as u32).min(0x0fff_ffff)
             | (u32::from(captured.base != 0) << 28);
         unsafe { nv_rs_pmu_power_log(gpu_id, 2, 0xffff, packed, summary) };
-        return;
+        return None;
     };
     let saved = *field!(io, budget);
     *field!(io, budget) = None;
-    let (done, mw) = pmu_built_sequence(io, gpu_id, &vb);
+    let res = pmu_upload_groups_sequence(io, gpu_id, &vb);
     *field!(io, budget) = saved;
-    unsafe { nv_rs_pmu_power_log(gpu_id, 7, done, mw, 0) };
+    res
+}
+
+/// Runs optional PMGR power copy-out polling after `RM_PMU_UNIT_VOLT` startup so a PMGR
+/// copy-out timeout cannot mark the shared FBQ transport failed before VOLT initializes.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_pmu_power_poll_status(io: &mut PmuIo<'_, '_>, mask: u32, count: u16, mut k: u32) {
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+    let log = |stage: u32, a: u32, b: u32, c: u32| unsafe {
+        nv_rs_pmu_power_log(gpu_id, stage, a, b, c);
+    };
+    let saved = *field!(io, budget);
+    *field!(io, budget) = None;
+    let target = k.saturating_add(3);
+    let mut mw = 0u32;
+    let mut completed_all = true;
+    while k < target {
+        if pmu_write_copy_out(io, mask, count).is_err() {
+            log(3, k + 1, 0xc0, 0);
+            completed_all = false;
+            break;
+        }
+        let (st, cpuctl) = pmu_send_built(io, gv100_pmu_tables::COPY_OUT_CMD);
+        log(4, k + 1, st, cpuctl);
+        if st != 0 || cpuctl & 0x10 != 0 {
+            if cpuctl & 0x10 != 0 {
+                pmu_log_halt_icd(io, gpu_id);
+            }
+            completed_all = false;
+            break;
+        }
+        k += 1;
+        // Stock reads the record about 1 s after each copy-out.
+        let mut t = 0;
+        while t < 1000 {
+            unsafe { nv_rs_os_busy_us(1_000) };
+            t += 1;
+        }
+        let (p, a) = pmu_status_record(io).unwrap_or((0, 0));
+        mw = p;
+        log(5, k, p, a);
+    }
+    if completed_all {
+        *field!(io, status_shape) = Some((mask, count));
+    }
+    *field!(io, budget) = saved;
+    log(7, k, mw, 0);
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -5194,23 +5232,23 @@ fn runtime_pmu_volt_step_live(
             }
         },
     };
-    if clamped > cur_uv {
-        let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
-        let (_, rail_status) = runtime_pmu_volt_rail_status(io, gpu_id);
-        let limit_ok = matches!(
-            rail_status,
-            Some(s) if pmu_volt::volt_rail_max_limit_allows(s.max_limit_uv, clamped)
-        );
-        if !limit_ok {
-            *field!(io, budget) = saved_budget;
-            return Some(cur_uv);
-        }
-    }
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+    let (_, rail_status) = runtime_pmu_volt_rail_status(io, gpu_id);
+    let Some(max_limit_uv) = rail_status.map(|s| s.max_limit_uv) else {
+        *field!(io, budget) = saved_budget;
+        return Some(cur_uv);
+    };
     let mut steps = 0u32;
     let mut result = Some(cur_uv);
     while cur_uv != clamped && steps < 16 {
-        let next_uv = pmu_volt::next_volt_step_uv(cur_uv, clamped);
-        if next_uv == cur_uv {
+        // Validate the exact RPC-encoded voltage (after clamp_safe_volt_uv) against both the
+        // 25 mV per-step bound and the live rail ceiling in both upward and downward directions,
+        // matching teardown rollback so an out-of-range reading can never issue a > 25 mV jump.
+        let encoded_uv = pmu_volt::clamp_safe_volt_uv(pmu_volt::next_volt_step_uv(cur_uv, clamped));
+        if encoded_uv == cur_uv
+            || encoded_uv.abs_diff(cur_uv) > pmu_volt::MAX_VOLT_STEP_UV
+            || !pmu_volt::volt_rail_max_limit_allows(max_limit_uv, encoded_uv)
+        {
             break;
         }
         let rpc = field!(io, volt_rpc_buf);
@@ -5218,7 +5256,7 @@ fn runtime_pmu_volt_step_live(
             rpc,
             pmu_volt::VOLT_CLIENT_PERF_CORE_VF_SEQ,
             0,
-            next_uv,
+            encoded_uv,
         );
         let ok = {
             let transport = field!(io, transport);
@@ -5230,7 +5268,7 @@ fn runtime_pmu_volt_step_live(
             result = runtime_pmu_volt_get_live_uv(io);
             break;
         }
-        cur_uv = next_uv;
+        cur_uv = encoded_uv;
         result = Some(cur_uv);
         unsafe { nv_rs_os_busy_us(2_000) };
         steps += 1;

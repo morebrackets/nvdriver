@@ -509,6 +509,13 @@ pub trait Engine {
         false
     }
 
+    /// Returns `true` while an asynchronous runtime GR0 reset is prepared, queued, or in flight
+    /// for `gpu`. New GR0 group admissions are fenced off (`BUSY_RETRY`) until the reset finishes
+    /// so a timed-out teardown reset can never disrupt a subsequently admitted GR0 group.
+    fn gr_reset_in_flight(&self, _gpu: u32) -> bool {
+        false
+    }
+
     /// `kgrobjConstruct_IMPL` `_nv041197rm` below `chandesConstruct`, in its call order
     /// (`rmapi-channel-slice-rea-notes.md` Q1.1): `kgrobjSetComputeMmio`,
     /// `kgraphicsInitializeDeferredStaticData`, the global buffers and the group's context
@@ -2373,6 +2380,9 @@ impl<A: RmAlloc> Table<A> {
             // context-bound at this point, so its outcome here is not established.
             return status::NOT_SUPPORTED;
         }
+        if channel.runlist == 0 && engine.gr_reset_in_flight(channel.gpu) {
+            return status::BUSY_RETRY;
+        }
         let Ok(word) = fifo::ccsr_binding(channel.instance.address, channel.instance.aperture)
         else {
             return status::INVALID_STATE;
@@ -3301,6 +3311,9 @@ impl<A: RmAlloc> Table<A> {
         let Some(group) = self.group(client, handle) else {
             return status::INVALID_OBJECT;
         };
+        if group.runlist == 0 && engine.gr_reset_in_flight(group.gpu) {
+            return status::BUSY_RETRY;
+        }
         // kchannelIsSchedulable for every member, before anything else is done: a
         // graphics channel in an externally owned space must be context-bound.
         for channel in self.members(client, handle) {
@@ -4363,32 +4376,32 @@ impl<A: RmAlloc> Table<A> {
         mut memory_os: Option<&mut UserdReleaseTarget<'_, A>>,
         gpu: u32,
     ) {
+        let mut visited_mask = 0u64;
+        let mut last_high_rl: Option<u32> = None;
         loop {
             let next_rl = self
                 .channels
                 .iter()
                 .flatten()
-                .find(|ch| ch.retire_pending && ch.gpu == gpu)
-                .map(|ch| ch.runlist);
+                .filter(|ch| ch.retire_pending && ch.gpu == gpu)
+                .map(|ch| ch.runlist)
+                .filter(|&rl| {
+                    if rl < 64 {
+                        (visited_mask & (1u64 << rl)) == 0
+                    } else {
+                        last_high_rl.is_none_or(|prev| rl > prev)
+                    }
+                })
+                .min();
             let Some(rl) = next_rl else {
                 break;
             };
-            let before = self
-                .channels
-                .iter()
-                .flatten()
-                .filter(|ch| ch.retire_pending && ch.gpu == gpu && ch.runlist == rl)
-                .count();
-            self.reap_retired_channels_internal(engine, memory_os.as_deref_mut(), gpu, rl);
-            let after = self
-                .channels
-                .iter()
-                .flatten()
-                .filter(|ch| ch.retire_pending && ch.gpu == gpu && ch.runlist == rl)
-                .count();
-            if after >= before {
-                break;
+            if rl < 64 {
+                visited_mask |= 1u64 << rl;
+            } else {
+                last_high_rl = Some(rl);
             }
+            self.reap_retired_channels_internal(engine, memory_os.as_deref_mut(), gpu, rl);
         }
     }
 
@@ -5219,6 +5232,8 @@ mod unit_tests {
     struct ScheduleRetryEngine {
         fail_submit: Option<NvStatus>,
         fail_first_preempt: bool,
+        gr_reset_busy: bool,
+        fail_unbind_channel: Option<u32>,
         preempt_calls: u32,
         observed_allow_gr_reset: Option<bool>,
         binds: u32,
@@ -5232,6 +5247,8 @@ mod unit_tests {
             Self {
                 fail_submit,
                 fail_first_preempt: false,
+                gr_reset_busy: false,
+                fail_unbind_channel: None,
                 preempt_calls: 0,
                 observed_allow_gr_reset: None,
                 binds: 0,
@@ -5312,8 +5329,12 @@ mod unit_tests {
             status::OK
         }
         fn channel_idle(&mut self, _: u32, _: u32) {}
-        fn unbind(&mut self, _: u32, _: u32) -> NvStatus {
-            status::OK
+        fn unbind(&mut self, _: u32, channel: u32) -> NvStatus {
+            if self.fail_unbind_channel == Some(channel) {
+                status::INVALID_STATE
+            } else {
+                status::OK
+            }
         }
         fn channel_status(&mut self, _: u32, _: u32) -> u32 {
             0
@@ -5357,6 +5378,9 @@ mod unit_tests {
         ) -> bool {
             self.observed_allow_gr_reset = Some(allow_shared_gr_reset);
             allow_shared_gr_reset
+        }
+        fn gr_reset_in_flight(&self, _: u32) -> bool {
+            self.gr_reset_busy
         }
         fn gr_object_alloc(&mut self, _: u32, _: &GrObject) -> NvStatus {
             status::OK
@@ -6798,5 +6822,54 @@ mod unit_tests {
         eng_sole.fail_first_preempt = true;
         table_sole.channel_free(&mut eng_sole, client, ch_a);
         assert_eq!(eng_sole.observed_allow_gr_reset, Some(true));
+    }
+
+    #[test]
+    fn gr0_schedule_is_fenced_while_gr_reset_in_flight() {
+        let resolver = DummyResolver;
+        let enable_params = [1u8, 0, 0];
+        let (client, group, ch) = (0xc1d0_0001u32, 0xa06c_0001u32, 0xc56f_0001u32);
+        let mut table = Table::new();
+        seed_group_and_channel(&mut table, client, group, ch);
+        let mut eng = ScheduleRetryEngine::new(None);
+        eng.gr_reset_busy = true;
+        assert_eq!(
+            table.schedule(&mut eng, &resolver, client, group, &enable_params),
+            status::BUSY_RETRY
+        );
+        eng.gr_reset_busy = false;
+        assert_eq!(
+            table.schedule(&mut eng, &resolver, client, group, &enable_params),
+            status::OK
+        );
+    }
+
+    #[test]
+    fn recover_retired_channels_advances_past_stuck_runlist() {
+        let (client, g0, c0) = (0xc1d0_0001u32, 0xa06c_0001u32, 0xc56f_0001u32);
+        let (g6, c6) = (0xa06c_0002u32, 0xc56f_0002u32);
+        let mut table = Table::new();
+        seed_group_and_channel(&mut table, client, g0, c0);
+        seed_group_and_channel(&mut table, client, g6, c6);
+        let mut iter = table.channels.iter_mut().flatten();
+        let ch0 = iter.next().unwrap();
+        ch0.id = 2;
+        ch0.runlist = 0;
+        ch0.bound = true;
+        ch0.retire_pending = true;
+        let ch6 = iter.next().unwrap();
+        ch6.id = 6;
+        ch6.runlist = 6;
+        ch6.bound = true;
+        ch6.retire_pending = true;
+
+        let mut eng = ScheduleRetryEngine::new(None);
+        eng.fail_unbind_channel = Some(2);
+        table.recover_retired_channels(&mut eng, 0);
+        let remaining: [bool; 2] = [
+            table.channels.iter().flatten().any(|ch| ch.id == 2),
+            table.channels.iter().flatten().any(|ch| ch.id == 6),
+        ];
+        assert_eq!(remaining, [true, false]);
     }
 }

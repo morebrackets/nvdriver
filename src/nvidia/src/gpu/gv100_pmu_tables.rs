@@ -1133,7 +1133,7 @@ pub fn extract_vbios_vf_profile(vb: &Vbios<'_>) -> Option<Gv100VbiosVfProfile> {
             usize::from(vb.b(t + 4)?),
             usize::from(vb.b(t + 5)?),
         );
-        if hs >= 10 && ss >= 4 && sn >= 1 && sn <= 32 {
+        if hs >= 10 && ss >= 4 && (1..=32).contains(&sn) {
             let stride = es.checked_add(ss.checked_mul(sn)?)?;
             let read_vp_gpc = |idx: u8| -> Option<u32> {
                 let i = usize::from(idx);
@@ -1143,7 +1143,7 @@ pub fn extract_vbios_vf_profile(vb: &Vbios<'_>) -> Option<Gv100VbiosVfProfile> {
                 let rec = t.checked_add(hs)?.checked_add(i.checked_mul(stride)?)?;
                 let sub = vb.u32(rec.checked_add(es)?)?;
                 let mhz = sub & 0xfff;
-                (mhz >= 300 && mhz <= 2_500).then_some(mhz)
+                (300..=2_500).contains(&mhz).then_some(mhz)
             };
             let rated_idx = vb.b(t + 6)?;
             let boost_idx = vb.b(t + 7)?;
@@ -1179,10 +1179,10 @@ pub fn extract_vbios_vf_profile(vb: &Vbios<'_>) -> Option<Gv100VbiosVfProfile> {
                     if lo >= 100 && lo < min_gpc_mhz {
                         min_gpc_mhz = lo;
                     }
-                    if hi >= 300 && hi <= 2_500 && hi > max_pstate_gpc_mhz {
+                    if (300..=2_500).contains(&hi) && hi > max_pstate_gpc_mhz {
                         max_pstate_gpc_mhz = hi;
                     }
-                    if base_gpc_mhz == 0 && nom >= 300 && nom <= 2_500 {
+                    if base_gpc_mhz == 0 && (300..=2_500).contains(&nom) {
                         base_gpc_mhz = nom;
                     }
                 }

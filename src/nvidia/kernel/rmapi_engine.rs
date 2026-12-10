@@ -9635,12 +9635,14 @@ impl LiveEnginePool {
                                             ((topo.expose_ce_mask & 0xfc) >> 2) << 6;
                                         let rc_held_exposed = rc_held & (exposed_async | 1);
                                         eng.ce_pce2lce_key = topo_key;
-                                        // Keep topology pending/dirty while any exposed runlist
-                                        // still has an unresolved channel RC scheduler hold so
-                                        // subsequent retries restore it once safe retirement completes.
+                                        // Hardware map verification and non-held scheduler
+                                        // restoration succeeded: clear `ce_topo_hw_dirty` so
+                                        // unaffected runlists recover and CE3 restarts, while
+                                        // `pending_sched_restore_mask` keeps snapshot blocking
+                                        // and topology retries active until RC holds clear.
+                                        eng.ce_topo_hw_dirty = false;
                                         if rc_held_exposed == 0 {
                                             eng.ce_topo_switch_pending = false;
-                                            eng.ce_topo_hw_dirty = false;
                                         }
                                         if (rc_held & 1) == 0 {
                                             eng.ce_topo_gr0_sched_restore = None;

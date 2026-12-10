@@ -2895,11 +2895,17 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                 let mut p0_restore = None;
                                 let mut p0_boost_khz = None;
                                 let mut boost_dirty = p0_baseline.is_some();
+                                // Gate the initial boost above `boot_volt_cap` on the verified
+                                // live voltage meeting `req_gpc`'s full V/F requirement, matching
+                                // the slow retune path so a lower voltage override cannot admit
+                                // an unsupported high NDIV at startup.
+                                let startup_volt_supports_req =
+                                    rail_supports_ndiv(volt_raised, live_volt_uv, req_gpc);
                                 let gpc_step = {
                                     let registers = &mut *io.registers;
                                     gpc_clamp_notice.retune_with_cap(
                                         req_gpc,
-                                        volt_raised,
+                                        startup_volt_supports_req,
                                         boot_volt_cap,
                                         0,
                                         false,
@@ -3134,10 +3140,11 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         // actually applied now, not solely the startup flag, so
                                         // a sysfs write after a power-cap voltage downstep cannot
                                         // apply a clock above what the live rail supports.
-                                        let live_volt_supports_req = volt_raised
-                                            && live_volt_uv.is_some_and(|v| {
-                                                v >= pmu_volt::target_volt_uv_for_ndiv(new_req_gpc)
-                                            });
+                                        let live_volt_supports_req = rail_supports_ndiv(
+                                            volt_raised,
+                                            live_volt_uv,
+                                            new_req_gpc,
+                                        );
                                         let gpc_step = gpc_clamp_notice.retune_with_cap_dirty(
                                             new_req_gpc,
                                             live_volt_supports_req,
@@ -4535,6 +4542,10 @@ fn effective_v100_p0_gpc_ndiv(pci: *mut c_void) -> u16 {
         }
     }
     unsafe { nv_rs_v100_p0_gpc_ndiv() }.min(511) as u16
+}
+
+fn rail_supports_ndiv(volt_raised: bool, live_volt_uv: Option<u32>, ndiv: u16) -> bool {
+    volt_raised && live_volt_uv.is_some_and(|v| v >= pmu_volt::target_volt_uv_for_ndiv(ndiv))
 }
 
 /// Reports a `v100_p0_gpc_ndiv` request that the boot-voltage cap lowered (#367).

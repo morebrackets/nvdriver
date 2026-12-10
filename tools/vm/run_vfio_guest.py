@@ -894,9 +894,17 @@ def run_qemu_streaming(
         assert proc.stdout is not None
         fd = proc.stdout.fileno()
 
-        def _drain_available(wait_s: float = 0.0) -> bool:
+        def _drain_available(
+            wait_s: float = 0.0,
+            stop_at: Optional[float] = None,
+        ) -> bool:
             """Read and fsync any available bytes from `fd`; return False on EOF."""
             while True:
+                if stop_at is not None:
+                    rem = stop_at - time.monotonic()
+                    if rem <= 0.0:
+                        return True
+                    wait_s = min(wait_s, rem)
                 r, _, _ = select.select([fd], [], [], wait_s)
                 if not r:
                     return True
@@ -917,7 +925,10 @@ def run_qemu_streaming(
                 term_deadline = time.monotonic() + 5.0
                 while proc.poll() is None and time.monotonic() < term_deadline:
                     if drain_output:
-                        if not _drain_available(min(0.1, max(0.0, term_deadline - time.monotonic()))):
+                        if not _drain_available(
+                            min(0.1, max(0.0, term_deadline - time.monotonic())),
+                            stop_at=term_deadline,
+                        ):
                             break
                     else:
                         try:

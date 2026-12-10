@@ -504,6 +504,10 @@ pub struct LiveEngine {
     /// `true` when an attempted GV100 PCE2LCE topology switch did not confirm and must be retried
     /// on subsequent training passes even if no new NVLink peer is discovered.
     pub ce_topo_switch_pending: bool,
+    /// Preserves the requirement to reinitialize the internal CE3 scrubber after a topology
+    /// switch (or failed preempt rollback) across retries once `stop_scrub_ce` has cleared
+    /// `scrub_ce.active`. Cleared only after confirmed retirement and scrubber restart.
+    pub ce_topo_restart_scrub: bool,
     /// BAR1 PDE1 VRAM address & extended directory range `[4..bar1_ext_dir_end)` for cleanup.
     pub bar1_ext_pde1: u64,
     pub bar1_ext_dir_end: u32,
@@ -632,6 +636,7 @@ impl LiveEngine {
             scrub_ce: ScrubCeState::empty(),
             ce_pce2lce_key: u64::MAX,
             ce_topo_switch_pending: false,
+            ce_topo_restart_scrub: false,
             bar1_ext_pde1: 0,
             bar1_ext_dir_end: 0,
             bar1_ext_bytes: 0,
@@ -2155,6 +2160,7 @@ impl LiveEngine {
         }
         self.ce_pce2lce_key = hw_pce_key;
         self.ce_topo_switch_pending = false;
+        self.ce_topo_restart_scrub = false;
         self.reset_mig_and_pmu_defaults(false);
         self.bar1_identity_base = bar1_base;
         self.bar1_identity_bytes = bar1_bytes;
@@ -5807,9 +5813,10 @@ impl LiveEnginePool {
                 {
                     // Async LCEs 2..=8 map to GV100 runlists 6..=12 (`rl = 4 + lce`).
                     // Exclude runlist 7 only when it holds solely the internal scrubber
-                    // (never when a client owns a live channel on runlist 7).
+                    // (active or awaiting retirement, never when a client owns a live channel).
                     const GV100_ASYNC_CE_RUNLIST_MASK: u32 = 0x7fu32 << 6;
-                    let scrub_only_bit: u32 = if eng.scrub_ce.active
+                    let scrub_owned = eng.scrub_ce.active || eng.scrub_ce.retire_pending;
+                    let scrub_only_bit: u32 = if scrub_owned
                         && !runlists.has_client_entries(gid, SCRUB_RUNLIST)
                     {
                         1 << 7
@@ -5824,8 +5831,13 @@ impl LiveEnginePool {
                     // Never shrink PCE2LCE out from under a client that already owns a live
                     // channel on a soon-to-be-stubbed LCE (#735).
                     if (user_ce_runlists & removed_runlists) == 0 {
-                        let had_scrub = eng.scrub_ce.active;
-                        let quiesced = !had_scrub || eng.stop_scrub_ce(runlists);
+                        // Preserve scrubber restart intent across retries once `stop_scrub_ce`
+                        // clears `scrub_ce.active`, and require confirmed retirement whenever
+                        // `scrub_ce.retire_pending` is still set from a prior failed stop.
+                        if eng.scrub_ce.active {
+                            eng.ce_topo_restart_scrub = true;
+                        }
+                        let quiesced = !scrub_owned || eng.stop_scrub_ce(runlists);
                         if quiesced {
                             let user_ce_after_scrub = if runlists.has_client_entries(gid, SCRUB_RUNLIST)
                             {
@@ -5886,12 +5898,16 @@ impl LiveEnginePool {
                                             let _ = runlists.submit_runlist(eng, gid, rl);
                                         }
                                     }
-                                    if had_scrub {
+                                    if eng.ce_topo_restart_scrub {
                                         eng.init_scrub_ce(runlists);
+                                        if eng.scrub_ce.active {
+                                            eng.ce_topo_restart_scrub = false;
+                                        }
                                     }
                                 } else {
-                                    // Unconfirmed reset: keep ce_topo_switch_pending set and leave
-                                    // CE runlists stopped; restore GR0 only if we disabled it.
+                                    // Unconfirmed reset: keep ce_topo_switch_pending and any
+                                    // ce_topo_restart_scrub set and leave CE runlists stopped;
+                                    // restore GR0 only if we disabled it.
                                     if gr_active_bit != 0 {
                                         let sched_now = eng.rd32(SCHED_DISABLE_REG);
                                         if sched_now != u32::MAX {
@@ -5903,8 +5919,11 @@ impl LiveEnginePool {
                                 // Preempt failed: restore prior scheduling mask without resetting CEs.
                                 eng.wr32(SCHED_DISABLE_REG, sched0);
                                 let _ = eng.rd32(SCHED_DISABLE_REG);
-                                if had_scrub {
+                                if eng.ce_topo_restart_scrub {
                                     eng.init_scrub_ce(runlists);
+                                    if eng.scrub_ce.active {
+                                        eng.ce_topo_restart_scrub = false;
+                                    }
                                 }
                             }
                         }

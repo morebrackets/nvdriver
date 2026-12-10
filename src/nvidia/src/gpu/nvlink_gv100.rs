@@ -1284,19 +1284,25 @@ pub fn reset_and_configure_gv100_ce_pce2lce<R: RegisterIo, D: FnMut(u32)>(
     if pmc == u32::MAX {
         return Err(crate::rmapi::status::INVALID_STATE);
     }
-    if !gv100_pce2lce_matches(regs, entry) {
+    let needs_reprogram = !gv100_pce2lce_matches(regs, entry);
+    let ce_in_reset = (pmc & PMC_ENABLE_ALL_CE) != PMC_ENABLE_ALL_CE;
+    if needs_reprogram {
         regs.write32(PMC_ENABLE, pmc & !PMC_ENABLE_ALL_CE)?;
         let _ = regs.read32(PMC_ENABLE)?;
         delay_us(20);
         write_gv100_ce_map_words(regs, entry);
-        let verified = gv100_pce2lce_matches(regs, entry);
-        if !verified {
+        if !gv100_pce2lce_matches(regs, entry) {
             // Keep CE0..CE8 held in reset when map readback verification fails so engines
             // never come out of reset with an unconfirmed PCE-to-LCE mapping.
             return Err(crate::rmapi::status::INVALID_STATE);
         }
+    }
+    if needs_reprogram || ce_in_reset {
         regs.write32(PMC_ENABLE, pmc | PMC_ENABLE_ALL_CE)?;
-        let _ = regs.read32(PMC_ENABLE)?;
+        let after = regs.read32(PMC_ENABLE)?;
+        if after == u32::MAX || (after & PMC_ENABLE_ALL_CE) != PMC_ENABLE_ALL_CE {
+            return Err(crate::rmapi::status::INVALID_STATE);
+        }
         delay_us(20);
     }
     Ok(configure_gv100_ce_pce2lce_for_topology(regs, entry))
@@ -1679,5 +1685,80 @@ mod tests {
         assert_eq!(nv6.pce2lce, [2, 3, 4, 4, 4, 4, 4, 5, 5]);
         assert_eq!(nv6.grce_config, [CE_GRCE_SHARED | 5, CE_GRCE_SHARED | 3]);
         assert_eq!(nv6.expose_ce_mask, 0x3f);
+    }
+
+    #[test]
+    fn reset_and_configure_releases_retained_ce_reset_on_matching_retry() {
+        struct MockRegs {
+            pmc: u32,
+            pce2lce: [u32; 9],
+            grce: [u32; 2],
+            drop_map_writes: bool,
+            drop_pmc_release: bool,
+        }
+        impl RegisterIo for MockRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+                if offset == PMC_ENABLE {
+                    Ok(self.pmc)
+                } else if offset == CE_GRCE_CONFIG_0 {
+                    Ok(self.grce[0])
+                } else if offset == CE_GRCE_CONFIG_1 {
+                    Ok(self.grce[1])
+                } else if (CE_PCE2LCE_CONFIG_BASE..CE_PCE2LCE_CONFIG_BASE + 36).contains(&offset) {
+                    Ok(self.pce2lce[((offset - CE_PCE2LCE_CONFIG_BASE) / 4) as usize])
+                } else {
+                    Ok(0)
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+                if offset == PMC_ENABLE {
+                    if self.drop_pmc_release && (value & PMC_ENABLE_ALL_CE) == PMC_ENABLE_ALL_CE {
+                        return Ok(());
+                    }
+                    self.pmc = value;
+                } else if !self.drop_map_writes {
+                    if offset == CE_GRCE_CONFIG_0 {
+                        self.grce[0] = value;
+                    } else if offset == CE_GRCE_CONFIG_1 {
+                        self.grce[1] = value;
+                    } else if (CE_PCE2LCE_CONFIG_BASE..CE_PCE2LCE_CONFIG_BASE + 36)
+                        .contains(&offset)
+                    {
+                        self.pce2lce[((offset - CE_PCE2LCE_CONFIG_BASE) / 4) as usize] = value;
+                    }
+                }
+                Ok(())
+            }
+        }
+        let target = select_gv100_pce2lce_topology(false, 0, 2, 3);
+        let mut regs = MockRegs {
+            pmc: PMC_ENABLE_ALL_CE,
+            pce2lce: [0, 1, 2, 3, 4, 5, 6, 7, 8],
+            grce: [0, 0],
+            drop_map_writes: true,
+            drop_pmc_release: false,
+        };
+        // Attempt 1: map writes dropped -> fails verification and leaves CEs held in reset.
+        assert!(reset_and_configure_gv100_ce_pce2lce(&mut regs, target, |_| {}).is_err());
+        assert_eq!(regs.pmc & PMC_ENABLE_ALL_CE, 0);
+
+        // Suppose the map now matches while CEs remain held in reset: a retry must release
+        // CE reset and confirm PMC_ENABLE readback before returning Ok.
+        regs.drop_map_writes = false;
+        regs.pce2lce = target.pce2lce;
+        regs.grce = target.grce_config;
+
+        // If PMC_ENABLE release fails to stick, the retry must report Err.
+        regs.drop_pmc_release = true;
+        assert!(reset_and_configure_gv100_ce_pce2lce(&mut regs, target, |_| {}).is_err());
+        assert_eq!(regs.pmc & PMC_ENABLE_ALL_CE, 0);
+
+        // Once PMC_ENABLE release sticks, the retry releases CE reset and succeeds.
+        regs.drop_pmc_release = false;
+        assert_eq!(
+            reset_and_configure_gv100_ce_pce2lce(&mut regs, target, |_| {}),
+            Ok(target.expose_ce_mask)
+        );
+        assert_eq!(regs.pmc & PMC_ENABLE_ALL_CE, PMC_ENABLE_ALL_CE);
     }
 }

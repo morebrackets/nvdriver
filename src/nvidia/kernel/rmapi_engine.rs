@@ -2642,7 +2642,10 @@ impl LiveEngine {
                 || (self.rd32(0x40_9b00) & 0x8000_0000) != 0
                 || (self.rd32(TSG_PREEMPT_REG) & (1 << 20)) != 0)
         {
-            let _ = unsafe { nv_rs_runtime_request_gr_reset(self.pci) };
+            if unsafe { nv_rs_runtime_request_gr_reset(self.pci) } != 0 {
+                // Do not treat a failed or unacknowledged runtime GR reset as completed recovery.
+                return false;
+            }
             let cur_ctx = self.rd32(0x40_9b00);
             if cur_ctx != u32::MAX {
                 self.wr32(0x40_9b00, cur_ctx & 0x7fff_ffff);

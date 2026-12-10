@@ -157,11 +157,13 @@ static EMPTY: Node = Node::new();
 static mut LIVE_ENGINES: LiveEnginePool = LiveEnginePool::new();
 /// Set under the RMAPI mutex whenever a post-switch CE register snapshot fails and marks a GPU
 /// `CeState::Invalidated`, enabling zero-overhead on-demand recovery on subsequent RMAPI calls.
+#[cfg(not(nv_rs_edu_guest))]
 static mut ANY_CE_INVALIDATED: bool = false;
 
 /// Attempts to refresh any GPU currently in `CeState::Invalidated` from live BAR0 CE registers
 /// (called under the RMAPI mutex). Copy-class admission and CE topology controls stay blocked
 /// until a verified `CeMapping` is read back; clears `ANY_CE_INVALIDATED` once none remain.
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 unsafe fn refresh_invalidated_ce_states(node: &mut Node) {
     let mut still_invalidated = false;
@@ -4209,6 +4211,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             return EINVAL;
         }
         ptr::write(write_count, 0);
+        #[cfg(not(nv_rs_edu_guest))]
         if ANY_CE_INVALIDATED {
             refresh_invalidated_ce_states(&mut *node);
         }

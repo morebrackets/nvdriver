@@ -3249,7 +3249,16 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                                 );
                                             }
                                         }
-                                        if gpc_step.retuned {
+                                        if volt_raised
+                                            && pmu_volt_loaded
+                                            && !live_volt_supports_req
+                                        {
+                                            // Keep the live-voltage safety clamp on the immediate
+                                            // retune above, but preserve the configured target so
+                                            // the voltage-first power-cap loop can raise the rail
+                                            // and recover toward it once headroom returns.
+                                            new_req_gpc
+                                        } else if gpc_step.retuned {
                                             gpc_step.applied
                                         } else {
                                             gpc_step.target
@@ -3592,6 +3601,9 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                                     }
                                                 }
                                                 let boost_target = if volt_up_ok { pl_gpc } else { prev_gpc };
+                                                if !volt_up_ok && hw_power_mw.is_some() {
+                                                    power_cap_gov.clamp_closed_loop_cap(prev_gpc);
+                                                }
                                                 match nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
                                                     regs,
                                                     boost_target,

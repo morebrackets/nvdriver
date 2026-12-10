@@ -164,26 +164,31 @@ pub const fn target_volt_uv_for_ndiv_bounded(
     }
 }
 
-/// Returns the highest safe GPC NDIV `<= requested_ndiv` (floored at `74` / 555 MHz)
-/// whose calibrated V/F voltage requirement fits within `vbios_max_uv`, so a lower
-/// VBIOS voltage ceiling lowers the target clock rather than undervolting `requested_ndiv`.
+/// Returns the highest safe GPC NDIV `<= requested_ndiv` (at or above `74` / 555 MHz)
+/// whose calibrated V/F voltage requirement fits within `vbios_max_uv`, or `None` if even
+/// the minimum P0 floor (`74`) exceeds `vbios_max_uv`.
 #[inline]
-pub const fn max_ndiv_for_volt_ceiling(requested_ndiv: u16, vbios_max_uv: u32) -> u16 {
+pub const fn max_ndiv_for_volt_ceiling(requested_ndiv: u16, vbios_max_uv: u32) -> Option<u16> {
     let ceiling = clamp_safe_volt_uv(vbios_max_uv);
-    let mut ndiv = requested_ndiv;
     let floor = crate::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV;
-    if ndiv <= floor {
-        return ndiv;
-    }
+    let mut ndiv = if requested_ndiv < floor {
+        floor
+    } else {
+        requested_ndiv
+    };
     while ndiv > floor && target_volt_uv_for_ndiv(ndiv) > ceiling {
         ndiv -= 1;
     }
-    ndiv
+    if target_volt_uv_for_ndiv(ndiv) > ceiling {
+        None
+    } else {
+        Some(ndiv)
+    }
 }
 
 /// Returns the required LOGIC rail voltage (uV) to safely authorize `ndiv` within the
-/// `[vbios_min_uv, vbios_max_uv]` envelope, or `None` if `vbios_max_uv` is below `ndiv`'s
-/// calibrated voltage requirement.
+/// `[vbios_min_uv, vbios_max_uv]` envelope, or `None` if the envelope is inverted (`max < min`)
+/// or `vbios_max_uv` is below `ndiv`'s calibrated voltage requirement.
 #[inline]
 pub const fn required_volt_uv_for_ndiv(
     ndiv: u16,
@@ -192,9 +197,11 @@ pub const fn required_volt_uv_for_ndiv(
 ) -> Option<u32> {
     let lo = clamp_safe_volt_uv(vbios_min_uv);
     let hi = clamp_safe_volt_uv(vbios_max_uv);
-    let eff_hi = if hi < lo { MAX_SAFE_VOLT_UV } else { hi };
+    if hi < lo {
+        return None;
+    }
     let v = target_volt_uv_for_ndiv(ndiv);
-    if v > eff_hi {
+    if v > hi {
         None
     } else if v < lo {
         Some(lo)
@@ -1127,12 +1134,16 @@ mod tests {
     fn volt_ceiling_reduces_ndiv_and_rejects_undervolted_request() {
         // 800 mV ceiling cannot authorize NDIV 190 (837.5 mV required).
         assert_eq!(required_volt_uv_for_ndiv(190, 625_000, 800_000), None);
-        let capped = max_ndiv_for_volt_ceiling(190, 800_000);
+        let capped = max_ndiv_for_volt_ceiling(190, 800_000).expect("800 mV supports reduced NDIV");
         assert!((172..190).contains(&capped));
         assert!(target_volt_uv_for_ndiv(capped) <= 800_000);
         assert!(required_volt_uv_for_ndiv(capped, 625_000, 800_000).is_some());
+        // Ceiling below floor (725 mV < 750 mV required at NDIV 74) returns None.
+        assert_eq!(max_ndiv_for_volt_ceiling(190, 725_000), None);
+        // Inverted [min, max] envelope is rejected instead of widening to 1.05 V.
+        assert_eq!(required_volt_uv_for_ndiv(172, 825_000, 800_000), None);
         // Full ceiling preserves NDIV 190 and authorizes 837.5 mV.
-        assert_eq!(max_ndiv_for_volt_ceiling(190, 950_000), 190);
+        assert_eq!(max_ndiv_for_volt_ceiling(190, 950_000), Some(190));
         assert_eq!(
             required_volt_uv_for_ndiv(190, 625_000, 950_000),
             Some(837_500)

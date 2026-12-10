@@ -4242,7 +4242,14 @@ impl<A: RmAlloc> Table<A> {
             };
             if ch.retire_pending && ch.gpu == gpu && ch.runlist == runlist {
                 if ch.bound {
-                    let _ = engine.unbind(ch.gpu, ch.id);
+                    if engine.unbind(ch.gpu, ch.id) != status::OK {
+                        // Keep the channel, its group_id, and its BAR2 method buffers
+                        // reserved until CCSR unbind succeeds.
+                        continue;
+                    }
+                    if let Some(slot) = self.channels[idx].as_mut() {
+                        slot.bound = false;
+                    }
                 }
                 engine.instance_free(ch.gpu, ch.id, ch.instance);
                 self.channels[idx] = None;
@@ -4460,9 +4467,12 @@ impl<A: RmAlloc> Table<A> {
             if removal_confirmed {
                 engine.runlist_flush(gpu);
                 engine.channel_status(gpu, id);
-                let _ = engine.unbind(gpu, id);
-                if let Some(channel) = self.channels[index].as_mut() {
-                    channel.bound = false;
+                if engine.unbind(gpu, id) == status::OK {
+                    if let Some(channel) = self.channels[index].as_mut() {
+                        channel.bound = false;
+                    }
+                } else {
+                    removal_confirmed = false;
                 }
             }
         }

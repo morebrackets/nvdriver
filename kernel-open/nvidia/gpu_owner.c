@@ -55,7 +55,8 @@ struct nv_rs_gpu_owner {
     bool runtime_stop_req;
     bool runtime_stopping;
     bool aer_recovering;
-    atomic_t runtime_gr_reset_state; /* 0=idle, 1=pending, 2=in_flight */
+    struct mutex runtime_gr_reset_lock;
+    atomic_t runtime_gr_reset_state; /* 0=idle, 1=pending, 2=in_flight, 3=preparing */
     int runtime_gr_reset_rc;
     bool runtime_hshub_req;
     u32 runtime_hshub_cfg[4];
@@ -870,7 +871,7 @@ void nv_rs_runtime_gr_reset_complete(struct nv_rs_pci *pci, int rc)
     if (!owner)
         return;
     owner->runtime_gr_reset_rc = rc;
-    atomic_set(&owner->runtime_gr_reset_state, 0);
+    atomic_set_release(&owner->runtime_gr_reset_state, 0);
     complete(&owner->runtime_gr_reset_done);
 }
 
@@ -878,26 +879,41 @@ int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
     unsigned long left;
+    int rc;
     if (!owner || !owner->runtime_parked || READ_ONCE(owner->runtime_stop_req))
         return -ENODEV;
-    if (atomic_cmpxchg(&owner->runtime_gr_reset_state, 0, 1) != 0)
+    if (!mutex_trylock(&owner->runtime_gr_reset_lock))
         return -EBUSY;
+    /* Reserve state 3 (preparing) so the worker cannot claim the request before
+     * completion/rc are initialized, and reject if a prior timed-out reset is
+     * still in-flight (state != 0). */
+    if (atomic_cmpxchg(&owner->runtime_gr_reset_state, 0, 3) != 0) {
+        mutex_unlock(&owner->runtime_gr_reset_lock);
+        return -EBUSY;
+    }
     reinit_completion(&owner->runtime_gr_reset_done);
     owner->runtime_gr_reset_rc = -EIO;
+    atomic_set_release(&owner->runtime_gr_reset_state, 1);
     wake_up(&owner->runtime_wq);
     left = wait_for_completion_timeout(&owner->runtime_gr_reset_done, msecs_to_jiffies(5000));
     if (left == 0) {
         /* Cancel unstarted work so the worker never executes a stale GR reset
          * after recovery has timed out. If the worker already claimed the
          * request (state == 2), drain it before returning. */
-        if (atomic_cmpxchg(&owner->runtime_gr_reset_state, 1, 0) == 1)
+        if (atomic_cmpxchg(&owner->runtime_gr_reset_state, 1, 0) == 1) {
+            mutex_unlock(&owner->runtime_gr_reset_lock);
             return -ETIMEDOUT;
+        }
         left = wait_for_completion_timeout(&owner->runtime_gr_reset_done,
                                            msecs_to_jiffies(5000));
-        if (left == 0)
+        if (left == 0) {
+            mutex_unlock(&owner->runtime_gr_reset_lock);
             return -ETIMEDOUT;
+        }
     }
-    return owner->runtime_gr_reset_rc;
+    rc = owner->runtime_gr_reset_rc;
+    mutex_unlock(&owner->runtime_gr_reset_lock);
+    return rc;
 }
 
 /* Must be called with owner->runtime_lock held. If a previously timed-out
@@ -1316,6 +1332,7 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     mutex_init(&owner->diagnostic_open);
     init_waitqueue_head(&owner->diagnostic_wait);
     mutex_init(&owner->runtime_lock);
+    mutex_init(&owner->runtime_gr_reset_lock);
     init_completion(&owner->runtime_stopped);
     atomic_set(&owner->operation_waiters,0);
     INIT_DELAYED_WORK(&owner->retry, retry_worker);

@@ -352,6 +352,7 @@ pub enum ScrubCeOutcome {
 pub struct ScrubCeState {
     pub active: bool,
     pub retire_pending: bool,
+    pub pending_sched_restore: Option<(u32, bool)>,
     pub inst_vram: u64,
     pub userd_vram: u64,
     pub gpfifo_vram: u64,
@@ -366,6 +367,7 @@ impl ScrubCeState {
         Self {
             active: false,
             retire_pending: false,
+            pending_sched_restore: None,
             inst_vram: 0,
             userd_vram: 0,
             gpfifo_vram: 0,
@@ -446,6 +448,7 @@ struct PascalUserdBar1 {
 
 /// Sentinel TSG group id for internal/UVM CE channels whose fault method buffers live until `deactivate()`.
 const METHOD_BUF_GROUP_INTERNAL: u32 = u32::MAX;
+const METHOD_BUF_GROUP_UVM_BASE: u32 = 0x8000_0000;
 
 /// Default GV100 fault method buffer size (`ce_fault_method_buffer_bytes(0x1ff)` = 16 KiB).
 const DEFAULT_GV100_METHOD_BUF_BYTES: u32 = 0x4000;
@@ -576,10 +579,13 @@ struct LiveScrubCeIo<'a> {
 
 impl nv_rs_core::gpu::gv100_ce_scrub::ScrubCeHw for LiveScrubCeIo<'_> {
     fn rd32(&self, offset: u64) -> u32 {
-        self.engine.rd32(offset)
+        self.engine.pci_read32_checked(offset).unwrap_or(u32::MAX)
     }
     fn wr32(&mut self, offset: u64, value: u32) {
         self.engine.wr32(offset, value);
+    }
+    fn pending_sched_restore_mut(&mut self) -> Option<&mut Option<(u32, bool)>> {
+        Some(&mut self.engine.scrub_ce.pending_sched_restore)
     }
     fn busy_us(&mut self, us: u32) {
         unsafe { nv_rs_os_busy_us(us) };
@@ -1769,8 +1775,13 @@ impl LiveEngine {
         if !self.active || self.pci.is_null() || pde3 == 0 || !gpfifo_entries.is_power_of_two() {
             return None;
         }
+        let saved_cursor = self.vram_cursor;
         let inst = self.alloc_vram(0x1000, 0x1000)?;
-        let mb = self.alloc_gv100_method_buffer_single(METHOD_BUF_GROUP_INTERNAL)?;
+        let Some(mb) = self.alloc_gv100_method_buffer_single(METHOD_BUF_GROUP_UVM_BASE | hw_chid)
+        else {
+            self.vram_cursor = saved_cursor;
+            return None;
+        };
         self.pramin_zero(inst, 0x1000);
 
         let pdb_lo = ((pde3 as u32) & !0xfff) | 0xc00;
@@ -1896,6 +1907,9 @@ impl LiveEngine {
         }
         let st = self.unbind(gpu_id, hw_chid);
         self.flush_bus();
+        if st == status::OK {
+            self.unmap_bar2_method_buffers(Some(METHOD_BUF_GROUP_UVM_BASE | hw_chid));
+        }
         st
     }
 
@@ -4273,11 +4287,10 @@ impl nv_rs_core::gpu::gr_golden::Io for LiveEngine {
 
 impl RegisterIo for LiveEngine {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-        Ok(self.rd32(u64::from(offset)))
+        self.pci_read32_checked(u64::from(offset))
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-        self.wr32(u64::from(offset), value);
-        Ok(())
+        self.pci_write32_checked(u64::from(offset), value)
     }
 }
 
@@ -4371,7 +4384,7 @@ impl LiveEngine {
                 .map_err(nv_rs_core::mmu::bar2_setup::status)?;
             if let Err(err) = self.bar2_write_pte(plan, va + off, pte) {
                 let mut r = 0u32;
-                while r < p {
+                while r <= p {
                     let _ = self.bar2_write_pte(
                         plan,
                         va + u64::from(r) * 0x1000,
@@ -6057,7 +6070,7 @@ impl LiveEnginePool {
 
         // 7. Reprogram GV100 CE PCE2LCE topology for the actual discovered peer count,
         //    including retrying any previously unconfirmed switch independently of new discovery.
-        self.reconfigure_ce_topologies(runlists);
+        self.reconfigure_ce_topologies(runlists, &mut |_| {});
     }
 
     /// Returns `true` when any active GV100 engine has pending CE topology recovery,
@@ -6075,16 +6088,25 @@ impl LiveEnginePool {
 
     /// Retries any pending GV100 CE topology switch, failed CE reset recovery, unconfirmed
     /// runlist resubmission, or scrubber restart on active engines without requiring another
-    /// GPU activation pass.
+    /// GPU activation pass. Invokes `on_ce_changed(gpu_id)` for each GPU whose CE hardware
+    /// map changed or remained dirty so RMAPI facts are reconciled.
     #[inline(never)]
-    pub fn retry_pending_ce_topology(&mut self, runlists: &dyn RunlistOwner) {
+    pub fn retry_pending_ce_topology(
+        &mut self,
+        runlists: &dyn RunlistOwner,
+        mut on_ce_changed: impl FnMut(u32),
+    ) {
         if self.any_ce_topology_pending() {
-            self.reconfigure_ce_topologies(runlists);
+            self.reconfigure_ce_topologies(runlists, &mut on_ce_changed);
         }
     }
 
     #[inline(never)]
-    fn reconfigure_ce_topologies(&mut self, runlists: &dyn RunlistOwner) {
+    fn reconfigure_ce_topologies(
+        &mut self,
+        runlists: &dyn RunlistOwner,
+        on_ce_changed: &mut impl FnMut(u32),
+    ) {
         use nv_rs_core::gpu::nvlink_gv100 as nvl;
         for eng in self.engines.iter_mut() {
             if !(eng.active && eng.nvlink_ready) {
@@ -6112,7 +6134,11 @@ impl LiveEnginePool {
                     }
                 }
             }
-            if num_peers > 0 {
+            let has_pending_recovery = eng.ce_topo_hw_dirty
+                || eng.ce_topo_switch_pending
+                || eng.ce_topo_resubmit_mask != 0
+                || eng.ce_topo_restart_scrub;
+            if num_peers > 0 || has_pending_recovery {
                 let mut max_links = 0u32;
                 for p in 0..num_peers {
                     if peer_counts[p] > max_links {
@@ -6162,25 +6188,34 @@ impl LiveEnginePool {
                                 0
                             };
                             let disable_mask = GV100_ASYNC_CE_RUNLIST_MASK | gr_active_bit;
-                            let sched0 = eng.rd32(SCHED_DISABLE_REG);
+                            let sched0 =
+                                eng.pci_read32_checked(SCHED_DISABLE_REG).unwrap_or(u32::MAX);
                             let mut preempt_ok = sched0 != u32::MAX;
                             if preempt_ok {
                                 eng.wr32(SCHED_DISABLE_REG, sched0 | disable_mask);
-                                let _ = eng.rd32(SCHED_DISABLE_REG);
-                                let active_to_preempt = user_ce_runlists | gr_active_bit;
-                                if active_to_preempt != 0 {
-                                    eng.wr32(RUNLIST_PREEMPT_REG, active_to_preempt);
-                                    preempt_ok = false;
-                                    for _ in 0..20_000u32 {
-                                        let v = eng.rd32(RUNLIST_PREEMPT_REG);
-                                        if v == u32::MAX {
-                                            break;
+                                let disabled_sched = eng
+                                    .pci_read32_checked(SCHED_DISABLE_REG)
+                                    .unwrap_or(u32::MAX);
+                                preempt_ok = disabled_sched != u32::MAX
+                                    && (disabled_sched & disable_mask) == disable_mask;
+                                if preempt_ok {
+                                    let active_to_preempt = user_ce_runlists | gr_active_bit;
+                                    if active_to_preempt != 0 {
+                                        eng.wr32(RUNLIST_PREEMPT_REG, active_to_preempt);
+                                        preempt_ok = false;
+                                        for _ in 0..20_000u32 {
+                                            let v = eng
+                                                .pci_read32_checked(RUNLIST_PREEMPT_REG)
+                                                .unwrap_or(u32::MAX);
+                                            if v == u32::MAX {
+                                                break;
+                                            }
+                                            if (v & active_to_preempt) == 0 {
+                                                preempt_ok = true;
+                                                break;
+                                            }
+                                            unsafe { nv_rs_os_busy_us(1) };
                                         }
-                                        if (v & active_to_preempt) == 0 {
-                                            preempt_ok = true;
-                                            break;
-                                        }
-                                        unsafe { nv_rs_os_busy_us(1) };
                                     }
                                 }
                             }
@@ -6189,6 +6224,7 @@ impl LiveEnginePool {
                                 // CE queries never publish `Loaded` until reset release and
                                 // scheduling restoration are confirmed.
                                 eng.ce_topo_hw_dirty = true;
+                                on_ce_changed(gid);
                                 let switched = nvl::reset_and_configure_gv100_ce_pce2lce(
                                     eng,
                                     topo,
@@ -6199,11 +6235,15 @@ impl LiveEnginePool {
                                     let confirmed_async =
                                         ((topo.expose_ce_mask & 0xfc) >> 2) << 6;
                                     let reenable_mask = confirmed_async | gr_active_bit;
-                                    let sched_now = eng.rd32(SCHED_DISABLE_REG);
+                                    let sched_now = eng
+                                        .pci_read32_checked(SCHED_DISABLE_REG)
+                                        .unwrap_or(u32::MAX);
                                     let mut sched_ok = false;
                                     if sched_now != u32::MAX {
                                         eng.wr32(SCHED_DISABLE_REG, sched_now & !reenable_mask);
-                                        let after = eng.rd32(SCHED_DISABLE_REG);
+                                        let after = eng
+                                            .pci_read32_checked(SCHED_DISABLE_REG)
+                                            .unwrap_or(u32::MAX);
                                         sched_ok =
                                             after != u32::MAX && (after & reenable_mask) == 0;
                                     }
@@ -6220,15 +6260,26 @@ impl LiveEnginePool {
                                     // Unconfirmed reset: keep `ce_topo_hw_dirty` and
                                     // `ce_topo_switch_pending` set with CE runlists stopped;
                                     // restore GR0 only if we disabled it.
-                                    let sched_now = eng.rd32(SCHED_DISABLE_REG);
+                                    let sched_now = eng
+                                        .pci_read32_checked(SCHED_DISABLE_REG)
+                                        .unwrap_or(u32::MAX);
                                     if sched_now != u32::MAX {
                                         eng.wr32(SCHED_DISABLE_REG, sched_now & !gr_active_bit);
                                     }
                                 }
                             } else if sched0 != u32::MAX {
-                                // Preempt failed: restore prior scheduling mask without resetting CEs.
+                                // Preempt or disable confirmation failed: restore prior scheduling
+                                // mask and verify restoration before treating hardware as clean.
                                 eng.wr32(SCHED_DISABLE_REG, sched0);
-                                let _ = eng.rd32(SCHED_DISABLE_REG);
+                                let after = eng
+                                    .pci_read32_checked(SCHED_DISABLE_REG)
+                                    .unwrap_or(u32::MAX);
+                                if after == u32::MAX
+                                    || (after & disable_mask) != (sched0 & disable_mask)
+                                {
+                                    eng.ce_topo_hw_dirty = true;
+                                    on_ce_changed(gid);
+                                }
                             }
                         }
                     }
@@ -6247,9 +6298,11 @@ impl LiveEnginePool {
                     eng.ce_topo_resubmit_mask = remaining;
                 }
                 if !eng.ce_topo_hw_dirty && eng.ce_topo_restart_scrub {
-                    eng.init_scrub_ce(runlists);
-                    if eng.scrub_ce.active {
-                        eng.ce_topo_restart_scrub = false;
+                    if !eng.scrub_ce.retire_pending || eng.stop_scrub_ce(runlists) {
+                        eng.init_scrub_ce(runlists);
+                        if eng.scrub_ce.active {
+                            eng.ce_topo_restart_scrub = false;
+                        }
                     }
                 }
             }

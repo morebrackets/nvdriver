@@ -221,9 +221,11 @@ impl PcieBifState {
             NV_XVE_LINK_CONTROL_STATUS_2,
             (orig_lcs2 & !0xf) | (effective as u32),
         )?;
+        let mut retrain_triggered = false;
         let result = (|| {
             let cur1 = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
             io.write32(NV_XVE_LINK_CONTROL_STATUS, cur1 | LINK_CTRL_RETRAIN_BIT)?;
+            retrain_triggered = true;
             for _ in 0..200 {
                 let st = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
                 if (st & LINK_STATUS_TRAINING_BIT) == 0 {
@@ -236,9 +238,14 @@ impl PcieBifState {
         })();
         if result.is_err() {
             // Once the target write succeeds, restore the original target on
-            // any subsequent error, not just a timeout. Preserve the original
-            // failure even if the best-effort restoration also fails.
+            // any subsequent error; if a retrain was already kicked off, trigger
+            // a best-effort retrain back to `orig_lcs2` as well.
             let _ = io.write32(NV_XVE_LINK_CONTROL_STATUS_2, orig_lcs2);
+            if retrain_triggered {
+                if let Ok(cur1) = io.read32(NV_XVE_LINK_CONTROL_STATUS) {
+                    let _ = io.write32(NV_XVE_LINK_CONTROL_STATUS, cur1 | LINK_CTRL_RETRAIN_BIT);
+                }
+            }
         }
         result
     }

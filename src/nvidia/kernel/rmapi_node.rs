@@ -168,7 +168,9 @@ static mut ANY_CE_INVALIDATED: bool = false;
 #[inline(never)]
 unsafe fn refresh_invalidated_ce_states(node: &mut Node) {
     let engines = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
-    engines.retry_pending_ce_topology(&node.classes.channels);
+    engines.retry_pending_ce_topology(&node.classes.channels, |gid| {
+        node.gpus.invalidate_ce_for_gpu(gid);
+    });
     let still_invalidated = node
         .gpus
         .refresh_invalidated_ce(|gid| engines.ce_snapshot_for_gpu(gid));
@@ -223,6 +225,10 @@ unsafe extern "C" {
     fn nv_rs_hwmon_set_limits(gpu_id: u32, power_cap_mw: u32, temp_max_c: u32, temp_crit_c: u32);
     fn nv_rs_hwmon_mark_polled(gpu_id: u32);
     fn nv_rs_rmapi_set_power_cap_mw(gpu_id: u32, power_cap_mw: u32);
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_node_lock();
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_node_unlock();
 }
 
 /// Updates `GpuFacts` and Linux `/sys/class/hwmon` from an active GSP-RM telemetry poll.
@@ -2396,8 +2402,6 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
             fn nv_rs_rm_api_lock();
             fn nv_rs_rm_api_unlock();
-            fn nv_rs_rmapi_node_lock();
-            fn nv_rs_rmapi_node_unlock();
         }
         let gpu_id = nv_rs_pci_gpu_id(pci);
         if gpu_id != u32::MAX {
@@ -2542,6 +2546,17 @@ pub(crate) unsafe fn uvm_hw_map_pages(
     None
 }
 
+/// Serializes UVM live-engine operations against RMAPI ioctls and CE topology retries,
+/// preserving strict lock order `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline]
+unsafe fn with_rmapi_node_lock<T>(run: impl FnOnce() -> T) -> T {
+    unsafe { nv_rs_rmapi_node_lock() };
+    let out = run();
+    unsafe { nv_rs_rmapi_node_unlock() };
+    out
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_hw_bind_ce_channel(
     gpu_id: u32,
@@ -2550,11 +2565,16 @@ pub(crate) unsafe fn uvm_hw_bind_ce_channel(
     gpfifo_va: u64,
     gpfifo_entries: u32,
     userd_phys: u64,
-) -> Option<u64> {
+) -> Result<Option<u64>, nv_rs_abi::NvStatus> {
     unsafe {
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
-            .by_gpu_mut(gpu_id)?
-            .uvm_bind_ce_channel(hw_chid, pde3, gpfifo_va, gpfifo_entries, userd_phys)
+        with_rmapi_node_lock(|| {
+            let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) else {
+                return Ok(None);
+            };
+            eng.uvm_bind_ce_channel(hw_chid, pde3, gpfifo_va, gpfifo_entries, userd_phys)
+                .map(Some)
+                .ok_or(nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES)
+        })
     }
 }
 
@@ -2566,8 +2586,8 @@ pub(crate) unsafe fn uvm_hw_bind_ce_channel(
     _gpfifo_va: u64,
     _gpfifo_entries: u32,
     _userd_phys: u64,
-) -> Option<u64> {
-    None
+) -> Result<Option<u64>, nv_rs_abi::NvStatus> {
+    Ok(None)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -2577,10 +2597,12 @@ pub(crate) unsafe fn uvm_hw_submit_ce_runlist(
     entries: &[(u16, u16, u64, u64)],
 ) -> nv_rs_abi::NvStatus {
     unsafe {
-        match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
-            Some(eng) => eng.uvm_submit_ce_runlist(runlist, entries),
-            None => nv_rs_core::rmapi::status::INVALID_STATE,
-        }
+        with_rmapi_node_lock(|| {
+            match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+                Some(eng) => eng.uvm_submit_ce_runlist(runlist, entries),
+                None => nv_rs_core::rmapi::status::INVALID_STATE,
+            }
+        })
     }
 }
 
@@ -2600,10 +2622,12 @@ pub(crate) unsafe fn uvm_hw_disable_preempt_ce_channel(
     hw_chid: u32,
 ) -> nv_rs_abi::NvStatus {
     unsafe {
-        match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
-            Some(eng) => eng.uvm_disable_preempt_ce_channel(hw_tsg_id, hw_chid),
-            None => nv_rs_core::rmapi::status::INVALID_STATE,
-        }
+        with_rmapi_node_lock(|| {
+            match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+                Some(eng) => eng.uvm_disable_preempt_ce_channel(hw_tsg_id, hw_chid),
+                None => nv_rs_core::rmapi::status::INVALID_STATE,
+            }
+        })
     }
 }
 
@@ -2622,10 +2646,12 @@ pub(crate) unsafe fn uvm_hw_finish_unbind_ce_channel(
     hw_chid: u32,
 ) -> nv_rs_abi::NvStatus {
     unsafe {
-        match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
-            Some(eng) => eng.uvm_finish_unbind_ce_channel(hw_chid),
-            None => nv_rs_core::rmapi::status::INVALID_STATE,
-        }
+        with_rmapi_node_lock(|| {
+            match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+                Some(eng) => eng.uvm_finish_unbind_ce_channel(hw_chid),
+                None => nv_rs_core::rmapi::status::INVALID_STATE,
+            }
+        })
     }
 }
 

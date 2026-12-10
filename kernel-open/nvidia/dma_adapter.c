@@ -248,12 +248,14 @@ void nv_rs_dma_context_leaked(struct nv_rs_dma_context *ctx)
 int nv_rs_dma_context_abandon_pci(struct nv_rs_dma_context *ctx)
 {
     struct nv_rs_pci *pci;
+    struct device *dev;
     unsigned int i, live = 0;
     size_t bytes = 0;
     u64 next_bytes = 0;
     int quiesce_err;
     if (!ctx) return -EINVAL;
     mutex_lock(&ctx->lock);
+    dev = ctx->device;
     for (i = 0; i < NV_RS_DMA_SLOTS; ++i) {
         if (ctx->slots[i].cpu) {
             ++live;
@@ -272,7 +274,7 @@ int nv_rs_dma_context_abandon_pci(struct nv_rs_dma_context *ctx)
     quiesce_err = nv_rs_pci_quiesce_retained_dma(pci);
     if (quiesce_err) {
         mutex_unlock(&ctx->lock);
-        dev_warn_ratelimited(ctx->device,
+        dev_warn_ratelimited(dev,
                  "nvidia_rs: quarantined DMA context retaining %u allocations; PCIe DMA quiesce failed, keeping PCI lease\n",
                  live);
         return quiesce_err;
@@ -280,14 +282,34 @@ int nv_rs_dma_context_abandon_pci(struct nv_rs_dma_context *ctx)
     if (live > 0) {
         unsigned int slot_idx = NV_RS_DMA_MAX_RETAINED_CONTEXTS;
         mutex_lock(&nv_rs_dma_quarantine_lock);
-        /* Fail closed if the device has left its bus or already completed its
-         * .remove() reclaim sweep: publishing now would leak a struct device
-         * reference and quota slot with no remaining reclaim caller (#1038). */
-        if (!nv_rs_dma_device_can_unmap(ctx->device) ||
-            (nv_rs_pci_is_removed(pci) && nv_rs_dma_device_was_swept_locked(ctx->device))) {
+        /* Fail closed if coherent unmapping is no longer available on this device. */
+        if (!nv_rs_dma_device_can_unmap(dev)) {
             mutex_unlock(&nv_rs_dma_quarantine_lock);
             mutex_unlock(&ctx->lock);
             return -ENODEV;
+        }
+        /* If .remove() already swept this device while coherent unmapping is still
+         * live, reclaim the quiesced allocations directly instead of publishing
+         * after the sweep (which would strand a device ref and quota slot) or
+         * returning -ENODEV forever to a retrying retirement worker (#1038). */
+        if (nv_rs_pci_is_removed(pci) && nv_rs_dma_device_was_swept_locked(dev)) {
+            mutex_unlock(&nv_rs_dma_quarantine_lock);
+            for (i = 0; i < NV_RS_DMA_SLOTS; ++i) {
+                struct nv_rs_dma_slot *s = &ctx->slots[i];
+                if (!s->cpu) continue;
+                dma_free_coherent(dev, s->allocated, s->cpu, s->dma);
+                memset(s, 0, sizeof(*s));
+            }
+            ctx->pci = NULL;
+            ctx->pci_abandoned = true;
+            mutex_unlock(&ctx->lock);
+            context_destroy(ctx);
+            dev_warn(dev,
+                     "nvidia_rs: reclaimed %u quiesced DMA allocations inline after post-remove sweep; releasing PCI lease\n",
+                     live);
+            nv_rs_pci_dma_release(pci);
+            nv_rs_pci_put(pci);
+            return 0;
         }
         for (i = 0; i < NV_RS_DMA_MAX_RETAINED_CONTEXTS; ++i) {
             if (!nv_rs_dma_abandoned[i]) {
@@ -301,7 +323,7 @@ int nv_rs_dma_context_abandon_pci(struct nv_rs_dma_context *ctx)
             next_bytes > NV_RS_DMA_MAX_RETAINED_BYTES) {
             mutex_unlock(&nv_rs_dma_quarantine_lock);
             mutex_unlock(&ctx->lock);
-            dev_warn_ratelimited(ctx->device,
+            dev_warn_ratelimited(dev,
                      "nvidia_rs: quarantined DMA retention cap reached (%u live allocations); keeping PCI lease\n",
                      live);
             return -ENOSPC;
@@ -309,7 +331,7 @@ int nv_rs_dma_context_abandon_pci(struct nv_rs_dma_context *ctx)
         /* Pin struct device BEFORE dropping the PCI lease so a later verified
          * reclamation during .remove() (while the IOMMU domain is still live)
          * can safely call dma_free_coherent (#1038). */
-        get_device(ctx->device);
+        get_device(dev);
         ctx->device_ref_held = true;
         ctx->retained_bytes = bytes;
         nv_rs_dma_abandoned[slot_idx] = ctx;
@@ -320,7 +342,10 @@ int nv_rs_dma_context_abandon_pci(struct nv_rs_dma_context *ctx)
     ctx->pci = NULL;
     ctx->pci_abandoned = true;
     mutex_unlock(&ctx->lock);
-    dev_warn(ctx->device,
+    /* Do not dereference `ctx` after releasing `ctx->lock`: once published in
+     * `nv_rs_dma_abandoned[]`, a concurrent `.remove()` sweep can reclaim and
+     * free `ctx` immediately; `dev` stays pinned via `pci` until put below. */
+    dev_warn(dev,
              "nvidia_rs: quarantined DMA context retaining %u allocations; DMA quiesced, releasing PCI lease\n",
              live);
     nv_rs_pci_dma_release(pci);

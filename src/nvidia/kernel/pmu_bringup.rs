@@ -3331,15 +3331,22 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         }
                                     }
                                     // Only run P0 thermal restoration while Active so it never
-                                    // fights IdlePstateGovernor in LowPower mode (#169).
+                                    // fights IdlePstateGovernor in LowPower mode (#169), and cap
+                                    // thermal Full-tier restore to the active power-cap ceiling so
+                                    // thermal restoration never overshoots `-pl` (#853).
                                     if idle_gov.mode() == pmu_pmgr::IdlePstateMode::Active {
                                         if let Some(ref mut st) = p0_restore {
+                                            let saved_max = st.max_gpc_ndiv;
+                                            if effective_pl_mw != 0 && applied_gpc_ndiv > 0 {
+                                                st.max_gpc_ndiv = saved_max.min(applied_gpc_ndiv);
+                                            }
                                             let _ =
                                                 nv_rs_core::gpu::gv100_p0_boost::thermal_tick_gv100_p0(
                                                     regs,
                                                     st,
                                                     |us| unsafe { nv_rs_os_busy_us(us) },
                                                 );
+                                            st.max_gpc_ndiv = saved_max;
                                         }
                                     }
                                     } // end 1 Hz slow-path tick
@@ -3382,9 +3389,26 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     if effective_pl_mw != 0
                                         && idle_gov.mode() == pmu_pmgr::IdlePstateMode::Active
                                     {
-                                        let pl_gpc =
-                                            power_cap_gov.tick(effective_pl_mw, new_gpc, hw_power_mw);
-                                        if pl_gpc != applied_gpc_ndiv
+                                        let thermal_cap = p0_restore.as_ref().map_or(u16::MAX, |st| {
+                                            match st.tier {
+                                                nv_rs_core::gpu::gv100_p0_boost::ThermalTier::Full => {
+                                                    u16::MAX
+                                                }
+                                                nv_rs_core::gpu::gv100_p0_boost::ThermalTier::Warm => {
+                                                    nv_rs_core::gpu::gv100_p0_boost::WARM_GPC_NDIV
+                                                }
+                                                nv_rs_core::gpu::gv100_p0_boost::ThermalTier::Hot => {
+                                                    nv_rs_core::gpu::gv100_p0_boost::HOT_GPC_NDIV
+                                                }
+                                            }
+                                        });
+                                        let pl_gpc = power_cap_gov
+                                            .tick(effective_pl_mw, new_gpc, hw_power_mw)
+                                            .min(thermal_cap);
+                                        let live_gpc = p0_restore
+                                            .as_ref()
+                                            .map_or(applied_gpc_ndiv, |st| st.cur_gpc_ndiv);
+                                        if pl_gpc != live_gpc
                                             && pl_gpc > 0
                                             && regs.reserve_gv100_recovery_slot()
                                         {
@@ -3403,7 +3427,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                             } else {
                                                 let was_p0_touched = p0_touched;
                                                 p0_touched = true;
-                                                let prev_gpc = applied_gpc_ndiv;
+                                                let prev_gpc = live_gpc;
                                                 // V/F scaling under `-pl`: raise voltage BEFORE raising
                                                 // frequency on ramp-up; lower voltage AFTER lowering
                                                 // frequency on ramp-down (#543, #853).
@@ -5041,6 +5065,18 @@ fn runtime_pmu_volt_step_live(io: &mut PmuIo<'_, '_>, mut cur_uv: u32, target_uv
     let clamped = pmu_volt::clamp_safe_volt_uv(target_uv);
     let saved_budget = *field!(io, budget);
     *field!(io, budget) = None;
+    if clamped > cur_uv {
+        let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+        let (_, rail_status) = runtime_pmu_volt_rail_status(io, gpu_id);
+        let limit_ok = matches!(
+            rail_status,
+            Some(s) if pmu_volt::volt_rail_max_limit_allows(s.max_limit_uv, clamped)
+        );
+        if !limit_ok {
+            *field!(io, budget) = saved_budget;
+            return cur_uv;
+        }
+    }
     let mut steps = 0u32;
     while cur_uv != clamped && steps < 16 {
         let next_uv = pmu_volt::next_volt_step_uv(cur_uv, clamped);
@@ -5394,21 +5430,26 @@ fn runtime_pmu_volt_restore_to(
     if cur_uv > target_uv.saturating_add(6_250) {
         let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
         let (_, rail_status) = runtime_pmu_volt_rail_status(io, gpu_id);
-        let rail_limit_ok = matches!(
-            rail_status,
-            Some(s) if pmu_volt::volt_rail_max_limit_allows(s.max_limit_uv, cur_uv)
-        );
-        if !rail_limit_ok {
-            step_ok = false;
-        }
+        let max_limit_uv = match rail_status {
+            Some(s) => s.max_limit_uv,
+            None => {
+                step_ok = false;
+                0
+            }
+        };
         while step_ok && cur_uv > target_uv && steps < 32 {
-            // Validate the step limit against the voltage actually encoded by
+            // Validate the step limit and rail ceiling against the voltage actually encoded by
             // `init_volt_set_voltage_rpc` (after `clamp_safe_volt_uv`) so an out-of-range
-            // GET reading (e.g. > 1,075 mV) never causes a > 25 mV voltage drop.
+            // GET reading (e.g. > 1,075 mV) never causes a > 25 mV voltage drop and a
+            // downward SET value never violates the live rail ceiling.
             let Some(encoded_uv) = pmu_volt::next_safe_rollback_step_uv(cur_uv, target_uv) else {
                 step_ok = false;
                 break;
             };
+            if !pmu_volt::volt_rail_max_limit_allows(max_limit_uv, encoded_uv) {
+                step_ok = false;
+                break;
+            }
             let rpc = field!(io, volt_rpc_buf);
             pmu_volt::init_volt_set_voltage_rpc(
                 rpc,

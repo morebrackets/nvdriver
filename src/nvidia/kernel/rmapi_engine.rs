@@ -5523,12 +5523,18 @@ impl LiveEngine {
         self.scrub_ce.active = false;
         self.scrub_ce.retire_pending = true;
         let pci = self.pci;
+        let pmc_mask = if self.ce_topo_hw_dirty {
+            // Never release a CE from reset while CE topology holds reset for an unconfirmed map.
+            0
+        } else {
+            nv_rs_core::gpu::nvlink_gv100::gv100_ce_pmc_enable_bit_for_runlist(SCRUB_RUNLIST)
+        };
         let outcome = {
             let mut adapter = self.scrub_ce_io(Some(runlists));
             nv_rs_core::gpu::gv100_ce_scrub::stop_scrub_ce_with_rc(
                 &mut adapter,
                 SCRUB_RUNLIST,
-                nv_rs_core::gpu::nvlink_gv100::gv100_ce_pmc_enable_bit_for_runlist(SCRUB_RUNLIST),
+                pmc_mask,
                 50_000,
             )
         };
@@ -5565,7 +5571,12 @@ impl LiveEngine {
         if self.pci.is_null() || self.arch_mode != EngineArchMode::VoltaGv100 {
             return false;
         }
-        let pmc_mask = nv_rs_core::gpu::nvlink_gv100::gv100_ce_pmc_enable_bit_for_runlist(runlist);
+        let pmc_mask = if self.ce_topo_hw_dirty {
+            // Never release a CE from reset while CE topology holds reset for an unconfirmed map.
+            0
+        } else {
+            nv_rs_core::gpu::nvlink_gv100::gv100_ce_pmc_enable_bit_for_runlist(runlist)
+        };
         let cleared = {
             let mut io = self.scrub_ce_io(None);
             nv_rs_core::gpu::gv100_ce_scrub::reset_ce_and_clear_faults(
@@ -9358,7 +9369,8 @@ impl LiveEnginePool {
                     || eng.ce_topo_hw_dirty
                     || eng.ce_topo_resubmit_mask != 0
                     || eng.ce_topo_gr0_sched_restore.is_some()
-                    || eng.ce_topo_restart_scrub)
+                    || eng.ce_topo_restart_scrub
+                    || eng.scrub_ce.pending_sched_restore_mask != 0)
         })
     }
 
@@ -9414,7 +9426,8 @@ impl LiveEnginePool {
                 || eng.ce_topo_switch_pending
                 || eng.ce_topo_resubmit_mask != 0
                 || eng.ce_topo_gr0_sched_restore.is_some()
-                || eng.ce_topo_restart_scrub;
+                || eng.ce_topo_restart_scrub
+                || eng.scrub_ce.pending_sched_restore_mask != 0;
             if num_peers > 0 || has_pending_recovery {
                 let mut max_links = 0u32;
                 for p in 0..num_peers {
@@ -9428,6 +9441,45 @@ impl LiveEnginePool {
                 let mut topo_key = 0u64;
                 for i in 0..9usize {
                     topo_key |= u64::from(topo.pce2lce[i] & 0xf) << (i * 4);
+                }
+                // First reconcile any outstanding channel RC scheduler-disable holds whose
+                // runlist no longer has bound/retiring client, UVM, or scrubber entries so
+                // safe retirement always restores the runlist before topology clears pending state.
+                if eng.scrub_ce.pending_sched_restore_mask != 0 {
+                    let pending = eng.scrub_ce.pending_sched_restore_mask;
+                    let orig = eng.scrub_ce.pending_sched_orig_mask;
+                    for rl in 0..13u32 {
+                        let bit = 1u32 << rl;
+                        if (pending & bit) == 0 {
+                            continue;
+                        }
+                        let scrub_busy = rl == SCRUB_RUNLIST
+                            && (eng.scrub_ce.active || eng.scrub_ce.retire_pending);
+                        let uvm_busy = !eng.uvm_rl_entries[rl as usize].is_empty();
+                        if scrub_busy || uvm_busy || runlists.has_client_entries(gid, rl) {
+                            continue;
+                        }
+                        let orig_disabled = (orig & bit) != 0;
+                        let sched_now = eng
+                            .pci_read32_checked(SCHED_DISABLE_REG)
+                            .unwrap_or(u32::MAX);
+                        if sched_now != u32::MAX {
+                            let want = if orig_disabled {
+                                sched_now | bit
+                            } else {
+                                sched_now & !bit
+                            };
+                            if eng.pci_write32_checked(SCHED_DISABLE_REG, want).is_ok() {
+                                let after = eng
+                                    .pci_read32_checked(SCHED_DISABLE_REG)
+                                    .unwrap_or(u32::MAX);
+                                if after != u32::MAX && ((after & bit) != 0) == orig_disabled {
+                                    eng.scrub_ce.pending_sched_restore_mask &= !bit;
+                                    eng.scrub_ce.pending_sched_orig_mask &= !bit;
+                                }
+                            }
+                        }
+                    }
                 }
                 let needs_switch = eng.ce_topo_switch_pending
                     || eng.ce_topo_hw_dirty
@@ -9470,9 +9522,16 @@ impl LiveEnginePool {
                             let mut preempt_ok = sched0 != u32::MAX;
                             if preempt_ok {
                                 if gr_active_bit != 0 && eng.ce_topo_gr0_sched_restore.is_none() {
-                                    // Record the original GR0 disable bit before touching it so
-                                    // retries restore it even if all GR0 channels later retire.
-                                    eng.ce_topo_gr0_sched_restore = Some((sched0 & 1) != 0);
+                                    // Record the true original GR0 disable bit: when channel RC
+                                    // already holds bit 0, derive from `pending_sched_orig_mask`
+                                    // rather than the temporary RC-disabled hardware bit.
+                                    let orig_gr0_disabled =
+                                        if (eng.scrub_ce.pending_sched_restore_mask & 1) != 0 {
+                                            (eng.scrub_ce.pending_sched_orig_mask & 1) != 0
+                                        } else {
+                                            (sched0 & 1) != 0
+                                        };
+                                    eng.ce_topo_gr0_sched_restore = Some(orig_gr0_disabled);
                                 }
                                 preempt_ok = eng
                                     .pci_write32_checked(SCHED_DISABLE_REG, sched0 | disable_mask)
@@ -9572,9 +9631,17 @@ impl LiveEnginePool {
                                         }
                                     }
                                     if sched_ok {
+                                        let exposed_async =
+                                            ((topo.expose_ce_mask & 0xfc) >> 2) << 6;
+                                        let rc_held_exposed = rc_held & (exposed_async | 1);
                                         eng.ce_pce2lce_key = topo_key;
-                                        eng.ce_topo_switch_pending = false;
-                                        eng.ce_topo_hw_dirty = false;
+                                        // Keep topology pending/dirty while any exposed runlist
+                                        // still has an unresolved channel RC scheduler hold so
+                                        // subsequent retries restore it once safe retirement completes.
+                                        if rc_held_exposed == 0 {
+                                            eng.ce_topo_switch_pending = false;
+                                            eng.ce_topo_hw_dirty = false;
+                                        }
                                         if (rc_held & 1) == 0 {
                                             eng.ce_topo_gr0_sched_restore = None;
                                         }
@@ -9728,6 +9795,7 @@ impl LiveEnginePool {
             || eng.ce_topo_hw_dirty
             || eng.ce_topo_resubmit_mask != 0
             || eng.ce_topo_gr0_sched_restore.is_some()
+            || eng.scrub_ce.pending_sched_restore_mask != 0
         {
             return None;
         }

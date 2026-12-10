@@ -3555,22 +3555,40 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                                 // V/F scaling under `-pl`: raise voltage BEFORE raising
                                                 // frequency on ramp-up; lower voltage AFTER lowering
                                                 // frequency on ramp-down (#543, #853).
+                                                let mut safe_pl_gpc = pl_gpc;
+                                                let mut volt_up_ok = true;
                                                 let desired_volt_uv = if volt_raised && pmu_volt_loaded {
                                                     let volt_ceil = if override_uv != 0 {
                                                         pmu_volt::clamp_safe_volt_uv(override_uv)
                                                     } else {
                                                         pmu_volt::MAX_SAFE_VOLT_UV
                                                     };
-                                                    Some(
-                                                        pmu_volt::target_volt_uv_for_ndiv(pl_gpc)
-                                                            .min(volt_ceil)
-                                                            .max(base_volt_floor),
-                                                    )
+                                                    // Enforce the untruncated V/F voltage requirement
+                                                    // before raising clocks: hold the highest NDIV
+                                                    // supported by `volt_ceil` while preserving the
+                                                    // configured target in `last_target_gpc`.
+                                                    if safe_pl_gpc > prev_gpc {
+                                                        while safe_pl_gpc > prev_gpc
+                                                            && pmu_volt::target_volt_uv_for_ndiv(
+                                                                safe_pl_gpc,
+                                                            )
+                                                            .max(base_volt_floor)
+                                                                > volt_ceil
+                                                        {
+                                                            safe_pl_gpc -= 1;
+                                                        }
+                                                    }
+                                                    let req_v =
+                                                        pmu_volt::target_volt_uv_for_ndiv(safe_pl_gpc)
+                                                            .max(base_volt_floor);
+                                                    if safe_pl_gpc > prev_gpc && req_v > volt_ceil {
+                                                        volt_up_ok = false;
+                                                    }
+                                                    Some(req_v.min(volt_ceil))
                                                 } else {
                                                     None
                                                 };
-                                                let mut volt_up_ok = true;
-                                                if pl_gpc > prev_gpc {
+                                                if safe_pl_gpc > prev_gpc && volt_up_ok {
                                                     pending_volt_drop_uv = None;
                                                     if let Some(dst_v) = desired_volt_uv {
                                                         if live_volt_uv
@@ -3600,9 +3618,15 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                                         }
                                                     }
                                                 }
-                                                let boost_target = if volt_up_ok { pl_gpc } else { prev_gpc };
-                                                if !volt_up_ok && hw_power_mw.is_some() {
-                                                    power_cap_gov.clamp_closed_loop_cap(prev_gpc);
+                                                let boost_target = if volt_up_ok {
+                                                    safe_pl_gpc
+                                                } else {
+                                                    prev_gpc
+                                                };
+                                                if (!volt_up_ok || safe_pl_gpc < pl_gpc)
+                                                    && hw_power_mw.is_some()
+                                                {
+                                                    power_cap_gov.clamp_closed_loop_cap(boost_target);
                                                 }
                                                 match nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
                                                     regs,
@@ -3645,6 +3669,8 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                                         if let Some(ref mut st) = p0_restore {
                                                             st.cur_gpc_ndiv = eff_gpc;
                                                             st.cur_vid_duty = saved.cur_vid_duty;
+                                                            st.max_gpc_ndiv =
+                                                                st.max_gpc_ndiv.max(eff_gpc);
                                                         } else {
                                                             p0_restore = Some(match p0_baseline {
                                                                 Some(base) => {

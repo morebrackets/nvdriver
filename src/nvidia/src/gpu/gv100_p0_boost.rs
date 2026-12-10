@@ -50,6 +50,13 @@ pub const DEFAULT_P0_GPC_NDIV: u16 = 190; // 1425.0 MHz (all-load V100-SXM2 swee
 pub const WARM_GPC_NDIV: u16 = 180; // 1350.0 MHz (thermal step 1)
 pub const HOT_GPC_NDIV: u16 = 160; // 1200.0 MHz (thermal step 2)
 pub const MIN_SAFE_GPC_NDIV: u16 = 74; // 555.0 MHz (boot)
+/// Lowest GV100 P8 idle GPC NAFLL NDIV (`18 * 7.5 MHz = 135.0 MHz`, stock V100 P8 floor).
+pub const MIN_IDLE_GPC_NDIV: u16 = 18;
+/// Default GV100 P8 idle GPC NAFLL NDIV when dynamic V/F is active (`40 * 7.5 MHz = 300.0 MHz`).
+pub const DEFAULT_IDLE_P8_GPC_NDIV: u16 = 40;
+/// Sentinel value for `v100_p0_gpc_ndiv` selecting the card's own VBIOS `VPSTATE` boost clock
+/// (`1530 MHz / 204` on SXM2, `1380 MHz / 184` on PCIe) automatically.
+pub const AUTO_VBIOS_GPC_NDIV: u16 = 511;
 pub const MAX_SAFE_GPC_NDIV: u16 = 204; // 1530.0 MHz (V100-SXM2 factory max boost)
 /// Highest GPC NDIV applied while the LOGIC rail is still at its VBIOS boot voltage
 /// on Tesla V100 (`VID0_PWM_0 = 0xa0`, `VID0_PWM_1 >= 0x43` / `718.75 mV` raw PWM scale).
@@ -800,6 +807,50 @@ pub fn boost_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     }
 }
 
+/// Smoothly downclocks all four GV100 NAFLL domains (`XBAR`, `NVD`, `SYS` -> `555 MHz`,
+/// `GPC` -> `idle_gpc_ndiv` in `[MIN_IDLE_GPC_NDIV..=MIN_SAFE_GPC_NDIV]`) for P8 low-power
+/// idle (`#397`). Callers should lower LOGIC rail voltage AFTER this returns `true`, and
+/// raise voltage back BEFORE calling `boost_gv100_p0` on wake.
+#[inline(never)]
+pub fn set_gv100_idle_clocks<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    state: &mut SavedP0State,
+    idle_gpc_ndiv: u16,
+    mut delay_us: D,
+) -> bool {
+    if !(MIN_IDLE_GPC_NDIV..=MIN_SAFE_GPC_NDIV).contains(&idle_gpc_ndiv) {
+        return false;
+    }
+    if rd(regs, PMC_BOOT_0) != BOOT0_GV100 {
+        return false;
+    }
+    let mut cur_ndiv = [0u16; 4];
+    let mut i = 0usize;
+    while i < 4 {
+        let ctrl = rd(regs, NAFLLS[i] + NAFLL_OFF_CTRL);
+        if is_bus_error(ctrl) || (ctrl & NAFLL_LOCKED_MASK) != NAFLL_LOCKED_MASK {
+            return false;
+        }
+        let req = rd(regs, NAFLLS[i] + NAFLL_OFF_SW_FREQ_REQ);
+        if is_bus_error(req) {
+            return false;
+        }
+        cur_ndiv[i] = ((req >> 4) & 0x1ff) as u16;
+        i += 1;
+    }
+    let targets = [
+        MIN_SAFE_GPC_NDIV,
+        MIN_SAFE_GPC_NDIV,
+        MIN_SAFE_GPC_NDIV,
+        idle_gpc_ndiv,
+    ];
+    if !ramp_naflls(regs, cur_ndiv, targets, &mut delay_us) {
+        return false;
+    }
+    state.cur_gpc_ndiv = idle_gpc_ndiv;
+    true
+}
+
 /// 1 Hz dynamic thermal guard: reads on-die temperature (`0x20400`) and smoothly
 /// adjusts GPC NAFLL & VID0 voltage with hysteresis.
 ///
@@ -938,28 +989,19 @@ pub fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     Some((temp_c, ndiv_to_khz(next_ndiv)))
 }
 
-/// Restores GV100 NAFLL clocks, derived LDIVs, and boot core voltage in voltage-safe order:
+/// Lowers any GV100 NAFLL domain currently above `saved.orig_ndiv` down to `saved.orig_ndiv`
+/// and confirms via readback that all four domains sit at `<= saved.orig_ndiv`.
 ///
-/// 1. Ramp DOWN any NAFLL domain above `saved.orig_ndiv` before changing voltage or LDIVs.
-/// 2. Restore derived LDIVs (when SYS ramped cleanly) and `VID0_PWM` (when every domain ramped
-///    cleanly), confirming via readback that `VID0_PWM_0/1` hold `saved.vid_pwm0/1` with the
-///    trigger clear (including when the saved values are already in place), then settle
-///    `VR_SETTLE_US`.
-/// 3. Only after both LDIVs and `VID0_PWM` are confirmed restored, ramp UP any NAFLL domain
-///    sitting below `saved.orig_ndiv` (for example after a failed downclock attempt or idle
-///    P-state).
-///
-/// Returns [`P0RestoreOutcome::Restored`] only when all four NAFLL domains, both LDIVs, and
-/// `VID0_PWM` are confirmed back at `saved`; otherwise returns [`P0RestoreOutcome::Incomplete`]
-/// so the caller retains `saved` for retry instead of discarding the baseline.
+/// Used both as Phase 1 of [`restore_gv100_p0`] and before PMU Level-3 voltage rollback so
+/// `VID0_PWM` is never lowered while any NAFLL domain is still boosted above boot clocks.
 #[inline(never)]
-pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
+pub fn lower_gv100_p0_clocks_to_baseline<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     saved: SavedP0State,
-    mut delay_us: D,
-) -> P0RestoreOutcome {
+    delay_us: &mut D,
+) -> ([u16; 4], [bool; 4]) {
     if rd(regs, PMC_BOOT_0) != BOOT0_GV100 {
-        return P0RestoreOutcome::Incomplete;
+        return ([0u16; 4], [true; 4]);
     }
     let mut cur = [0u16; 4];
     let mut cur_known = [false; 4];
@@ -973,7 +1015,7 @@ pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         i += 1;
     }
 
-    // Phase 1: Lower any clocks above `saved.orig_ndiv` FIRST before changing voltage;
+    // Lower any clocks above `saved.orig_ndiv` FIRST before changing voltage;
     // continue ramping readable domains even if one NAFLL domain hits a bus error so
     // partial clock/LDIV teardown still completes while keeping the voltage-drop guard intact.
     let mut failed = [false; 4];
@@ -1032,6 +1074,33 @@ pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         }
         idx += 1;
     }
+    (cur, failed)
+}
+
+/// Restores GV100 NAFLL clocks, derived LDIVs, and boot core voltage in voltage-safe order:
+///
+/// 1. Ramp DOWN any NAFLL domain above `saved.orig_ndiv` before changing voltage or LDIVs.
+/// 2. Restore derived LDIVs (when SYS ramped cleanly) and `VID0_PWM` (when every domain ramped
+///    cleanly), confirming via readback that `VID0_PWM_0/1` hold `saved.vid_pwm0/1` with the
+///    trigger clear (including when the saved values are already in place), then settle
+///    `VR_SETTLE_US`.
+/// 3. Only after both LDIVs and `VID0_PWM` are confirmed restored, ramp UP any NAFLL domain
+///    sitting below `saved.orig_ndiv` (for example after a failed downclock attempt or idle
+///    P-state).
+///
+/// Returns [`P0RestoreOutcome::Restored`] only when all four NAFLL domains, both LDIVs, and
+/// `VID0_PWM` are confirmed back at `saved`; otherwise returns [`P0RestoreOutcome::Incomplete`]
+/// so the caller retains `saved` for retry instead of discarding the baseline.
+#[inline(never)]
+pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    saved: SavedP0State,
+    mut delay_us: D,
+) -> P0RestoreOutcome {
+    if rd(regs, PMC_BOOT_0) != BOOT0_GV100 {
+        return P0RestoreOutcome::Incomplete;
+    }
+    let (mut cur, mut failed) = lower_gv100_p0_clocks_to_baseline(regs, saved, &mut delay_us);
 
     // Phase 2: Restore LDIVs (only if SYS reached <= orig_ndiv[2], confirming via readback)
     // and VID0_PWM (only if every domain is confirmed <= orig_ndiv and readback verifies the

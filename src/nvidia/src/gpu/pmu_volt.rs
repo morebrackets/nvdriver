@@ -92,6 +92,8 @@ pub const VOLT_STEP_UV: u32 = 6_250;
 /// `MIN_SAFE_VOLT_UV` covers all GV100 silicon boot bins (`0x3b..0x43` = `668.75..718.75 mV`)
 /// so live `VOLT_RAIL_GET_VOLTAGE` reads and teardown rollbacks accept the hardware boot rail.
 pub const MIN_SAFE_VOLT_UV: u32 = 650_000; // 0.65 V
+/// Safe low-power P8 idle LOGIC rail target (`0.650 V`, right beside stock V100 idle `643.75 mV`).
+pub const IDLE_VOLT_UV: u32 = MIN_SAFE_VOLT_UV;
 pub const BOOT_VOLT_UV: u32 = 750_000; // 0.75 V (1290 MHz reference ceiling, +31.25 mV over 0x43 boot rail)
 pub const MAX_SAFE_VOLT_UV: u32 = 1_050_000; // 1.05 V hard compile-time ceiling
 pub const MAX_VOLT_STEP_UV: u32 = 25_000; // 25 mV max step per RPC
@@ -138,6 +140,48 @@ pub const fn target_volt_uv_for_ndiv(ndiv: u16) -> u32 {
     // Round to exact 6,250 uV (`VOLT_STEP_UV`) PWM step resolution matching stock 0x2080b205.
     let rounded = ((uv + VOLT_STEP_UV / 2) / VOLT_STEP_UV) * VOLT_STEP_UV;
     clamp_safe_volt_uv(rounded)
+}
+
+/// Computes the target LOGIC rail voltage (uV) for `ndiv` bounded by the card's own VBIOS
+/// `[vbios_min_uv, vbios_max_uv]` envelope (itself clamped inside `[MIN_SAFE_VOLT_UV, MAX_SAFE_VOLT_UV]`).
+#[inline]
+pub const fn target_volt_uv_for_ndiv_bounded(
+    ndiv: u16,
+    vbios_min_uv: u32,
+    vbios_max_uv: u32,
+) -> u32 {
+    let lo = clamp_safe_volt_uv(vbios_min_uv);
+    let hi = clamp_safe_volt_uv(vbios_max_uv);
+    let eff_hi = if hi < lo { MAX_SAFE_VOLT_UV } else { hi };
+    let v = target_volt_uv_for_ndiv(ndiv);
+    if v < lo {
+        lo
+    } else if v > eff_hi {
+        eff_hi
+    } else {
+        v
+    }
+}
+
+/// Computes the next safe voltage step from `current_uv` toward `target_uv` in EITHER direction
+/// (downward from P0 boost or upward from P8 idle) while enforcing
+/// `0 < |current_uv - encoded_uv| <= MAX_VOLT_STEP_UV`.
+#[inline]
+pub const fn next_safe_restore_step_uv(current_uv: u32, target_uv: u32) -> Option<u32> {
+    let clamped_target = clamp_safe_volt_uv(target_uv);
+    if current_uv == clamped_target {
+        return None;
+    }
+    let encoded_uv = clamp_safe_volt_uv(next_volt_step_uv(current_uv, clamped_target));
+    if encoded_uv == current_uv {
+        return None;
+    }
+    let delta = current_uv.abs_diff(encoded_uv);
+    if delta == 0 || delta > MAX_VOLT_STEP_UV {
+        None
+    } else {
+        Some(encoded_uv)
+    }
 }
 
 /// Computes the next safe voltage step from `current_uv` toward `target_uv` (`<= 25 mV` delta).

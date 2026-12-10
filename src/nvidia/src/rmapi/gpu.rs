@@ -11319,12 +11319,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 put(params, 12, 0);
                 status::OK
             }
-            // 0x20802068 `_nv058388rm` [A][O]: NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE (4 bytes; 1 = P0).
+            // 0x20802068 `_nv058388rm` [A][O]: NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE
+            // (4 bytes; 0x1 = P0, 0x100 = P8 when P8 idle downclocking <= 450 MHz is active).
             CMD_PERF_GET_CURRENT_PSTATE => {
                 if params.len() < 4 {
                     return NvStatus(0x3a);
                 }
-                put(params, 0, 0x1);
+                let pstate = if gpu.live_gpc_khz > 0 && gpu.live_gpc_khz <= 450_000 {
+                    0x100 // NV2080_CTRL_PERF_PSTATES_P8
+                } else {
+                    0x1 // NV2080_CTRL_PERF_PSTATES_P0
+                };
+                put(params, 0, pstate);
                 status::OK
             }
             // 0x20802069 `_nv058425rm` [A]: GPU (1) or FB (2) utilization %.

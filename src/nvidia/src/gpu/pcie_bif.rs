@@ -209,21 +209,13 @@ impl PcieBifState {
         io.write32(NV_XVE_LINK_CONTROL_STATUS, cur1 | LINK_CTRL_RETRAIN_BIT)
     }
 
-    /// Forces a target PCIe generation (`#168`: mining card Gen1->Gen2 / legacy host Gen3),
-    /// clamping to `min(self.max_speed, upstream_max)`, polling `LINK_STATUS_TRAINING_BIT` to
-    /// completion, and attempting to restore the original target on subsequent failure.
-    pub fn force_link_speed_with_retrain(
+    fn retrain_to_effective_speed(
         &self,
         io: &mut impl RegisterIo,
-        requested: PcieSpeed,
-        upstream_max: PcieSpeed,
+        before: PcieSpeed,
+        effective: PcieSpeed,
         mut delay_us: impl FnMut(u32),
     ) -> Result<(PcieSpeed, PcieSpeed), NvStatus> {
-        let before = self.read_link_status(io)?.speed;
-        let effective = requested.min(self.max_speed).min(upstream_max);
-        if before >= effective {
-            return Ok((before, before));
-        }
         let orig_lcs2 = io.read32(NV_XVE_LINK_CONTROL_STATUS_2)?;
         io.write32(
             NV_XVE_LINK_CONTROL_STATUS_2,
@@ -249,6 +241,41 @@ impl PcieBifState {
             let _ = io.write32(NV_XVE_LINK_CONTROL_STATUS_2, orig_lcs2);
         }
         result
+    }
+
+    /// Forces a target PCIe generation (`#168`: mining card Gen1->Gen2 / legacy host Gen3),
+    /// clamping to `min(self.max_speed, upstream_max)`, polling `LINK_STATUS_TRAINING_BIT` to
+    /// completion, and attempting to restore the original target on subsequent failure.
+    pub fn force_link_speed_with_retrain(
+        &self,
+        io: &mut impl RegisterIo,
+        requested: PcieSpeed,
+        upstream_max: PcieSpeed,
+        delay_us: impl FnMut(u32),
+    ) -> Result<(PcieSpeed, PcieSpeed), NvStatus> {
+        let before = self.read_link_status(io)?.speed;
+        let effective = requested.min(self.max_speed).min(upstream_max);
+        if before >= effective {
+            return Ok((before, before));
+        }
+        self.retrain_to_effective_speed(io, before, effective, delay_us)
+    }
+
+    /// Transitions the PCIe link in EITHER direction (`Gen3 -> Gen1` on P8 idle or
+    /// `Gen1 -> Gen3` on wake, `#397`), clamping to `min(self.max_speed, upstream_max)`.
+    pub fn transition_link_speed_with_retrain(
+        &self,
+        io: &mut impl RegisterIo,
+        requested: PcieSpeed,
+        upstream_max: PcieSpeed,
+        delay_us: impl FnMut(u32),
+    ) -> Result<(PcieSpeed, PcieSpeed), NvStatus> {
+        let before = self.read_link_status(io)?.speed;
+        let effective = requested.min(self.max_speed).min(upstream_max);
+        if before == effective {
+            return Ok((before, before));
+        }
+        self.retrain_to_effective_speed(io, before, effective, delay_us)
     }
 
     /// Configures PCIe ASPM mode while respecting `RMDisableGpuASPMFlags` and `RMAspmL1War3729821`.

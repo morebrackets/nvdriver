@@ -573,7 +573,7 @@ void nv_rs_ada_tensor_unlock_log(u32 gpu_id, u8 status, u32 plm, u32 ss0, u32 ss
 }
 static bool unlock_nvenc_sessions = true;
 module_param(unlock_nvenc_sessions, bool, 0444);
-MODULE_PARM_DESC(unlock_nvenc_sessions, "Remove artificial GeForce 8-session concurrent NVENC limit on GSP-RM GPUs (0x20808163; default: 1)");
+MODULE_PARM_DESC(unlock_nvenc_sessions, "Remove artificial 8-session concurrent NVENC limit on Pre-GSP and GSP-RM GPUs (0x20808163; default: 1)");
 bool nv_rs_unlock_nvenc_sessions(void) { return unlock_nvenc_sessions; }
 static bool disable_cuda_p2;
 module_param(disable_cuda_p2, bool, 0444);

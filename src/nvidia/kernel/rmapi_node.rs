@@ -1276,6 +1276,7 @@ pub(crate) unsafe fn on_gsp_legacy_object_alloc(
             instance,
             cache_instance: None,
             watchdog: nv_rs_core::rmapi::providers::kernel_rc::Requests::default(),
+            resource_locks: [0; 3],
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
@@ -3253,6 +3254,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_add(node: *mut Node, gpu: *const RmapiG
                 );
                 facts.primary_device = gpu.reserved & 1 != 0;
                 facts.pci_class = gpu.pci_class;
+                #[cfg(not(nv_rs_edu_guest))]
+                {
+                    facts.props.unlock_nvenc_sessions = crate::gsp_route::unlock_nvenc_sessions();
+                }
                 facts.bars = Some(PciBars {
                     bar0: gpu.bar0,
                     bar0_size: gpu.bar0_size,

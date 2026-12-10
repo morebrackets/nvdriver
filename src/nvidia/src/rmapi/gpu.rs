@@ -2827,6 +2827,9 @@ pub struct GpuProps {
     pub perf_boost_count: u32,
     /// `_nv029075rm+0x16c[0..3]`: resource lock counts (`0x20808163`/`0x20808164`).
     pub resource_locks: [u32; 3],
+    /// Remove artificial 8-session concurrent NVENC limit (`0x20808163`, kind 0) on Pre-GSP GPUs
+    /// when `unlock_nvenc_sessions=1` (matching GSP-RM `gsp_route::try_unlock_nvenc_acquire`).
+    pub unlock_nvenc_sessions: bool,
     /// `rc+0x128`/`+0x129`: clean error history flags (`0x20802211`/`0x20802212`).
     pub rc_clean_err_hist: [u8; 2],
     /// `perf+0x337`: stateful perf flag (`0x2080a030` `_nv058385rm` / `0x2080a031` `_nv058522rm`).
@@ -2874,6 +2877,7 @@ impl GpuProps {
             cuda_limit_refs: 0,
             perf_boost_count: 0,
             resource_locks: [0; 3],
+            unlock_nvenc_sessions: true,
             rc_clean_err_hist: [0; 2],
             perf_flag_337: false,
             last_mmu_fault_valid: false,
@@ -4876,6 +4880,8 @@ pub struct Entry {
     pub cache_instance: Option<u8>,
     /// RC watchdog requests of a subdevice (Subdevice +0x689..+0x68b).
     pub watchdog: Requests,
+    /// Per-subdevice held counts for `0x20808163`/`0x20808164` resource locks (reclaimed on destruct).
+    pub resource_locks: [u32; 3],
     /// VA mode of a device (`NV_DEVICE_ALLOCATION_VAMODE_*`).
     pub va_mode: u32,
     /// A device made without VA flags and sizes: its default address space is the plain one.
@@ -6204,6 +6210,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             instance: class,
             cache_instance: None,
             watchdog: Requests::default(),
+            resource_locks: [0; 3],
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
@@ -7443,6 +7450,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             instance,
             cache_instance: self.gpus.instance_of(gpu_id).map(|instance| instance as u8),
             watchdog: Requests::default(),
+            resource_locks: [0; 3],
             va_mode: get(params, 48),
             va_plain,
             default_va_geometry,
@@ -7484,6 +7492,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             instance,
             cache_instance: device.cache_instance,
             watchdog: Requests::default(),
+            resource_locks: [0; 3],
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
@@ -9099,6 +9108,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             },
             cache_instance: None,
             watchdog: Requests::default(),
+            resource_locks: [0; 3],
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
@@ -9249,6 +9259,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             instance: semsurf_id,
             cache_instance: None,
             watchdog: Requests::default(),
+            resource_locks: [0; 3],
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
@@ -10248,6 +10259,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             if let Some(gpu) = self.gpus.facts_mut(entry.gpu_id) {
                 if gpu.props.compute_reservation == object.client {
                     gpu.props.compute_reservation = 0;
+                }
+                // subdeviceDestruct: reclaim any resource locks (`0x20808163`) held by this
+                // subdevice so crashed/killed encoders cannot permanently leak NVENC slots.
+                for kind in 0..entry.resource_locks.len() {
+                    gpu.props.resource_locks[kind] =
+                        gpu.props.resource_locks[kind].saturating_sub(entry.resource_locks[kind]);
                 }
                 // subdeviceDestruct: its watchdog requests are released.
                 let mut requests = entry.watchdog;
@@ -12109,7 +12126,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 put(params, 4, u32::from(gpu.props.rc_clean_err_hist[1] != 0));
                 status::OK
             }
-            // `_nv057774rm` (`0x20808163`, 4 bytes): resource lock acquire (`0=>8, 1=>2, 2=>1`, else 0x69).
+            // `_nv057774rm` (`0x20808163`, 4 bytes): resource lock acquire (`0=>8` or unlimited
+            // when `unlock_nvenc_sessions` is enabled, `1=>2`, `2=>1`, else 0x69).
             CMD_GPU_ACQUIRE_RESOURCE_LOCK => {
                 if params.len() < 4 {
                     return NvStatus(0x3a);
@@ -12119,6 +12137,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     return status::INVALID_ARGUMENT;
                 }
                 let limit = match kind {
+                    0 if gpu.props.unlock_nvenc_sessions => u32::MAX,
                     0 => 8,
                     1 => 2,
                     _ => 1,
@@ -12126,7 +12145,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if gpu.props.resource_locks[kind] >= limit {
                     return NvStatus(0x69);
                 }
-                gpu.props.resource_locks[kind] += 1;
+                gpu.props.resource_locks[kind] = gpu.props.resource_locks[kind].saturating_add(1);
+                if let Some(holder) = self.classes.find_mut(object.client, object.handle) {
+                    holder.resource_locks[kind] = holder.resource_locks[kind].saturating_add(1);
+                }
                 status::OK
             }
             // `_nv057887rm` (`0x20808164`, 4 bytes): resource lock release (`kind <= 2`, else 0x1f).
@@ -12138,7 +12160,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if kind > 2 {
                     return status::INVALID_ARGUMENT;
                 }
-                gpu.props.resource_locks[kind] = gpu.props.resource_locks[kind].saturating_sub(1);
+                if let Some(holder) = self.classes.find_mut(object.client, object.handle) {
+                    if holder.resource_locks[kind] > 0 {
+                        holder.resource_locks[kind] -= 1;
+                        gpu.props.resource_locks[kind] =
+                            gpu.props.resource_locks[kind].saturating_sub(1);
+                    }
+                }
                 status::OK
             }
             // `_nv057857rm` (`0x20808165`, 1 byte): `params[0] = *(u8*)(gpu + 0x6d65)` (0 on GV100).

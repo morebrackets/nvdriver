@@ -58,7 +58,7 @@ unsafe extern "C" {
 }
 
 #[inline]
-fn unlock_nvenc_sessions() -> bool {
+pub(crate) fn unlock_nvenc_sessions() -> bool {
     #[cfg(not(test))]
     unsafe {
         nv_rs_unlock_nvenc_sessions()

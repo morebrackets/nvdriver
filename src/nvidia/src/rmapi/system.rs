@@ -366,6 +366,13 @@ impl GpuTable {
         }
         any_remaining
     }
+    /// Marks a single registered GPU's CE mapping as `Invalidated` so the next refresh
+    /// reconciles its published mapping from live BAR0 CE registers.
+    pub fn invalidate_ce_for_gpu(&mut self, gpu_id: u32) {
+        if let Some(facts) = self.facts_mut(gpu_id) {
+            facts.ce = super::gpu::CeState::Invalidated;
+        }
+    }
     /// Returns `true` if any registered GPU (active or parked) currently has
     /// `CeState::Invalidated`.
     pub fn any_ce_invalidated(&self) -> bool {

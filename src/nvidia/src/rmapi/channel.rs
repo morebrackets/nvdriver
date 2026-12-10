@@ -495,9 +495,17 @@ pub trait Engine {
     /// Bounded engine/PFIFO/MMU RC recovery invoked during channel teardown when `preempt_group`
     /// times out (for example, after an abnormal client exit / `SIGKILL` mid-GPU-work, `#1069`,
     /// `#994`), so a stalled user channel cannot leave `TSG_PREEMPT` (`0x2634` bit 20) or a
-    /// GR/CE runlist wedged across subsequent allocations. Returns `true` only when recovery
-    /// confirms the engine/runlist fault state cleared and preemption can be retried.
-    fn rc_recover_preempt_timeout(&mut self, _gpu: u32, _runlist: u32) -> bool {
+    /// GR/CE runlist wedged across subsequent allocations. `allow_shared_gr_reset` is `true` only
+    /// when the triggering group is the sole bound/on-runlist occupant of shared GR0 (`runlist == 0`),
+    /// preventing an uncoordinated GR0 reset from displacing other admitted graphics groups.
+    /// Returns `true` only when recovery confirms the engine/runlist fault state cleared and
+    /// preemption can be retried.
+    fn rc_recover_preempt_timeout(
+        &mut self,
+        _gpu: u32,
+        _runlist: u32,
+        _allow_shared_gr_reset: bool,
+    ) -> bool {
         false
     }
 
@@ -4268,7 +4276,14 @@ impl<A: RmAlloc> Table<A> {
             };
             if ch.retire_pending && ch.gpu == gpu && ch.runlist == runlist {
                 if ch.bound {
-                    let _ = engine.unbind(ch.gpu, ch.id);
+                    if engine.unbind(ch.gpu, ch.id) != status::OK {
+                        // Keep the channel and its hardware slot reserved until CCSR unbind
+                        // succeeds.
+                        continue;
+                    }
+                    if let Some(slot) = self.channels[idx].as_mut() {
+                        slot.bound = false;
+                    }
                 }
                 self.free_channel_instance(engine, idx, &ch);
                 if ch.userd_aperture == Aperture::Video
@@ -4377,6 +4392,21 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
+    fn has_other_active_group_on_runlist(
+        &self,
+        gpu: u32,
+        runlist: u32,
+        client: u32,
+        group_handle: u32,
+    ) -> bool {
+        self.channels.iter().flatten().any(|ch| {
+            ch.gpu == gpu
+                && ch.runlist == runlist
+                && (ch.on_runlist || ch.bound)
+                && (ch.client != client || ch.group != group_handle)
+        })
+    }
+
     fn stop_channel(
         &mut self,
         engine: &mut dyn Engine,
@@ -4413,6 +4443,8 @@ impl<A: RmAlloc> Table<A> {
         let several = count > 1;
         // OBJFIFO+0x600: is the channel loaded?
         engine.channel_status(gpu, id);
+        let allow_shared_gr_reset = runlist != 0
+            || !self.has_other_active_group_on_runlist(gpu, runlist, client, group_handle);
         let mut removal_confirmed = true;
         if !flag_3b0 {
             if several {
@@ -4421,7 +4453,8 @@ impl<A: RmAlloc> Table<A> {
                 });
                 if let Some(group_id) = group_id {
                     if engine.preempt_group(gpu, group_id, true, None) != status::OK {
-                        let _ = engine.rc_recover_preempt_timeout(gpu, runlist);
+                        let _ =
+                            engine.rc_recover_preempt_timeout(gpu, runlist, allow_shared_gr_reset);
                     }
                     engine.bus_flush(gpu);
                 }
@@ -4438,8 +4471,9 @@ impl<A: RmAlloc> Table<A> {
             let mut preempt_confirmed = true;
             if let Some(group_id) = group_id {
                 if engine.preempt_group(gpu, group_id, true, None) != status::OK {
-                    preempt_confirmed = engine.rc_recover_preempt_timeout(gpu, runlist)
-                        && engine.preempt_group(gpu, group_id, true, None) == status::OK;
+                    preempt_confirmed =
+                        engine.rc_recover_preempt_timeout(gpu, runlist, allow_shared_gr_reset)
+                            && engine.preempt_group(gpu, group_id, true, None) == status::OK;
                 }
                 engine.bus_flush(gpu);
             }
@@ -4471,9 +4505,12 @@ impl<A: RmAlloc> Table<A> {
             if removal_confirmed {
                 engine.runlist_flush(gpu);
                 engine.channel_status(gpu, id);
-                let _ = engine.unbind(gpu, id);
-                if let Some(channel) = self.channels[index].as_mut() {
-                    channel.bound = false;
+                if engine.unbind(gpu, id) == status::OK {
+                    if let Some(channel) = self.channels[index].as_mut() {
+                        channel.bound = false;
+                    }
+                } else {
+                    removal_confirmed = false;
                 }
             }
         }
@@ -5181,6 +5218,9 @@ mod unit_tests {
 
     struct ScheduleRetryEngine {
         fail_submit: Option<NvStatus>,
+        fail_first_preempt: bool,
+        preempt_calls: u32,
+        observed_allow_gr_reset: Option<bool>,
         binds: u32,
         enables: u32,
         submits: u32,
@@ -5191,6 +5231,9 @@ mod unit_tests {
         fn new(fail_submit: Option<NvStatus>) -> Self {
             Self {
                 fail_submit,
+                fail_first_preempt: false,
+                preempt_calls: 0,
+                observed_allow_gr_reset: None,
                 binds: 0,
                 enables: 0,
                 submits: 0,
@@ -5299,7 +5342,21 @@ mod unit_tests {
             status::OK
         }
         fn preempt_group(&mut self, _: u32, _: u32, _: bool, _: Option<u32>) -> NvStatus {
-            status::OK
+            self.preempt_calls += 1;
+            if self.fail_first_preempt && self.preempt_calls == 1 {
+                NvStatus(0x65) // NV_ERR_TIMEOUT
+            } else {
+                status::OK
+            }
+        }
+        fn rc_recover_preempt_timeout(
+            &mut self,
+            _: u32,
+            _: u32,
+            allow_shared_gr_reset: bool,
+        ) -> bool {
+            self.observed_allow_gr_reset = Some(allow_shared_gr_reset);
+            allow_shared_gr_reset
         }
         fn gr_object_alloc(&mut self, _: u32, _: &GrObject) -> NvStatus {
             status::OK
@@ -6697,5 +6754,49 @@ mod unit_tests {
         );
         assert_eq!(eng.enables, 1);
         assert!(!table.channel(client, channel).unwrap().enabled);
+    }
+
+    #[test]
+    fn gr0_preempt_timeout_only_allows_shared_gr_reset_when_sole_group() {
+        let resolver = DummyResolver;
+        let enable_params = [1u8, 0, 0];
+        // With two distinct GR0 groups bound, tearing down one must NOT authorize shared GR0 reset.
+        let (client, group_a, ch_a) = (0xc1d0_0001u32, 0xa06c_0001u32, 0xc56f_0001u32);
+        let (group_b, ch_b) = (0xa06c_0002u32, 0xc56f_0002u32);
+        let mut table = Table::new();
+        seed_group_and_channel(&mut table, client, group_a, ch_a);
+        seed_group_and_channel(&mut table, client, group_b, ch_b);
+        for (idx, ch) in table.channels.iter_mut().flatten().enumerate() {
+            ch.physical = 0xc572_0001 + idx as u32;
+        }
+        let mut eng = ScheduleRetryEngine::new(None);
+        assert_eq!(
+            table.schedule(&mut eng, &resolver, client, group_a, &enable_params),
+            status::OK
+        );
+        assert_eq!(
+            table.schedule(&mut eng, &resolver, client, group_b, &enable_params),
+            status::OK
+        );
+        eng.preempt_calls = 0;
+        eng.fail_first_preempt = true;
+        table.channel_free(&mut eng, client, ch_a);
+        assert_eq!(eng.observed_allow_gr_reset, Some(false));
+
+        // When only a single GR0 group is bound, tearing it down authorizes shared GR0 reset.
+        let mut table_sole = Table::new();
+        seed_group_and_channel(&mut table_sole, client, group_a, ch_a);
+        for ch in table_sole.channels.iter_mut().flatten() {
+            ch.physical = 0xc572_0001;
+        }
+        let mut eng_sole = ScheduleRetryEngine::new(None);
+        assert_eq!(
+            table_sole.schedule(&mut eng_sole, &resolver, client, group_a, &enable_params),
+            status::OK
+        );
+        eng_sole.preempt_calls = 0;
+        eng_sole.fail_first_preempt = true;
+        table_sole.channel_free(&mut eng_sole, client, ch_a);
+        assert_eq!(eng_sole.observed_allow_gr_reset, Some(true));
     }
 }

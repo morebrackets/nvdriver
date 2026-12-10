@@ -1168,16 +1168,16 @@ fn write_gv100_ce_map_words<R: RegisterIo>(regs: &mut R, entry: &Gv100PceLceTopo
 
 /// Writes GV100 copy-engine prod and pipelined option registers (`0x104204=0x40`,
 /// `0x104200=0xc242`, `0x104414+pce*0x80=0xa`) without touching PCE2LCE/GRCE maps.
-fn write_gv100_ce_opt_regs<R: RegisterIo>(regs: &mut R) {
-    wr(regs, CE_PCE_OPT, 0x0000_0040);
-    wr(regs, CE_LCE_OPT, 0x0000_c242);
+fn write_gv100_ce_opt_regs_checked<R: RegisterIo>(regs: &mut R) -> Result<(), nv_rs_abi::NvStatus> {
+    regs.write32(CE_PCE_OPT, 0x0000_0040)?;
+    regs.write32(CE_LCE_OPT, 0x0000_c242)?;
     for pce in 0u32..9u32 {
-        wr(
-            regs,
+        regs.write32(
             CE_PCE_PIPELINED_BASE + pce * CE_PCE_PIPELINED_STRIDE,
             0x0000_000a,
-        );
+        )?;
     }
+    Ok(())
 }
 
 /// Programs GV100 CE PCE2LCE / GRCE registers for the selected topology entry and returns
@@ -1186,7 +1186,7 @@ pub fn configure_gv100_ce_pce2lce_for_topology<R: RegisterIo>(
     regs: &mut R,
     entry: &Gv100PceLceTopoEntry,
 ) -> u32 {
-    write_gv100_ce_opt_regs(regs);
+    let _ = write_gv100_ce_opt_regs_checked(regs);
     write_gv100_ce_map_words(regs, entry);
     entry.expose_ce_mask
 }
@@ -1294,7 +1294,10 @@ pub fn reset_and_configure_gv100_ce_pce2lce<R: RegisterIo, D: FnMut(u32)>(
     let ce_in_reset = (pmc & PMC_ENABLE_ALL_CE) != PMC_ENABLE_ALL_CE;
     if needs_reprogram {
         regs.write32(PMC_ENABLE, pmc & !PMC_ENABLE_ALL_CE)?;
-        let _ = regs.read32(PMC_ENABLE)?;
+        let held = regs.read32(PMC_ENABLE)?;
+        if held == u32::MAX || (held & PMC_ENABLE_ALL_CE) != 0 {
+            return Err(crate::rmapi::status::INVALID_STATE);
+        }
         delay_us(20);
         write_gv100_ce_map_words(regs, entry);
         if !gv100_pce2lce_matches(regs, entry) {
@@ -1313,7 +1316,7 @@ pub fn reset_and_configure_gv100_ce_pce2lce<R: RegisterIo, D: FnMut(u32)>(
     }
     // Option/prod registers land on running engines; never rewrite the already-verified
     // PCE2LCE/GRCE map after releasing CE reset.
-    write_gv100_ce_opt_regs(regs);
+    write_gv100_ce_opt_regs_checked(regs)?;
     Ok(entry.expose_ce_mask)
 }
 

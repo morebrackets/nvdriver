@@ -586,9 +586,10 @@ pub enum ScrubCeOutcome {
     /// so PRAMIN fallback is safe where permitted.
     Unavailable,
     /// A timed-out CE operation could not be retired (`TSG_PREEMPT`/runlist `PENDING` or channel
-    /// busy/loaded remained set). CE work may still write to VRAM; callers must fail closed and
-    /// must not fall back to PRAMIN or publish/reuse the range until retirement succeeds.
-    RetirePending,
+    /// busy/loaded remained set). CE work may still be in flight; callers must fail closed and
+    /// must not fall back to PRAMIN. `submitted` is `true` only when this call submitted a CE
+    /// operation targeting the caller's destination range (requiring quarantine of that range).
+    RetirePending { submitted: bool },
 }
 
 #[derive(Clone, Copy)]
@@ -5639,7 +5640,7 @@ impl LiveEngine {
                     self.scrub_ce.active = false;
                     self.scrub_ce.retire_pending = false;
                 }
-                ScrubCeOutcome::RetirePending => {
+                ScrubCeOutcome::RetirePending { .. } => {
                     // Keep `retire_pending` set so the retained backing is not reused while
                     // hardware may still reference the scrubber channel.
                     self.scrub_ce.active = false;
@@ -5796,7 +5797,7 @@ impl LiveEngine {
             return if self.stop_scrub_ce(runlists) {
                 ScrubCeOutcome::Unavailable
             } else {
-                ScrubCeOutcome::RetirePending
+                ScrubCeOutcome::RetirePending { submitted: false }
             };
         }
         if !self.scrub_ce.active || dwords == 0 {
@@ -5854,7 +5855,7 @@ impl LiveEngine {
             unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 0xdead_0001) };
             ScrubCeOutcome::Unavailable
         } else {
-            ScrubCeOutcome::RetirePending
+            ScrubCeOutcome::RetirePending { submitted: true }
         }
     }
 
@@ -5911,7 +5912,7 @@ impl LiveEngine {
             return if self.stop_scrub_ce(runlists) {
                 ScrubCeOutcome::Unavailable
             } else {
-                ScrubCeOutcome::RetirePending
+                ScrubCeOutcome::RetirePending { submitted: false }
             };
         }
         if bytes == 0 {
@@ -5924,7 +5925,7 @@ impl LiveEngine {
         {
             self.init_scrub_ce(runlists);
             if self.scrub_ce.retire_pending {
-                return ScrubCeOutcome::RetirePending;
+                return ScrubCeOutcome::RetirePending { submitted: false };
             }
         }
         if !self.scrub_ce.active {
@@ -5997,10 +5998,10 @@ impl LiveEngine {
                     self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
                     self.flush_bus();
                 }
-                ScrubCeOutcome::RetirePending => {
-                    // Quarantine only this destination that actually received a submitted copy
-                    // whose CE retirement failed.
-                    self.tsg_gr_ctxs.as_mut_slice()[pos].vram = 0;
+                ScrubCeOutcome::RetirePending { submitted } => {
+                    // Quarantine only a destination that actually received a submitted copy
+                    // whose CE retirement failed; retain unsubmitted backings for reuse.
+                    self.tsg_gr_ctxs.as_mut_slice()[pos].vram = if submitted { 0 } else { vram };
                     return Err(NvStatus(0x65));
                 }
             }
@@ -6021,7 +6022,16 @@ impl LiveEngine {
                 self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
                 self.flush_bus();
             }
-            ScrubCeOutcome::RetirePending => return Err(NvStatus(0x65)),
+            ScrubCeOutcome::RetirePending { submitted } => {
+                if !submitted {
+                    let _ = self.tsg_gr_ctxs.push(TsgGrCtx {
+                        active: false,
+                        group_id: 0,
+                        vram,
+                    });
+                }
+                return Err(NvStatus(0x65));
+            }
         }
         let _ = self.tsg_gr_ctxs.push(TsgGrCtx {
             active: true,
@@ -9042,7 +9052,7 @@ impl Engine for LiveEngine {
         }
         match self.scrub_ce_memset_zero(offset, bytes, runlists) {
             ScrubCeOutcome::Done => status::OK,
-            ScrubCeOutcome::RetirePending => NvStatus(0x65), // NV_ERR_TIMEOUT: CE work may still be in flight
+            ScrubCeOutcome::RetirePending { .. } => NvStatus(0x65), // NV_ERR_TIMEOUT: CE work may still be in flight
             ScrubCeOutcome::Unavailable => {
                 if bytes <= 0x1_0000 {
                     self.pramin_zero(offset, bytes);

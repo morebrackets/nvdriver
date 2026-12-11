@@ -8,6 +8,8 @@
 
 #include <linux/types.h>
 #include <linux/ioctl.h>
+#include <linux/list.h>
+#include <linux/mutex.h>
 
 struct sg_table;
 struct module;
@@ -135,6 +137,11 @@ struct nv_rs_modeset_dma_buf {
 	void *os_handle;
 };
 
+struct nv_rs_kms_bar1_revoker {
+	struct list_head link;
+	void (*revoke)(struct nv_rs_kms_bar1_revoker *rev);
+};
+
 struct nv_rs_kms_memory {
 	u64 handle_id;
 	u64 size;
@@ -146,8 +153,15 @@ struct nv_rs_kms_memory {
 	u64 vram_offset;
 	u64 vram_token;
 	u64 bar1_phys;
+	u64 bar1_cookie;
+	struct mutex bar1_lock;
+	bool bar1_revoked;
+	bool bar1_zap_done;
+	struct mutex bar1_revoke_lock;
+	struct list_head bar1_revokers;
 	u32 rm_mem_handle;
 	u32 rm_ctxdma_handle;
+	u64 sysmem_pin_token;
 	struct page **pages;
 	void *kmap_addr;
 	u32 refcount;

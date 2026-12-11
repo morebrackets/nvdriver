@@ -78,7 +78,171 @@ void nv_rs_os_sleep_us(u32) {}
 u32 nv_rs_os_tgid(void) { return (u32)getpid(); }
 int nv_rs_rmapi_engine_events(u32, u32) { return 0; }
 void nv_rs_rmapi_engine_events_later(void) {}
-void nv_rs_rmapi_file_post(u64) {}
+void nv_rs_rusd_schedule(u32 ms) { (void)ms; }
+
+struct nv_rs_fast_nonstall_entry {
+    u32 gpu_id;
+    u32 slot_mask;
+    u64 owner;
+};
+
+struct nv_rs_fast_nonstall_gpu {
+    u32 gpu_id;
+    u32 fallback_mask;
+};
+
+#define NV_RS_TEST_FAST_NONSTALL_MAX 64u
+#define NV_RS_TEST_FAST_NONSTALL_MAX_GPUS 32u
+#define NV_RS_TEST_POST_LOG_MAX 128u
+
+static pthread_mutex_t fast_nonstall_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct nv_rs_fast_nonstall_entry fast_nonstall_entries[NV_RS_TEST_FAST_NONSTALL_MAX];
+static struct nv_rs_fast_nonstall_gpu fast_nonstall_gpus[NV_RS_TEST_FAST_NONSTALL_MAX_GPUS];
+static u32 fast_nonstall_count;
+static u32 fast_nonstall_gpu_count;
+static bool fast_nonstall_overflow;
+static bool fast_nonstall_ready;
+static u64 fast_nonstall_posts[NV_RS_TEST_POST_LOG_MAX];
+static u32 fast_nonstall_post_count;
+
+void nv_rs_rmapi_file_post(u64 owner)
+{
+    if (fast_nonstall_post_count < NV_RS_TEST_POST_LOG_MAX)
+        fast_nonstall_posts[fast_nonstall_post_count++] = owner;
+}
+
+void nv_rs_rmapi_nonstall_fast_sync(const struct nv_rs_fast_nonstall_entry *entries,
+                                    u32 count,
+                                    const struct nv_rs_fast_nonstall_gpu *gpus,
+                                    u32 gpu_count,
+                                    bool overflow)
+{
+    u32 n_ent = count > NV_RS_TEST_FAST_NONSTALL_MAX ? NV_RS_TEST_FAST_NONSTALL_MAX : count;
+    u32 n_gpu = gpu_count > NV_RS_TEST_FAST_NONSTALL_MAX_GPUS
+                    ? NV_RS_TEST_FAST_NONSTALL_MAX_GPUS
+                    : gpu_count;
+
+    if (pthread_mutex_lock(&fast_nonstall_lock))
+        abort();
+    if (overflow || count > NV_RS_TEST_FAST_NONSTALL_MAX ||
+        gpu_count > NV_RS_TEST_FAST_NONSTALL_MAX_GPUS) {
+        fast_nonstall_overflow = true;
+        fast_nonstall_count = 0;
+        fast_nonstall_gpu_count = 0;
+    } else {
+        fast_nonstall_overflow = false;
+        for (u32 i = 0; i < n_ent; i++)
+            fast_nonstall_entries[i] = entries[i];
+        for (u32 i = 0; i < n_gpu; i++)
+            fast_nonstall_gpus[i] = gpus[i];
+        fast_nonstall_count = n_ent;
+        fast_nonstall_gpu_count = n_gpu;
+    }
+    fast_nonstall_ready = true;
+    if (pthread_mutex_unlock(&fast_nonstall_lock))
+        abort();
+}
+
+void nv_rs_rmapi_nonstall_fast_invalidate(void)
+{
+    if (pthread_mutex_lock(&fast_nonstall_lock))
+        abort();
+    fast_nonstall_ready = false;
+    if (pthread_mutex_unlock(&fast_nonstall_lock))
+        abort();
+}
+
+u32 nv_rs_rmapi_fast_post_nonstall(u32 gpu_id, u32 mask)
+{
+    u32 remaining = 0;
+    u32 fast_mask;
+
+    if (!mask)
+        return 0;
+    if (pthread_mutex_lock(&fast_nonstall_lock))
+        abort();
+    if (!fast_nonstall_ready || fast_nonstall_overflow) {
+        if (pthread_mutex_unlock(&fast_nonstall_lock))
+            abort();
+        return mask;
+    }
+    for (u32 i = 0; i < fast_nonstall_gpu_count; i++) {
+        if (fast_nonstall_gpus[i].gpu_id == gpu_id) {
+            remaining = mask & fast_nonstall_gpus[i].fallback_mask;
+            break;
+        }
+    }
+    fast_mask = mask & ~remaining;
+    if (fast_mask) {
+        for (u32 i = 0; i < fast_nonstall_count; i++) {
+            if (fast_nonstall_entries[i].gpu_id == gpu_id &&
+                (fast_nonstall_entries[i].slot_mask & fast_mask) != 0) {
+                nv_rs_rmapi_file_post(fast_nonstall_entries[i].owner);
+            }
+        }
+    }
+    if (pthread_mutex_unlock(&fast_nonstall_lock))
+        abort();
+    return remaining;
+}
+
+void nv_rs_test_fast_nonstall_reset(void)
+{
+    if (pthread_mutex_lock(&fast_nonstall_lock))
+        abort();
+    fast_nonstall_count = 0;
+    fast_nonstall_gpu_count = 0;
+    fast_nonstall_overflow = false;
+    fast_nonstall_ready = false;
+    fast_nonstall_post_count = 0;
+    if (pthread_mutex_unlock(&fast_nonstall_lock))
+        abort();
+}
+
+void nv_rs_test_fast_nonstall_clear_posts(void)
+{
+    if (pthread_mutex_lock(&fast_nonstall_lock))
+        abort();
+    fast_nonstall_post_count = 0;
+    if (pthread_mutex_unlock(&fast_nonstall_lock))
+        abort();
+}
+
+bool nv_rs_test_fast_nonstall_is_ready(void)
+{
+    bool ready;
+    if (pthread_mutex_lock(&fast_nonstall_lock))
+        abort();
+    ready = fast_nonstall_ready;
+    if (pthread_mutex_unlock(&fast_nonstall_lock))
+        abort();
+    return ready;
+}
+
+u32 nv_rs_test_fast_nonstall_posted_count(u64 owner)
+{
+    u32 count = 0;
+    if (pthread_mutex_lock(&fast_nonstall_lock))
+        abort();
+    for (u32 i = 0; i < fast_nonstall_post_count; i++) {
+        if (fast_nonstall_posts[i] == owner)
+            count++;
+    }
+    if (pthread_mutex_unlock(&fast_nonstall_lock))
+        abort();
+    return count;
+}
+
+u32 nv_rs_test_fast_nonstall_total_posts(void)
+{
+    u32 total;
+    if (pthread_mutex_lock(&fast_nonstall_lock))
+        abort();
+    total = fast_nonstall_post_count;
+    if (pthread_mutex_unlock(&fast_nonstall_lock))
+        abort();
+    return total;
+}
 bool nv_rs_rmapi_gp104_ce_config(u32, u32 *) { return false; }
 u64 nv_rs_rmapi_os_ctl_fd_owner(int) { return 0; }
 void nv_rs_rmapi_os_sleep_us(u32) {}
@@ -112,7 +276,6 @@ UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close_lost, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_quiesce, void *)
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_os_cpu_clock, u32)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_rusd_schedule, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_map, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_read32, void *, u64, u32 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_bar1_unmap, void *)
@@ -136,6 +299,7 @@ int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
     return 0;
 }
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_abandon_pages, u64)
+UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_acquire_cap, u32, int, u64 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_engine_events_now, void)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_add_context, int, u32, u64, u64, u32)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_alloc_pages, u64, u64, bool, u32, u64 *)
@@ -163,18 +327,25 @@ UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_doorbell, u32, u64, u64, int, u64
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_pascal_userd, u32, u64, u64, int, u64, u32, u64 *, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_register, u32, u64, u64, bool, int, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_video, u32, u64, u64, int, u64 *)
+UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_video_dyn, u32, const struct nv_rs_extent *, size_t, bool, u64, int, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_video_scatter, u32, u64, const struct nv_rs_extent *, size_t, int, u64 *)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_revoke_bar1_cookie, u32, u64)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_dyn_bar1_ready, u32)
+UNEXPECTED_KERNEL_CALL(bool, nv_rs_rmapi_dyn_bar1_is_live, u32)
+UNEXPECTED_KERNEL_CALL(int, nv_rs_rmapi_os_acquire_kms_pages, u64, u64, void **, u32 *, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_page_dma_batch, u32, u64, u64, u64, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_match_offset, u64, u64, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_mem_check_atomic, u32, u64, u64, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_mem_pin_atomic, u32, u64, u64, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_mem_unpin_atomic, u64)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_release_cap, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_release_retained, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_retain_pages, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_unlock_user_pages, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_unmap_pascal_userd, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_user_map, u64, u64, u32, u64 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_retire_pci_dma, void *)
+UNEXPECTED_KERNEL_CALL(int, nv_rs_rmapi_node_trylock, void)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_runtime_request_hshub_update, void *, u32, u32, u32, u32)
 bool nv_rs_runtime_gr_reset_in_flight(void *pci) { (void)pci; return false; }
 UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_free_fault_ring, void *, void *, u64)

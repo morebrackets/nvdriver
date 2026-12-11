@@ -191,6 +191,25 @@ pub enum ControlPlan {
     Copy(usize),
 }
 
+/// Classes whose NVOC `resCanCopy` method is `NV_FALSE` (`g_mig_{config,monitor}_session_nvoc.h`),
+/// so stock `serverCopyResource` (`rs_server.c:1725-1729`) and `RmExportObject`
+/// (`rmobjexportimport.c:499-506`) reject duplication/export with `NV_ERR_INVALID_ARGUMENT`.
+pub(crate) const fn is_non_copyable_class(class: u32) -> bool {
+    matches!(class, 0xc639 | 0xc640)
+}
+
+/// Validated destination/source authorization and `resCanCopy` state produced by
+/// [`Server::validate_dup`] for [`Server::commit_dup`].
+#[derive(Clone, Copy)]
+pub(crate) struct ValidatedDup {
+    dst_client_slot: usize,
+    dst_client: u32,
+    dst_parent: u32,
+    class: u32,
+    internal_class: u32,
+    high_priority: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Freed {
     pub status: NvStatus,
@@ -746,12 +765,23 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 r.shared_all || (r.shared_pid != 0 && caller.pid != 0 && r.shared_pid == caller.pid)
             })
     }
+    /// Returns `true` when `(client, handle)` resolves to a live resource whose class has
+    /// `resCanCopy == NV_FALSE` (`0xc639`/`0xc640`).
+    pub(crate) fn is_non_copyable_resource(&self, client: u32, handle: u32) -> bool {
+        self.resource_slot(client, handle)
+            .and_then(|slot| self.resources[slot])
+            .is_some_and(|r| is_non_copyable_class(r.class))
+    }
     /// `may_share_from` for `(src_client, src_handle)`, using the object's share flags when
-    /// this table holds it.
+    /// this table holds it. Declines non-copyable host-side classes (`0xc639`/`0xc640`) so
+    /// GSP forwarding falls through to `ControlNode::dup_object` / `validate_dup`.
     pub fn may_dup_from(&self, caller: &Caller, src_client: u32, src_handle: u32) -> bool {
         let src = self
             .resource_slot(src_client, src_handle)
             .and_then(|slot| self.resources[slot]);
+        if src.is_some_and(|r| is_non_copyable_class(r.class)) {
+            return false;
+        }
         self.may_share_from(caller, src_client, src.as_ref())
     }
     /// Parent and class of a live object; the client's root object has parent 0.
@@ -797,6 +827,101 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         self.share_check(caller, client, handle).map(|_| ())
     }
 
+    /// Validates destination ownership, source lookup, destination parent, `resCanCopy`, and
+    /// source share policy without mutating server state, matching stock `serverCopyResource`
+    /// (`rs_server.c:1701-1729`) and `clientCopyResource` (`rs_client.c:542-552`) status order.
+    /// `dst_parent_in_classes` lets the host preflight recognize a live GSP-forwarded parent
+    /// recorded only in `GpuClasses` so non-copyable SMC sources return `INVALID_ARGUMENT`
+    /// rather than `INVALID_OBJECT_PARENT`.
+    pub(crate) fn validate_dup(
+        &self,
+        caller: &Caller,
+        dst_client: u32,
+        dst_parent: u32,
+        dst_parent_in_classes: bool,
+        src_client: u32,
+        src_handle: u32,
+    ) -> Result<ValidatedDup, NvStatus> {
+        let Some(dst_client_slot) = self.client_slot(dst_client) else {
+            return Err(status::INVALID_CLIENT);
+        };
+        if !self.slot_owned_by(dst_client_slot, caller.owner) {
+            return Err(status::INVALID_CLIENT);
+        }
+        let Some(src_slot) = self.resource_slot(src_client, src_handle) else {
+            return Err(status::OBJECT_NOT_FOUND);
+        };
+        let Some(src) = self.resources[src_slot] else {
+            return Err(status::OBJECT_NOT_FOUND);
+        };
+        let parent_in_server = self.object_exists(dst_client, dst_parent);
+        if !parent_in_server && !dst_parent_in_classes {
+            return Err(status::INVALID_OBJECT_PARENT);
+        }
+        // `MIGConfigSession` (`0xc639`) and `MIGMonitorSession` (`0xc640`) inherit
+        // `resCanCopy_IMPL == NV_FALSE` (`g_mig_{config,monitor}_session_nvoc.h:116-117`);
+        // stock `serverCopyResource` returns `NV_ERR_INVALID_ARGUMENT` (`rs_server.c:1725-1729`)
+        // before `clientCopyResource` runs `rsAccessCheckRights` (`rs_client.c:551`).
+        if is_non_copyable_class(src.class) {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        if !parent_in_server {
+            return Err(status::INVALID_OBJECT_PARENT);
+        }
+        if !self.may_share_from(caller, src_client, Some(&src)) {
+            return Err(status::INSUFFICIENT_PERMISSIONS);
+        }
+        Ok(ValidatedDup {
+            dst_client_slot,
+            dst_client,
+            dst_parent,
+            class: src.class,
+            internal_class: src.internal_class,
+            high_priority: src.high_priority,
+        })
+    }
+
+    /// Commits a [`ValidatedDup`] by validating/generating `*dst_handle` and inserting the
+    /// duplicated resource record.
+    pub(crate) fn commit_dup(
+        &mut self,
+        validated: ValidatedDup,
+        dst_handle: &mut u32,
+    ) -> Result<ObjectRef, NvStatus> {
+        let handle = if *dst_handle == 0 {
+            self.generate_resource_handle(validated.dst_client_slot)?
+        } else {
+            if *dst_handle == validated.dst_client
+                || (RESTRICTED_FIRST..=RESTRICTED_LAST).contains(dst_handle)
+            {
+                return Err(status::INVALID_OBJECT_HANDLE);
+            }
+            if self.object_exists(validated.dst_client, *dst_handle) {
+                return Err(status::INSERT_DUPLICATE_NAME);
+            }
+            *dst_handle
+        };
+        *dst_handle = handle;
+        let Some(slot) = self.resources.alloc_slot() else {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        };
+        let dup = Resource {
+            instance_id: 0,
+            client: validated.dst_client,
+            handle,
+            parent: validated.dst_parent,
+            class: validated.class,
+            internal_class: validated.internal_class,
+            high_priority: validated.high_priority,
+            invalidated: false,
+            shared_all: false,
+            shared_pid: 0,
+            child_count: 0,
+        };
+        self.insert_resource_at(slot, dup);
+        Ok(dup.object())
+    }
+
     /// `serverDupResource` (`NV_ESC_RM_DUP_OBJECT`): duplicates `(src_client, src_handle)`
     /// into `(dst_client, dst_parent, *dst_handle)`.
     pub fn dup_resource(
@@ -808,51 +933,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         src_client: u32,
         src_handle: u32,
     ) -> Result<ObjectRef, NvStatus> {
-        let Some(dst_client_slot) = self.client_slot(dst_client) else {
-            return Err(status::INVALID_CLIENT);
-        };
-        if !self.slot_owned_by(dst_client_slot, caller.owner) {
-            return Err(status::INVALID_CLIENT);
-        }
-        if !self.object_exists(dst_client, dst_parent) {
-            return Err(status::INVALID_OBJECT_PARENT);
-        }
-        let src_slot = self.share_check(caller, src_client, src_handle)?;
-        let Some(src) = self.resources[src_slot] else {
-            return Err(status::OBJECT_NOT_FOUND);
-        };
-        let handle = if *dst_handle == 0 {
-            self.generate_resource_handle(dst_client_slot)?
-        } else {
-            if *dst_handle == dst_client
-                || (RESTRICTED_FIRST..=RESTRICTED_LAST).contains(dst_handle)
-            {
-                return Err(status::INVALID_OBJECT_HANDLE);
-            }
-            if self.object_exists(dst_client, *dst_handle) {
-                return Err(status::INSERT_DUPLICATE_NAME);
-            }
-            *dst_handle
-        };
-        *dst_handle = handle;
-        let Some(slot) = self.resources.alloc_slot() else {
-            return Err(status::INSUFFICIENT_RESOURCES);
-        };
-        let dup = Resource {
-            instance_id: 0,
-            client: dst_client,
-            handle,
-            parent: dst_parent,
-            class: src.class,
-            internal_class: src.internal_class,
-            high_priority: src.high_priority,
-            invalidated: false,
-            shared_all: false,
-            shared_pid: 0,
-            child_count: 0,
-        };
-        self.insert_resource_at(slot, dup);
-        Ok(dup.object())
+        let validated = self.validate_dup(
+            caller, dst_client, dst_parent, false, src_client, src_handle,
+        )?;
+        self.commit_dup(validated, dst_handle)
     }
 
     /// Allocates an internal duplicated resource handle (e.g. `semsurfCtrlCmdRefMemory_IMPL`

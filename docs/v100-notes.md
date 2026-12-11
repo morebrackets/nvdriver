@@ -78,3 +78,9 @@ options nvidia_rs pci_target=* runtime_engines=1 v100_hbm_ndiv=82
 - **Remaining non-compute items on `GV100`:**
   - Full **Vulkan / OpenGL 3D** and **desktop Wayland/KMS display scanout** on display-equipped `GV100` cards (Quadro GV100 / TITAN V, [#994](https://github.com/nvdriver/nvdriver/issues/994)) remain pending; headless compute, CUDA, NVLink, and NVENC/NVDEC are unaffected.
   - **TITAN V (`10de:1d81`)** physical silicon validation remains pending.
+
+---
+
+## Accepted Fail-Closed Boundaries
+
+- **Dynamic BAR1 NVKMS/GEM lease retention across runtime teardown (PR [#1272](https://github.com/nvdriver/nvdriver/pull/1272)):** On 256 MiB BAR1 `GV100` SKUs (`10de:1dba` Quadro GV100, `10de:1d81` TITAN V), GPU-wide dynamic BAR1 revocation during runtime park/teardown (`kms_revoke_dyn_bar1` / `deactivate_runtime`) immediately disables CPU PTE faults and zaps all userspace VMAs and PRIME fence mappings, while any still-referenced GEM/NVKMS buffer retains its `bar1_cookie` lease until final buffer destruction. Rather than clearing BAR1 page tables or recycling VA space underneath an outstanding owner, `LiveEngine::restore_dynamic_bar1` fails closed (`NV_ERR_IN_USE`), keeping the engine slot, BAR1 VA spans, and underlying VRAM extents pinned in retained recovery (blocking GPU re-activation with `-EBUSY`) until every surviving GEM/NVKMS buffer frees its cookie and the subsequent `retry_retained_recovery` pass completes hardware PTE re-sparsification and BAR1 TLB invalidation. Globally unique monotonic 32-bit allocator generations encoded in cookie bits `[63:32]` prevent stale cookies from hot-removed devices from colliding with successor activations. Derivation evidence: [`reports/gv100-dynamic-bar1-rea/`](../reports/gv100-dynamic-bar1-rea/README.md).

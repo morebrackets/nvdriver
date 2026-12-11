@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "cuda_ptx_target.h"
 
 typedef int CUresult;
 typedef int CUdevice;
@@ -311,23 +312,13 @@ static void *must_calloc(size_t nmemb, size_t size) {
     return p;
 }
 
-/* The inline PTX in this file is written for sm_70. Volta and newer load it unchanged.
- * Pre-Volta GPUs (Maxwell sm_5x, Pascal sm_6x) reject a .target above their own arch
- * (cuModuleLoadData -> CUDA_ERROR_INVALID_PTX), so for them the .target line is lowered to
- * the device's own sm_XY. Nothing else in the PTX changes; the kernels only use instructions
- * that sm_50+ supports. Section 1o (WMMA) is the exception and is skipped below sm_70. */
+/* The inline PTX in this file is written for sm_70 and retargeted for older GPUs (see
+ * cuda_ptx_target.h). Section 1o (WMMA) is the exception and is skipped below sm_70. */
 static char *ptx_for_device(const char *ptx, int cc_major, int cc_minor) {
     size_t n = strlen(ptx);
     char *out = must_malloc(n + 1);
     memcpy(out, ptx, n + 1);
-    if (cc_major >= 7 || cc_major < 1 || cc_major > 9 || cc_minor < 0 || cc_minor > 9)
-        return out;
-    static const char tgt[] = ".target sm_70\n";
-    char *t = strstr(out, tgt);
-    if (t) {
-        t[sizeof(".target sm_") - 1] = (char)('0' + cc_major);
-        t[sizeof(".target sm_")] = (char)('0' + cc_minor);
-    }
+    ptx_retarget(out, cc_major, cc_minor);
     return out;
 }
 

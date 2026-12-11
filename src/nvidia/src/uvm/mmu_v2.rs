@@ -222,6 +222,19 @@ pub const fn make_sked_reflected_pte() -> u64 {
     PTE_VALID_TRUE | (PTE_KIND_SMSKED_MESSAGE << 56)
 }
 
+/// The 4 KiB PTE of page `page` (0..512) of the 2 MiB window that the 2 MiB PTE `pte_2m` maps: the same
+/// aperture, volatile, read-only, atomic, privilege, peer and kind bits, the address advanced by `page` pages.
+/// Stock builds 2 MiB and 4 KiB PTEs with the same `tree->hal->make_pte` (580.178.04 uvm_va_block.c:6576 in
+/// `block_gpu_pte_write_2m`, :6208 in `block_gpu_pte_write_4k`), `make_pte_pascal` (uvm_pascal_mmu.c:244-311),
+/// whose address field holds `phys >> 12` from bit 8 for every aperture (`ADDRESS_SYS` 53:8, `ADDRESS_VID` 32:8).
+/// A 2 MiB-aligned address leaves bits 16:8 zero, so OR-ing the page index in equals `make_pte` of
+/// `phys + page * 4 KiB`: the PTE a split writes for a page it leaves unchanged
+/// (`block_gpu_pte_big_split_write_4k`, uvm_va_block.c:6238).
+#[inline]
+pub const fn split_2m_pte(pte_2m: u64, page: usize) -> u64 {
+    pte_2m | ((page as u64 & 0x1ff) << 8)
+}
+
 /// Exact `make_sparse_pte_pascal`: `VALID_FALSE | VOL_TRUE`.
 #[inline]
 pub const fn make_sparse_pte() -> u64 {

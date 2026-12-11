@@ -282,17 +282,35 @@ impl<T, H: Heap> KernelVec<T, H> {
             unsafe { ptr::drop_in_place(removed) };
         }
     }
+
+    /// Pops and returns the last element using byte-wise volatile reads (no `memcpy` libcall).
+    #[inline(never)]
+    pub fn pop_owned(&mut self) -> Option<T> {
+        if self.len == 0 {
+            return None;
+        }
+        let idx = self.len - 1;
+        let elem_size = mem::size_of::<T>();
+        let mut out = MaybeUninit::<T>::uninit();
+        let src = unsafe { self.ptr.add(idx) }.cast::<MaybeUninit<u8>>();
+        let dst = out.as_mut_ptr().cast::<MaybeUninit<u8>>();
+        for i in 0..elem_size {
+            // SAFETY: `idx < self.len <= self.cap`; copying `elem_size` bytes into disjoint local.
+            unsafe {
+                ptr::write_volatile(dst.add(i), ptr::read_volatile(src.add(i)));
+            }
+        }
+        self.len = idx;
+        // SAFETY: all `elem_size` bytes of the initialized element at `idx` were copied.
+        Some(unsafe { out.assume_init() })
+    }
 }
 
 impl<T: Copy, H: Heap> KernelVec<T, H> {
     /// Pops and returns the last element, if non-empty.
     #[inline]
     pub fn pop(&mut self) -> Option<T> {
-        if self.len == 0 {
-            return None;
-        }
-        self.len -= 1;
-        Some(unsafe { ptr::read_volatile(self.ptr.add(self.len)) })
+        self.pop_owned()
     }
 
     /// Retains only elements satisfying `keep`, preserving order in-place without

@@ -1060,6 +1060,60 @@ pub unsafe extern "C" fn nv_rs_modeset_vram_bar1_info(
     }
 }
 
+/// Reserves a revocable contiguous dynamic BAR1 window for `[vram_offset, vram_offset + size)`.
+///
+/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_bar1_map(
+    gpu_id: u32,
+    vram_offset: u64,
+    size: u64,
+    out_bar1_phys: *mut u64,
+    out_cookie: *mut u64,
+) -> i32 {
+    unsafe {
+        if out_bar1_phys.is_null() || out_cookie.is_null() {
+            return -22;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            let _guard = LockGuard::acquire();
+            let _node_guard = RmapiNodeLockGuard::acquire();
+            crate::rmapi_node::modeset_bar1_map(
+                gpu_id,
+                vram_offset,
+                size,
+                &mut *out_bar1_phys,
+                &mut *out_cookie,
+            )
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = (gpu_id, vram_offset, size);
+            *out_bar1_phys = 0;
+            *out_cookie = 0;
+            -95
+        }
+    }
+}
+
+/// Releases a revocable dynamic BAR1 mapping previously returned by [`nv_rs_modeset_bar1_map`].
+///
+/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_bar1_unmap(gpu_id: u32, cookie: u64) {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        let _guard = LockGuard::acquire();
+        let _node_guard = RmapiNodeLockGuard::acquire();
+        crate::rmapi_node::modeset_bar1_unmap(gpu_id, cookie);
+    }
+    #[cfg(nv_rs_edu_guest)]
+    let _ = (gpu_id, cookie);
+}
+
 /// Queries backing VRAM/BAR1/pte_kind metadata for an RM memory handle owned by `h_client`
 /// (e.g. imported via `0x00003d06` or allocated via `0x0040`) so `nvidia_rs_modeset.ko` can
 /// bind host-side `NV01_CONTEXT_DMA` descriptors on Ada/Ampere display channels.
@@ -1086,6 +1140,53 @@ pub unsafe extern "C" fn nv_rs_modeset_query_rm_mem(
         {
             let _ = (h_client, h_memory);
             *out = NvRsModesetVramAlloc::default();
+            -19
+        }
+    }
+}
+
+/// Acquires retained CPU `struct page **` backing for a page-backed RM sysmem/user-pages
+/// handle (`Backing::System` or `Backing::UserPages`) imported via `0x00003d06`.
+///
+/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock` -> `nv_rs_rmapi_alloc_lock`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_acquire_rm_sysmem_pages(
+    h_client: u32,
+    h_memory: u32,
+    out_pages: *mut *mut core::ffi::c_void,
+    out_page_count: *mut u32,
+    out_size: *mut u64,
+    out_pin_token: *mut u64,
+) -> i32 {
+    unsafe {
+        if out_pages.is_null()
+            || out_page_count.is_null()
+            || out_size.is_null()
+            || out_pin_token.is_null()
+        {
+            return -22;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            let _guard = LockGuard::acquire();
+            let _node_guard = RmapiNodeLockGuard::acquire();
+            crate::rmapi_node::acquire_modeset_rm_sysmem_pages(
+                h_client,
+                h_memory,
+                out_pages,
+                out_page_count,
+                out_size,
+                out_pin_token,
+            )
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = (h_client, h_memory);
+            *out_pages = ptr::null_mut();
+            *out_page_count = 0;
+            *out_size = 0;
+            *out_pin_token = 0;
             -19
         }
     }

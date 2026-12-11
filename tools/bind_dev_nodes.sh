@@ -217,6 +217,13 @@ case "$MODE" in
             mkdir -p -m 755 /dev/nvidia-caps
             for minor in 1 2 4323; do
                 cap_node="/dev/nvidia-caps/nvidia-cap${minor}"
+                # Match stock os.c (OS_RUGO for mig/monitor, OS_RUSR for mig/config and
+                # fabric-imex-mgmt) and kernel-open/nvidia/rmapi_node.c nv_rs_proc_cap_show.
+                if [ "$minor" -eq 2 ]; then
+                    cap_mode=444
+                else
+                    cap_mode=400
+                fi
                 if [ -L "$cap_node" ] || { [ -e "$cap_node" ] && [ ! -c "$cap_node" ]; }; then
                     rm -f "$cap_node"
                 fi
@@ -228,8 +235,9 @@ case "$MODE" in
                     fi
                 fi
                 if [ ! -c "$cap_node" ]; then
-                    mknod -m 444 "$cap_node" c "$caps_major" "$minor"
+                    mknod -m "$cap_mode" "$cap_node" c "$caps_major" "$minor"
                 fi
+                chmod "$cap_mode" "$cap_node"
             done
         fi
         ;;

@@ -87,6 +87,8 @@ void nv_rs_rmapi_set_power_cap_mw(u32 gpu_id, u32 power_cap_mw);
 void nv_rs_rmapi_set_tensor_fp32_rate(u32 gpu_id, u8 rate);
 u32 nv_rs_rmapi_handle_rc_fault(u32 gpu_id, u64 inst_ptr, u64 fault_va, u32 xid_code);
 u64 nv_rs_rmapi_os_ctl_fd_owner(s32 descriptor);
+u32 nv_rs_rmapi_os_acquire_cap(u32 expected_minor, s32 fd, u64 *token_out);
+void nv_rs_rmapi_os_release_cap(u64 token);
 int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id);
 void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id);
 #endif

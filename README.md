@@ -407,6 +407,17 @@ only about 1.6× over 64 MiB. Contiguous reads and compute are unchanged. A stoc
 an unmatched reference: its sparse-read rates are in the big-page regime. llama.cpp generation is
 about 15% faster in single runs, with identical greedy output. There were no faults in either arm.
 
+### GeForce RTX 4090 (AD102, 24 GB), Linux 7.3.6 (`620.85.02` Parity & Ada `D2b-v5`) — [full report](docs/FIELD-REPORT-rtx-4090-ad102-620-parity.md)
+
+Single card, bare metal (`AMD Ryzen 7 5800X`), on the stacked Wave 13 integration branch (`feat/wave13-full-parity` @ `0f8fbb32`: `master` plus the open Wave 13, Ada Display, and Stage 3/4 PRs listed in the report, not bare `master` alone), paired against True Locked-Stock `620.85.02` (`ss0=0x0`, symmetric
+thermal equalization `<= 38.5 °C`). Across 61 benchmarks (PyTorch/cuBLAS/cuDNN, CUDA bandwidth/launch/API/UVM,
+Vulkan 1.4, and NVENC/NVDEC), `nvidia_rs` Wave 13 R9 matches or beats Stock on **`49/61` (`80.3%`)** and lands
+within `>= 98%` on **`54/61`**, cutting aggregate kernel time across four `ioctl_time.so` profiles by **`-754.904 ms`
+(`-23.3%`)** with `0` Xids. Standalone `nvidia_rs_modeset.ko` + `nvidia_rs_drm.ko` (`D2b-v5`) restores a dual-head
+Wayland desktop (`2560x1440@144Hz` + `3840x2160@239.99Hz` `2Heads1OR` DP 1.4a DSC, `10bpc` HDR10, dynamic VRR) with
+zero flip failures. Still open: pageable H2D/D2H throughput (`11.66`/`7.17` vs `14.05`/`8.69 GB/s`) due to `attr 88`
+(Linux HMM/SVM gap).
+
 ---
 
 ## Documentation

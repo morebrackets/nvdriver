@@ -310,28 +310,6 @@ pub fn effective_vram_limit_mb_for_bdf(
     }
 }
 
-/// Kernel-side video memory at the top of a GSP-RM client heap (GR context buffers, page tables, channel blocks):
-/// a share of the heap, 128 to 512 MiB, 2 MiB aligned.
-/// GA100: a 210th, 192 MiB on the 40 GB card, so CUDA `total_mem` is 65 MiB below stock (stock keeps heap - 128.375 MiB;
-/// stock 580.178.04 total_mem is 42404806656). Measured peak use on the 40 GB card: 30.75 MiB with one context, 41.3
-/// MiB with 8 concurrent contexts, 89.6 MiB with 32 concurrent inits (9 to 14 up, the rest failed at channel alloc).
-/// INFERRED from these: about 25 MiB fixed plus about 2 MiB per context, so 192 MiB holds about 80 contexts, about
-/// the most the stock VRAM holds (about 460 MiB each); 128 MiB would match stock but stop at about 50. Proven on the
-/// 40 GB card only; an 80 GB card gets about 390 MiB (it had 512). A full area fails the channel or context alloc
-/// with NO_MEMORY.
-/// Other chips: a 32nd (an 8 GiB Turing card measured 11 MiB with llama.cpp).
-pub const fn kernel_side_bytes(heap: u64, ga100: bool) -> u64 {
-    let b = heap / if ga100 { 210 } else { 32 };
-    let b = if b < (128 << 20) {
-        128 << 20
-    } else if b > (512 << 20) {
-        512 << 20
-    } else {
-        b
-    };
-    b & !0x1f_ffff
-}
-
 /// Clamps a GSP-RM client heap end address `[heap_base, natural_last]` downward to an
 /// absolute VRAM ceiling of `limit_mb` MiB (`limit_bytes - 1`) while leaving WPR2 / FRTS /
 /// internal top-of-VRAM allocations intact (`#174`: single source of truth for `client_last`,
@@ -1567,32 +1545,5 @@ mod tests {
         // The inverted fuse word is zero-extended from 32 bits, as in `_nv030402rm`.
         assert_eq!(maxwell_fbpa_enable_mask(64, 0), 0xffff_ffff);
         assert_eq!(maxwell_fbpa_enable_mask(65, 0xffff), 0xffff_0000);
-    }
-
-    #[test]
-    fn ga100_kernel_side_video_memory_is_sized_for_the_contexts_vram_holds() {
-        // GA100 40 GB guest log: heap base 0xa100000, limit 0x9f19bffff; stock total_mem 42404806656.
-        let (base, last) = (0xa10_0000u64, 0x9_f19b_ffffu64);
-        let heap = last - base + 1;
-        let k = kernel_side_bytes(heap, true);
-        assert_eq!(k, 192 << 20);
-        let total = ((last + 1) & !0x1f_ffff) - k - base;
-        // 65.375 MiB below stock 42404806656 (was 385.375 MiB with the 512 MiB cap)
-        assert_eq!(total, 42_336_256_000);
-        assert_eq!(42_404_806_656 - total, 0x416_0000);
-        // other chips keep a 32nd of the heap, 128 to 512 MiB
-        assert_eq!(kernel_side_bytes(heap, false), 512 << 20);
-        assert_eq!(kernel_side_bytes(8 << 30, false), 256 << 20);
-        assert_eq!(kernel_side_bytes(2 << 30, false), 128 << 20);
-        // GA100 scales with the heap (a 210th, 128 to 512 MiB): an 80 GB card keeps about twice the 40 GB area
-        assert_eq!(kernel_side_bytes(80 << 30, true), 390 << 20);
-        assert_eq!(kernel_side_bytes(8 << 30, true), 128 << 20);
-        let glue = include_str!("../../kernel/ga10x_mem.rs");
-        assert!(glue.contains("nv_rs_core::mmu::vram::kernel_side_bytes(heap, ga100)"));
-        let gpu = include_str!("../../kernel/ga10x.rs");
-        assert!(gpu.contains("self.mem.init(self.pci, info, pci.bar[1], pci.bar_len[1], ga100)?;"));
-        assert!(gpu.contains(
-            "p.family == nv_rs_core::gpu::chip_arch::ArchFamily::Ampere && p.boot42_impl == 0"
-        ));
     }
 }

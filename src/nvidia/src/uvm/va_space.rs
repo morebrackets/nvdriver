@@ -300,12 +300,13 @@ pub trait Backend {
         attributes: &MappingAttributes,
     ) -> Result<NvStatus, Unavailable>;
     /// `uvm_ext_gpu_map_destroy` and the deferred `FreeDupedHandle`.
+    /// Returns a non-OK status when PTE removal ran but its TLB invalidate was not confirmed.
     fn unmap_external(
         &mut self,
         gpu_va_space: u64,
         base: u64,
         length: u64,
-    ) -> Result<(), Unavailable>;
+    ) -> Result<NvStatus, Unavailable>;
     /// `nvUvmInterfaceRetainChannel`.
     fn retain_channel(
         &mut self,
@@ -428,6 +429,31 @@ pub trait Backend {
         base: u64,
         length: u64,
     ) -> Result<(), Unavailable>;
+    /// Whether the latest `map_external` failure on `gpu_va_space` left a rollback TLB
+    /// invalidate unconfirmed (meaning the GPU could still hold a cached translation).
+    fn external_map_rollback_pending(&self, _gpu_va_space: u64) -> bool {
+        false
+    }
+    /// Prevents further GPU access to `gpu_va_space` after an unconfirmed rollback TLB
+    /// invalidate (for example by unbinding its page directory when no unstopped channels
+    /// remain). Returns [`QuarantineOutcome::UnconfirmedUnset`] if UNSET was attempted
+    /// and not confirmed.
+    fn quarantine_uninvalidated_va_space(
+        &mut self,
+        _gpu_va_space: u64,
+        _unbind_pdb: bool,
+    ) -> Result<QuarantineOutcome, Unavailable> {
+        Ok(QuarantineOutcome::Confirmed)
+    }
+}
+
+/// Outcome of [`Backend::quarantine_uninvalidated_va_space`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QuarantineOutcome {
+    /// Either unstopped channels kept the directory in place or UNSET was confirmed.
+    Confirmed,
+    /// Channels were stopped and UNSET was attempted, but RM/GSP-RM did not confirm UNSET.
+    UnconfirmedUnset,
 }
 
 /// `uvm_read_duplication_policy_t` (`uvm_va_policy.h:36-42`).
@@ -764,8 +790,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     }
 
     /// Unmaps through `token` (none: forget only) and drops `gpu`'s mappings inside
-    /// `[base, end]`, in address order. On a backend error the entries already unmapped are
-    /// dropped too, so the table stays sorted.
+    /// `[base, end]`, in address order. Returns the first non-OK unmap status when any
+    /// mapping's TLB invalidate could not be confirmed, after clearing remaining entries.
     fn unmap_maps_within(
         &mut self,
         backend: &mut impl Backend,
@@ -773,21 +799,26 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         token: Option<u64>,
         base: u64,
         end: u64,
-    ) -> Result<(), Unavailable> {
+    ) -> Result<NvStatus, Unavailable> {
         let (first, last) = self.maps_within(gpu, base, end);
+        let mut unconfirmed = status::OK;
         if let Some(token) = token {
             for index in first..last {
                 let map = self.maps[index];
-                if let Err(error) =
-                    backend.unmap_external(token, map.start, map.end - map.start + 1)
-                {
-                    self.remove_maps(first, index);
-                    return Err(error);
+                let st = match backend.unmap_external(token, map.start, map.end - map.start + 1) {
+                    Ok(st) => st,
+                    Err(error) => {
+                        self.remove_maps(first, index);
+                        return Err(error);
+                    }
+                };
+                if st != status::OK && unconfirmed == status::OK {
+                    unconfirmed = st;
                 }
             }
         }
         self.remove_maps(first, last);
-        Ok(())
+        Ok(unconfirmed)
     }
 
     pub const fn new(flags: u64) -> Self {
@@ -1369,18 +1400,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         backend.semaphore_pool_map_user(range.start, token, protection, owner == Some(gpu.id))
     }
 
-    /// `gpu_va_space_stop_all_channels` and `remove_gpu_va_space` with its deferred frees.
-    /// When a channel of the GPU VA space was not confirmed stopped, now or before
-    /// (`unstopped_gpus`), the bookkeeping goes the same way but nothing is unmapped,
-    /// released or destroyed: the GPU VA space is kept whole (`Backend::keep_gpu_va_space`).
-    fn remove_gpu_va_space(
+    fn stop_gpu_channels(
         &mut self,
         backend: &mut impl Backend,
         gpu: u8,
-    ) -> Result<(), Unavailable> {
-        let Some(token) = self.gpu_va_space(gpu) else {
-            return Ok(());
-        };
+    ) -> Result<bool, Unavailable> {
         for index in 0..C {
             let Some(channel) = self.channels[index]
                 .as_ref()
@@ -1394,7 +1418,40 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 self.hold_unstopped(backend, gpu)?;
             }
         }
-        let keep = self.unstopped_gpus >> gpu & 1 != 0;
+        Ok(self.unstopped_gpus >> gpu & 1 != 0)
+    }
+
+    fn quarantine_gpu_va_space(
+        &mut self,
+        backend: &mut impl Backend,
+        gpu: u8,
+        token: Option<u64>,
+    ) -> Result<(), Unavailable> {
+        let Some(token) = token else {
+            return Ok(());
+        };
+        let unstopped = self.stop_gpu_channels(backend, gpu)?;
+        if backend.quarantine_uninvalidated_va_space(token, !unstopped)?
+            == QuarantineOutcome::UnconfirmedUnset
+        {
+            backend.hold_gpu_va_space(token)?;
+        }
+        Ok(())
+    }
+
+    /// `gpu_va_space_stop_all_channels` and `remove_gpu_va_space` with its deferred frees.
+    /// When a channel of the GPU VA space was not confirmed stopped, now or before
+    /// (`unstopped_gpus`), the bookkeeping goes the same way but nothing is unmapped,
+    /// released or destroyed: the GPU VA space is kept whole (`Backend::keep_gpu_va_space`).
+    fn remove_gpu_va_space(
+        &mut self,
+        backend: &mut impl Backend,
+        gpu: u8,
+    ) -> Result<(), Unavailable> {
+        let Some(token) = self.gpu_va_space(gpu) else {
+            return Ok(());
+        };
+        let keep = self.stop_gpu_channels(backend, gpu)?;
         for index in 0..C {
             if self.channels[index]
                 .as_ref()
@@ -1403,7 +1460,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 self.detach_channel(backend, index, keep)?;
             }
         }
-        self.unmap_maps_within(backend, gpu, (!keep).then_some(token), 0, u64::MAX)?;
+        let _ = self.unmap_maps_within(backend, gpu, (!keep).then_some(token), 0, u64::MAX)?;
         for range in self.ranges[..self.range_count].iter_mut().flatten() {
             let length = range.end - range.start + 1;
             match &mut range.kind {
@@ -1528,6 +1585,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
             result = backend.map_external(token, &memory, base, length, offset, &attributes)?;
             if result != status::OK {
+                if backend.external_map_rollback_pending(token) {
+                    self.quarantine_gpu_va_space(backend, gpu.id, Some(token))?;
+                }
                 break;
             }
             // `[base, end]` of this GPU is free now, so this keeps the order.
@@ -1550,7 +1610,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             for gpu in 0..MAX_GPUS as u8 {
                 if mapped >> gpu & 1 != 0 {
                     let token = self.gpu_va_space(gpu);
-                    self.unmap_maps_within(backend, gpu, token, base, end)?;
+                    if self.unmap_maps_within(backend, gpu, token, base, end)? != status::OK {
+                        self.quarantine_gpu_va_space(backend, gpu, token)?;
+                    }
                 }
             }
         }
@@ -1598,7 +1660,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             RangeKind::External => {
                 for gpu in 0..MAX_GPUS as u8 {
                     let token = self.gpu_va_space(gpu);
-                    self.unmap_maps_within(backend, gpu, token, range.start, range.end)?;
+                    if self.unmap_maps_within(backend, gpu, token, range.start, range.end)?
+                        != status::OK
+                    {
+                        self.quarantine_gpu_va_space(backend, gpu, token)?;
+                    }
                 }
             }
             // The user mapping must be gone before the pool can be freed.
@@ -1669,7 +1735,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             if self.map_count == R {
                 return Ok(status::NO_MEMORY);
             }
-            backend.unmap_external(token, base, end - base + 1)?;
+            let st = backend.unmap_external(token, base, end - base + 1)?;
             self.maps[first].end = base - 1;
             self.insert_map(
                 first + 1,
@@ -1680,22 +1746,35 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     ..head
                 },
             );
-            return Ok(status::OK);
+            if st != status::OK {
+                self.quarantine_gpu_va_space(backend, gpu_id, Some(token))?;
+            }
+            return Ok(st);
         }
         let mut whole = first;
+        let mut unconfirmed = status::OK;
         if head.start < base {
             // Trim right tail: keep [head.start, base - 1].
-            backend.unmap_external(token, base, head.end - base + 1)?;
+            let st = backend.unmap_external(token, base, head.end - base + 1)?;
+            if st != status::OK && unconfirmed == status::OK {
+                unconfirmed = st;
+            }
             self.maps[first].end = base - 1;
             whole += 1;
         }
         // Mappings fully covered by [base, end], then a tail that runs past `end`.
         let tail = self.maps[last - 1];
         let trim_tail = tail.end > end && last > whole;
-        self.unmap_maps_within(backend, gpu_id, Some(token), base, end)?;
+        let st = self.unmap_maps_within(backend, gpu_id, Some(token), base, end)?;
+        if st != status::OK && unconfirmed == status::OK {
+            unconfirmed = st;
+        }
         if trim_tail {
             // Trim left head: keep [end + 1, tail.end]. The removal moved it to `whole`.
-            backend.unmap_external(token, tail.start, end - tail.start + 1)?;
+            let st = backend.unmap_external(token, tail.start, end - tail.start + 1)?;
+            if st != status::OK && unconfirmed == status::OK {
+                unconfirmed = st;
+            }
             self.maps[whole] = ExternalMap {
                 start: end + 1,
                 end: tail.end,
@@ -1703,7 +1782,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 ..tail
             };
         }
-        Ok(status::OK)
+        if unconfirmed != status::OK {
+            self.quarantine_gpu_va_space(backend, gpu_id, Some(token))?;
+        }
+        Ok(unconfirmed)
     }
 
     /// `uvm_api_unmap_external` -> `uvm_unmap_external`.

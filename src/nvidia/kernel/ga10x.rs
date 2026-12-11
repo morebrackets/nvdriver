@@ -1493,9 +1493,12 @@ impl Ga10xGpu {
 
     /// `NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO` (0x20800a32): `engineContextBuffersInfo[8][0x1a]`
     /// of { size, alignment }; GR0's kept. Also queries `0x20800a2a` (`max_subctx` at `+0x164`) and
-    /// `0x20800a48` (`bPerSubctxHeaderSupported`) as in `kgraphicsLoadStaticInfo_KERNEL`. Then the global buffers.
+    /// `0x20800a48` (`bPerSubctxHeaderSupported`) as in `kgraphicsLoadStaticInfo_KERNEL`.
+    ///
+    /// Runs before `Ga10xMem::init` over GSP-RM's sysmem message queue using `info.client` /
+    /// `info.subdevice` so the internal VRAM pool can be sized from exact GR0 buffer footprints.
     #[inline(never)]
-    fn gr_buffer_info(&mut self) -> Result<(), i32> {
+    fn query_gr_buffer_info(&mut self, info: &fw::StaticInfo) -> Result<(), i32> {
         use nv_rs_core::gpu::gsp_gmc::rm_layout;
         // NV2080_CTRL_INTERNAL_STATIC_KGR_GET_INFO_PARAMS: 0xe80 bytes on 580, 4032 on 615 (infoList 58 -> 63)
         let info_len = if self.gmc() {
@@ -1504,27 +1507,52 @@ impl Ga10xGpu {
             0xe80
         };
         let mut p = crate::ga10x_mem::params(info_len)?;
-        self.internal_control(0x2080_0a32, &mut p.get()[..0x680])?;
-        {
-            let b = p.get();
-            for i in 0..GR_ENGINE_IDS {
-                self.gr_size[i] = fw::rd32(b, 8 * i).unwrap_or(0);
-                self.gr_align[i] = fw::rd32(b, 8 * i + 4).unwrap_or(0);
+        let (c, s) = (info.client, info.subdevice);
+        // Require copied-back output (`(0, true)`) before sizing the internal VRAM pool from
+        // `0x2080_0a32`: a header-only status-0 reply (`(0, false)`) leaves the buffer zeroed
+        // and would otherwise plan a pool with zero GR0 global footprint.
+        match self.rm_control_with_copyback(c, s, 0x2080_0a32, &mut p.get()[..0x680])? {
+            (0, true) => {
+                let b = p.get();
+                for i in 0..GR_ENGINE_IDS {
+                    self.gr_size[i] = fw::rd32(b, 8 * i).unwrap_or(0);
+                    self.gr_align[i] = fw::rd32(b, 8 * i + 4).unwrap_or(0);
+                }
+            }
+            (st, copied_back) => {
+                ga10x_gsp::error(
+                    self.pci,
+                    b"internal control failed (command, status, copied_back)\0",
+                    u64::from(0x2080_0a32u32),
+                    u64::from(st),
+                    u64::from(copied_back),
+                    0,
+                );
+                return Err(EREMOTEIO);
             }
         }
+        // Optional capability queries: read only when GSP-RM copies back a reply payload
+        // (`(0, true)`); on non-zero status or header-only `(0, false)`, keep the safe
+        // defaults (`gr_max_subctx = 0`, `gr_per_subctx_header = false`).
+        self.gr_max_subctx = 0;
         {
             let b = &mut p.get()[..info_len];
             fw::zero(b);
-            let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
-            if self.rm_control(c, s, 0x2080_0a2a, b)? == 0 {
+            if matches!(
+                self.rm_control_with_copyback(c, s, 0x2080_0a2a, b)?,
+                (0, true)
+            ) {
                 self.gr_max_subctx = fw::rd32(b, 0x164).unwrap_or(0);
             }
         }
+        self.gr_per_subctx_header = false;
         {
             let b = &mut p.get()[..8];
             fw::zero(b);
-            let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
-            if self.rm_control(c, s, 0x2080_0a48, b)? == 0 {
+            if matches!(
+                self.rm_control_with_copyback(c, s, 0x2080_0a48, b)?,
+                (0, true)
+            ) {
                 self.gr_per_subctx_header = fw::rd8(b, 0).unwrap_or(0) != 0;
             }
         }
@@ -1537,14 +1565,18 @@ impl Ga10xGpu {
             ctx[2],
             u64::from(self.gr_size[0x17]),
         );
-        const IDS: [usize; 6] = [3, 4, 5, 6, 10, 11];
-        const ENG: [usize; 6] = [0x11, 0x12, 0x13, 0x14, 0x18, 0x18];
-        for i in 0..6 {
-            let sz = fw::align_up(u64::from(self.gr_size[ENG[i]]), 0x1000);
-            self.gr_global_size[IDS[i]] = sz;
+        Ok(())
+    }
+
+    /// Allocates the 6 VRAM-resident GR0 global buffers in descending `(alignment, size)` order so
+    /// large-alignment buffers (such as GB205's 50 MiB Attribute CB) land at `int_floor + 0` with
+    /// zero alignment waste, plus the sysmem FECS event buffer (`kgraphicsAllocGrGlobalCtxBuffers`).
+    #[inline(never)]
+    fn alloc_gr_global_buffers(&mut self) -> Result<(), i32> {
+        for (id, sz, align) in fw::gr_global_alloc_order(&self.gr_size, &self.gr_align) {
+            self.gr_global_size[id] = sz;
             if sz != 0 {
-                let align = u64::from(self.gr_align[ENG[i]]).max(0x1000);
-                self.gr_global_pa[IDS[i]] = self.mem.alloc(sz, align).ok_or(ENOMEM)?;
+                self.gr_global_pa[id] = self.mem.alloc(sz, align).ok_or(ENOMEM)?;
             }
         }
         let fecs = fw::align_up(u64::from(self.gr_size[0x17]), 0x1000);
@@ -1701,10 +1733,23 @@ impl Ga10xGpu {
         let ga100 = self.boot_id().profile().is_some_and(|p| {
             p.family == nv_rs_core::gpu::chip_arch::ArchFamily::Ampere && p.boot42_impl == 0
         });
-        self.mem.init(self.pci, info, pci.bar[1], pci.bar_len[1], ga100)?;
+        self.query_gr_buffer_info(&info)?;
         let arch = self.boot_id().arch_family();
-        self.mem.v3 =
-            arch.map(|f| f.mmu_format()) == Some(nv_rs_core::gpu::chip_arch::MmuFormat::Ver3);
+        let v3 = arch.map(|f| f.mmu_format()) == Some(nv_rs_core::gpu::chip_arch::MmuFormat::Ver3);
+        let (gr_global_bytes, gr_global_max_align) =
+            fw::gr_global_vram_footprint(&self.gr_size, &self.gr_align);
+        let ctx = self.ctx_sizes();
+        let gr_ctx_bytes = fw::align_up(ctx[0], 0x1000)
+            + fw::align_up(ctx[1], 0x1000)
+            + fw::align_up(ctx[2], 0x1000);
+        let pool = crate::ga10x_mem::PoolFootprint {
+            gr_global_bytes,
+            gr_global_max_align,
+            gr_ctx_bytes,
+            has_display: !self.display_fused_off(),
+        };
+        self.mem
+            .init(self.pci, info, pci.bar[1], pci.bar_len[1], v3, &pool)?;
         // GA100 too: after the PCE-LCE update GSP-RM's stubbed mask decides its copy engines, as on stock
         self.mem.ce_class_db = ga100
             || matches!(
@@ -1717,16 +1762,26 @@ impl Ga10xGpu {
         );
         ga10x_gsp::note(
             self.pci,
-            b"heap split: user video memory to, kernel-side from, to, stock CPU-RM heap size (GMCAPI release)\0",
+            b"heap split: user video memory from, to, kernel-side from, to\0",
+            self.mem.client_base,
             self.mem.client_last,
             self.mem.int_floor,
             self.mem.int_top,
-            self.mem.info.pma_total,
         );
+        if self.mem.info.pma_total != 0 {
+            ga10x_gsp::note(
+                self.pci,
+                b"heap split: stock CPU-RM heap size (GMCAPI release)\0",
+                self.mem.info.pma_total,
+                0,
+                0,
+                0,
+            );
+        }
         self.mem
             .bar1_identity(arch == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Turing))?;
         self.sys.open(self.pci)?;
-        self.gr_buffer_info()?;
+        self.alloc_gr_global_buffers()?;
         self.device_info()?;
         // Allocate 64 KiB Display Instance Memory in VRAM (`instmemGetSize_v03_00`) and register
         // with GSP-RM via `NV2080_CTRL_CMD_INTERNAL_DISPLAY_WRITE_INST_MEM` (`0x2080_0a49`, 24 B).
@@ -2498,7 +2553,7 @@ fn publish_facts(gpu_id: u32) {
     // the GPU is looked up and read under the lock: its removal (`end`) frees it under the same lock
     unsafe { nv_rs_rmapi_node_lock() };
     if let Some(g) = get(gpu_id) {
-        let (base, last, uuid) = (g.mem.info.heap_base, g.mem.client_last, g.mem.info.uuid);
+        let (base, last, uuid) = (g.mem.client_base, g.mem.client_last, g.mem.info.uuid);
         let mobile = g.mem.info.is_mobile;
         unsafe { crate::rmapi_node::ga10x_facts(gpu_id, base, last, uuid, mobile) };
         unsafe { crate::rmapi_node::ga10x_rusd_link(g) };

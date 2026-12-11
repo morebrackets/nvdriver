@@ -2959,7 +2959,6 @@ fn run_runtime_engines(
                                             if let Some(retained) = registers.retained_gv100_p0() {
                                                 p0_baseline = Some(retained);
                                                 p0_touched = true;
-                                                boost_dirty = true;
                                             } else if p0_baseline.is_none() {
                                                 p0_baseline = nv_rs_core::gpu::gv100_p0_boost::snapshot_gv100_p0_baseline(
                                                     registers,

@@ -654,6 +654,43 @@ pub trait Engine {
     /// allocated VRAM extent before reuse.
     fn async_scrub_video_memory(&mut self, _gpu: u32, _offset: u64, _bytes: u64) {}
 
+    /// Retries any deferred dynamic BAR1 hardware unmaps on `gpu` so recovered hardware
+    /// can retire both BAR1 aperture reservations and their retained VRAM backing extents.
+    fn retry_bar1_pending_unmaps(&mut self, _gpu: u32) {}
+
+    /// True when `gpu` holds any live or unretired-quarantined dynamic BAR1 hardware
+    /// translation whose VRAM backing must remain pinned against reallocation and scrubbing.
+    fn has_bar1_pinned_vram(&self, _gpu: u32) -> bool {
+        false
+    }
+
+    /// Visits every VRAM physical range `(base, bytes)` currently referenced by a live or
+    /// unretired-quarantined dynamic BAR1 hardware translation on `gpu`. Returns `false`
+    /// if `visit` stops early (callers must fail closed rather than ignore pinned ranges).
+    fn visit_bar1_pinned_vram(&self, _gpu: u32, _visit: &mut dyn FnMut(u64, u64) -> bool) -> bool {
+        true
+    }
+
+    /// True when any live or unretired-quarantined dynamic BAR1 translation on `gpu` overlaps
+    /// the inclusive VRAM extent `[base, last]`.
+    fn bar1_pins_overlap_vram(&self, gpu: u32, base: u64, last: u64) -> bool {
+        if !self.has_bar1_pinned_vram(gpu) || base > last {
+            return false;
+        }
+        let mut overlaps = false;
+        let _ = self.visit_bar1_pinned_vram(gpu, &mut |pin_base, pin_bytes| {
+            if pin_bytes != 0 {
+                let pin_last = pin_base.saturating_add(pin_bytes - 1);
+                if pin_base <= last && pin_last >= base {
+                    overlaps = true;
+                    return false;
+                }
+            }
+            true
+        });
+        overlaps
+    }
+
     /// Programs the GV100 hardware PCIe P2P Mailbox (`NV50_P2P` `_nv049876rm` ->
     /// `kbusCreateP2PMappingForMailbox` `_nv039348rm` -> `_nv039581rm` ->
     /// `_nv018646rm` / `_nv018649rm` / `_nv039666rm`) between `gpu_a` and `gpu_b`.

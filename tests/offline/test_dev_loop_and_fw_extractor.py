@@ -462,7 +462,7 @@ class TestBindDevNodesArguments(unittest.TestCase):
             for name in ("nvidiactl", *node_names):
                 (root / "dev" / name).touch()
             log = root / "commands.log"
-            for name in ("mountpoint", "mount", "umount", "mknod", "rm", "rmdir",
+            for name in ("mountpoint", "mount", "umount", "mknod", "chmod", "rm", "rmdir",
                          "mkdir", "touch", "stat", "grep", "awk", "cat"):
                 command = root / "bin" / name
                 status = {"mountpoint": 1, "rm": 0}.get(name, 97) if unbind_success else 97
@@ -534,6 +534,55 @@ class TestBindDevNodesArguments(unittest.TestCase):
                 self.assertIn("stock NVIDIA kernel module", proc.stderr)
                 self.assertEqual(calls, "")
 
+    def test_bind_enforces_nvidia_caps_modes(self):
+        bash = shutil.which("bash")
+        if bash is None or not Path("/dev/null").is_char_device():
+            self.skipTest("bash or /dev/null char device not available")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for name in ("dev", "sys/module/nvidia_rs", "proc", "bin"):
+                (root / name).mkdir(parents=True)
+            (root / "dev/nvidia-rs-rmapi-ctl").symlink_to("/dev/null")
+            (root / "proc/devices").write_text(
+                "Character devices:\n195 nvidia-ctl\n195 nvidia-gpu\n235 nvidia-caps\n"
+                "Block devices:\n"
+            )
+            source = (REPO / "tools/bind_dev_nodes.sh").read_text()
+            for name in ("dev", "sys", "proc"):
+                source = source.replace(f"/{name}/", f"{root}/{name}/")
+            script = root / "bind_dev_nodes.sh"
+            script.write_text(source)
+            log = root / "commands.log"
+            for name in ("mknod", "chmod", "mountpoint", "mount", "umount", "rm", "mkdir"):
+                cmd = root / "bin" / name
+                status = 1 if name == "mountpoint" else 0
+                cmd.write_text(
+                    '#!/bin/sh\n'
+                    'printf "%s\\n" "${0##*/} $*" >> "$NODE_COMMAND_LOG"\n'
+                    f'exit {status}\n'
+                )
+                cmd.chmod(0o755)
+            for name in ("grep", "awk", "stat"):
+                real = shutil.which(name)
+                if real is None:
+                    self.skipTest(f"{name} not available")
+                (root / "bin" / name).symlink_to(real)
+            env = os.environ.copy()
+            env.update(PATH=str(root / "bin"), NODE_COMMAND_LOG=str(log))
+            proc = subprocess.run(
+                [bash, str(script), "--bind"],
+                env=env, capture_output=True, text=True, timeout=5,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            lines = log.read_text().splitlines()
+            caps = f"{root}/dev/nvidia-caps"
+            self.assertIn(f"mknod -m 400 {caps}/nvidia-cap1 c 235 1", lines)
+            self.assertIn(f"chmod 400 {caps}/nvidia-cap1", lines)
+            self.assertIn(f"mknod -m 444 {caps}/nvidia-cap2 c 235 2", lines)
+            self.assertIn(f"chmod 444 {caps}/nvidia-cap2", lines)
+            self.assertIn(f"mknod -m 400 {caps}/nvidia-cap4323 c 235 4323", lines)
+            self.assertIn(f"chmod 400 {caps}/nvidia-cap4323", lines)
+
 
 class TestSelectedDeviceAliases(unittest.TestCase):
     def exercise(self, args, mounted=(), missing=(), foreign=(), caps=False,
@@ -575,7 +624,7 @@ class TestSelectedDeviceAliases(unittest.TestCase):
             source = source.replace(" -c ", " -f ")
             script = root / "bind.sh"
             script.write_text(source)
-            for name in ("mountpoint", "mount", "umount", "mknod"):
+            for name in ("mountpoint", "mount", "umount", "mknod", "chmod"):
                 command = root / "bin" / name
                 command.write_text(
                     "#!/bin/sh\n"

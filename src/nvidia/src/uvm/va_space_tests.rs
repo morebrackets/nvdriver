@@ -45,6 +45,12 @@ struct Mock {
     /// `channel_stop::gsp_stop_channel` as for a graphics channel with a subdevice. `None`:
     /// the stop is confirmed without any control.
     stop_replies: Option<[Result<u32, i32>; 2]>,
+    /// Injected flag simulating an unconfirmed rollback TLB invalidate after `map_external`.
+    rollback_pending: bool,
+    /// Optional outcome override for `quarantine_uninvalidated_va_space` when `unbind_pdb` is true.
+    unconfirmed_quarantine_unset: bool,
+    /// Optional per-token failure for `map_external` (for multi-GPU rollback tests).
+    fail_map_token: Option<(u64, NvStatus)>,
     /// The page tree of each GPU VA space, as the kernel backend keeps them (`uvm_node.rs`):
     /// destroyed with the GPU VA space unless kept, with what unconfirmed stops made of it and
     /// the VA ranges mapped in it (external mappings and managed memory only).
@@ -170,13 +176,19 @@ impl Backend for Mock {
         offset: u64,
         attributes: &MappingAttributes,
     ) -> Result<NvStatus, Unavailable> {
-        let result = self.step(
+        let mut result = self.step(
             "map_external",
             format!(
                 "map_external {token:x} {:x} {base:x} {length:x} {offset:x} {}",
                 memory.object, attributes.mapping_type
             ),
         );
+        if result == status::OK
+            && let Some((fail_token, fail_status)) = self.fail_map_token
+            && fail_token == token
+        {
+            result = fail_status;
+        }
         if result == status::OK {
             if let Some(tree) = self.tree(token) {
                 tree.mapped.push((base, base + length));
@@ -184,14 +196,21 @@ impl Backend for Mock {
         }
         Ok(result)
     }
-    fn unmap_external(&mut self, token: u64, base: u64, length: u64) -> Result<(), Unavailable> {
-        self.log
-            .push(format!("unmap_external {token:x} {base:x} {length:x}"));
+    fn unmap_external(
+        &mut self,
+        token: u64,
+        base: u64,
+        length: u64,
+    ) -> Result<NvStatus, Unavailable> {
+        let result = self.step(
+            "unmap_external",
+            format!("unmap_external {token:x} {base:x} {length:x}"),
+        );
         if let Some(tree) = self.tree(token) {
             tree.mapped
                 .retain(|&(start, end)| end <= base || start >= base + length);
         }
-        Ok(())
+        Ok(result)
     }
     fn retain_channel(
         &mut self,
@@ -386,6 +405,22 @@ impl Backend for Mock {
         self.log
             .push(format!("unmap_sked {token:x} {base:x} {length:x}"));
         Ok(())
+    }
+    fn external_map_rollback_pending(&self, _token: u64) -> bool {
+        self.rollback_pending
+    }
+    fn quarantine_uninvalidated_va_space(
+        &mut self,
+        token: u64,
+        unbind_pdb: bool,
+    ) -> Result<QuarantineOutcome, Unavailable> {
+        self.log
+            .push(format!("quarantine_va_space {token:x} {unbind_pdb}"));
+        if unbind_pdb && self.unconfirmed_quarantine_unset {
+            Ok(QuarantineOutcome::UnconfirmedUnset)
+        } else {
+            Ok(QuarantineOutcome::Confirmed)
+        }
     }
 }
 
@@ -5380,4 +5415,248 @@ fn kernel_file_mmap_uses_the_shared_vma_rules() {
         ),
         Ok(-95)
     );
+}
+
+#[test]
+fn failed_map_external_rollback_stops_channels_and_quarantines_va_space() {
+    let mut file = TestFile::open();
+    let timeout = NvStatus(0x65);
+    let uuid = [7u8; 16];
+    let mut mock = Mock {
+        known: vec![uuid],
+        rollback_pending: true,
+        ..Mock::default()
+    };
+    assert_eq!(call(&mut file, &mut mock, ioctl::UVM_INITIALIZE, &[]).0, 0);
+    assert_eq!(register_gpu(&mut file, &mut mock, &uuid).0, 0);
+    assert_eq!(register_va_space(&mut file, &mut mock, &uuid), 0);
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &uuid, 0xc56f_0001, 0x10_0000, 0x1000),
+        0
+    );
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            0x20_0000,
+            0x1_0000
+        ),
+        0
+    );
+    let _ = mock.taken();
+    mock.fail = Some(("map_external", timeout));
+    let st = map(
+        &mut file,
+        &mut mock,
+        0x20_0000,
+        0x1_0000,
+        &[attributes(&uuid, [1, 1, 0, 0, 0])],
+        1,
+    );
+    assert_eq!(st, timeout.0);
+    let log = mock.taken();
+    let stop_idx = log
+        .iter()
+        .position(|e| e.starts_with("stop_channel "))
+        .expect("stop_channel logged");
+    let quarantine_positions: Vec<_> = log
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.starts_with("quarantine_va_space "))
+        .collect();
+    assert_eq!(quarantine_positions.len(), 1);
+    assert_eq!(quarantine_positions[0].1, "quarantine_va_space 101 true");
+    assert!(stop_idx < quarantine_positions[0].0);
+
+    // When channel stop is confirmed but UNSET is unconfirmed, VaSpace must hold_gpu_va_space
+    // after quarantine while preserving the original map failure status.
+    mock.unconfirmed_quarantine_unset = true;
+    let _ = mock.taken();
+    let st_unconfirmed_unset = map(
+        &mut file,
+        &mut mock,
+        0x20_0000,
+        0x1_0000,
+        &[attributes(&uuid, [1, 1, 0, 0, 0])],
+        1,
+    );
+    assert_eq!(st_unconfirmed_unset, timeout.0);
+    let log_unset = mock.taken();
+    let stop_idx = log_unset
+        .iter()
+        .position(|e| e.starts_with("stop_channel "))
+        .expect("stop_channel logged");
+    let quarantine_positions: Vec<_> = log_unset
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.starts_with("quarantine_va_space "))
+        .collect();
+    assert_eq!(quarantine_positions.len(), 1);
+    assert_eq!(quarantine_positions[0].1, "quarantine_va_space 101 true");
+    let hold_idx = log_unset
+        .iter()
+        .position(|e| e == "hold_gpu_va_space 101")
+        .expect("hold_gpu_va_space logged");
+    assert!(stop_idx < quarantine_positions[0].0);
+    assert!(quarantine_positions[0].0 < hold_idx);
+    mock.unconfirmed_quarantine_unset = false;
+
+    // When channel stop is unconfirmed, quarantine must not unbind the PDB and must hold_gpu_va_space.
+    mock.stop_replies = Some([Err(-5), Err(-5)]);
+    let _ = mock.taken();
+    let st2 = map(
+        &mut file,
+        &mut mock,
+        0x20_0000,
+        0x1_0000,
+        &[attributes(&uuid, [1, 1, 0, 0, 0])],
+        1,
+    );
+    assert_eq!(st2, timeout.0);
+    let log2 = mock.taken();
+    let stop_idx2 = log2
+        .iter()
+        .position(|e| e.starts_with("stop_channel "))
+        .expect("stop_channel logged");
+    let hold_idx2 = log2
+        .iter()
+        .position(|e| e == "hold_gpu_va_space 101")
+        .expect("hold_gpu_va_space logged");
+    let quarantine_positions2: Vec<_> = log2
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.starts_with("quarantine_va_space "))
+        .collect();
+    assert_eq!(quarantine_positions2.len(), 1);
+    assert_eq!(quarantine_positions2[0].1, "quarantine_va_space 101 false");
+    assert!(stop_idx2 < hold_idx2);
+    assert!(hold_idx2 < quarantine_positions2[0].0);
+}
+
+#[test]
+fn multi_gpu_unconfirmed_unmap_rollback_quarantines_gpu_and_preserves_map_error() {
+    let mut file = TestFile::open();
+    let timeout = NvStatus(0x65);
+    let mut mock = Mock {
+        known: vec![UUID_A, UUID_B],
+        ..Mock::default()
+    };
+    assert_eq!(call(&mut file, &mut mock, ioctl::UVM_INITIALIZE, &[]).0, 0);
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_A).0, 0);
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_B).0, 0);
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_A), 0);
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_B), 0);
+    assert_eq!(
+        register_channel(
+            &mut file,
+            &mut mock,
+            &UUID_A,
+            0xc56f_0001,
+            0x10_0000,
+            0x1000
+        ),
+        0
+    );
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            0x20_0000,
+            0x1_0000
+        ),
+        0
+    );
+    let _ = mock.taken();
+    // Multi-GPU map: succeeds on UUID_A (token 101), fails on UUID_B (token 102) with NO_MEMORY,
+    // then rollback unmap_external on 101 returns TIMEOUT -> preserves NO_MEMORY and quarantines 101.
+    mock.fail_map_token = Some((0x102, status::NO_MEMORY));
+    mock.fail = Some(("unmap_external", timeout));
+    assert_eq!(
+        map(
+            &mut file,
+            &mut mock,
+            0x20_0000,
+            0x1_0000,
+            &[
+                attributes(&UUID_A, [1, 1, 0, 0, 0]),
+                attributes(&UUID_B, [1, 1, 0, 0, 0])
+            ],
+            2,
+        ),
+        status::NO_MEMORY.0
+    );
+    let log_multi = mock.taken();
+    let unmap_multi_idx = log_multi
+        .iter()
+        .position(|e| e.starts_with("unmap_external 101 "))
+        .expect("unwind unmap_external on GPU A");
+    let stop_multi_idx = log_multi
+        .iter()
+        .position(|e| e.starts_with("stop_channel "))
+        .expect("stop_channel on GPU A");
+    let q_multi_idx = log_multi
+        .iter()
+        .position(|e| e == "quarantine_va_space 101 true")
+        .expect("quarantine on GPU A");
+    assert!(unmap_multi_idx < stop_multi_idx);
+    assert!(stop_multi_idx < q_multi_idx);
+    mock.fail_map_token = None;
+    mock.fail = None;
+
+    assert_eq!(
+        map(
+            &mut file,
+            &mut mock,
+            0x20_0000,
+            0x1_0000,
+            &[attributes(&UUID_A, [1, 1, 0, 0, 0])],
+            1,
+        ),
+        0
+    );
+    let _ = mock.taken();
+    mock.fail = Some(("unmap_external", timeout));
+    assert_eq!(
+        unmap_external(&mut file, &mut mock, 0x20_0000, 0x1_0000, &UUID_A),
+        timeout.0
+    );
+    let log = mock.taken();
+    let unmap_idx = log
+        .iter()
+        .position(|e| e.starts_with("unmap_external 101 "))
+        .expect("unmap_external logged");
+    let stop_idx = log
+        .iter()
+        .position(|e| e.starts_with("stop_channel "))
+        .expect("stop_channel logged");
+    let q_idx = log
+        .iter()
+        .position(|e| e == "quarantine_va_space 101 true")
+        .expect("quarantine logged");
+    assert!(unmap_idx < stop_idx);
+    assert!(stop_idx < q_idx);
+
+    // Also verify UVM_FREE invokes quarantine when unmap_external is unconfirmed.
+    mock.fail = None;
+    assert_eq!(
+        map(
+            &mut file,
+            &mut mock,
+            0x20_0000,
+            0x1_0000,
+            &[attributes(&UUID_A, [1, 1, 0, 0, 0])],
+            1,
+        ),
+        0
+    );
+    let _ = mock.taken();
+    mock.fail = Some(("unmap_external", timeout));
+    assert_eq!(
+        range(&mut file, &mut mock, ioctl::UVM_FREE, 0x20_0000, 0x1_0000),
+        0
+    );
+    let log_free = mock.taken();
+    assert!(log_free.iter().any(|e| e == "quarantine_va_space 101 true"));
 }

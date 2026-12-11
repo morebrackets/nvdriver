@@ -236,6 +236,248 @@ impl GspSingleMsiPolicy {
     }
 }
 
+/// Top-half interrupt register offsets shared by `ga10x_events` and its host tests.
+pub const GA10X_INTR_LEAF0: u32 = 0xb8_1000;
+pub const GA10X_INTR_TOP0: u32 = 0xb8_1600;
+pub const GA10X_INTR_TOP_EN_SET: u32 = 0xb8_1608;
+pub const GA10X_INTR_TOP_EN_CLEAR: u32 = 0xb8_1610;
+pub const GA10X_MSI_REARM: u32 = 0x0008_8704;
+
+/// Top-half ISR return codes matching `kernel-open/nvidia/irq_adapter.c` (`NONE=0, HANDLED=1, WAKE_THREAD=2`).
+pub const GA10X_IRQ_NONE: u32 = 0;
+pub const GA10X_IRQ_HANDLED: u32 = 1;
+pub const GA10X_IRQ_WAKE_THREAD: u32 = 2;
+
+/// Leaf-0 (`INTR_LEAF(0)`, vectors `0..32`) vector masks precomputed at IRQ setup.
+/// Valid all-zero (`nonstall_bits = 0, other_bits = 0`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Leaf0Masks {
+    /// Pure non-stall engine vectors in `INTR_LEAF(0)` (`slot != slot_gsp && slot != slot_disp`).
+    pub nonstall_bits: u32,
+    /// Non-engine vectors in `INTR_LEAF(0)` (`slot == slot_gsp || slot == slot_disp`).
+    pub other_bits: u32,
+}
+
+impl Leaf0Masks {
+    /// Classifies all vectors in `vecs` residing in leaf 0 (`vec < 32`).
+    pub fn from_vecs(vecs: &[u32], slot_gsp: usize, slot_disp: usize) -> Self {
+        let mut out = Self::default();
+        for (slot, &v) in vecs.iter().enumerate() {
+            if v < 32 {
+                let bit = 1u32 << v;
+                if slot == slot_gsp || slot == slot_disp {
+                    out.other_bits |= bit;
+                } else {
+                    out.nonstall_bits |= bit;
+                }
+            }
+        }
+        out
+    }
+
+    /// Combined mask of every configured vector in leaf 0.
+    #[inline]
+    pub const fn any_bits(self) -> u32 {
+        self.nonstall_bits | self.other_bits
+    }
+}
+
+/// Decodes a leaf-0 read `v0` into `(clear_bits, engine_slots, non_engine_slots)`.
+#[inline]
+pub fn decode_leaf0_hits(
+    v0: u32,
+    vecs: &[u32],
+    slot_gsp: usize,
+    slot_disp: usize,
+) -> (u32, u32, u32) {
+    if v0 == u32::MAX {
+        return (0, 0, 0);
+    }
+    let mut clear = 0u32;
+    let mut engine = 0u32;
+    let mut non_engine = 0u32;
+    for (slot, &v) in vecs.iter().enumerate() {
+        if v < 32 {
+            let bit = 1u32 << v;
+            if v0 & bit != 0 {
+                clear |= bit;
+                if slot == slot_gsp || slot == slot_disp {
+                    non_engine |= 1u32 << slot;
+                } else {
+                    engine |= 1u32 << slot;
+                }
+            }
+        }
+    }
+    (clear, engine, non_engine)
+}
+
+/// Hardware/OS callback surface for [`execute_ga10x_top`], monomorphized in `ga10x_events`
+/// (zero indirect calls) and mocked in unit tests.
+pub trait Ga10xTopBus {
+    fn rd32(&mut self, addr: u32) -> u32;
+    fn wr32(&mut self, addr: u32, val: u32);
+    fn record_seen(&mut self, slot: usize);
+    fn fast_post_nonstall(&mut self, engine_slots: u32) -> u32;
+    fn queue_pending(&mut self, rm_slots: u32);
+    fn service_fault(&mut self) -> u32;
+    fn ack_gsp(&mut self);
+    /// Returns `(wake_thread, disp_rm_events)`.
+    fn ack_disp(&mut self) -> (bool, bool);
+}
+
+/// Configuration snapshot passed to [`execute_ga10x_top`].
+#[derive(Clone, Copy)]
+pub struct Ga10xTopConfig<'a> {
+    pub vecs: &'a [u32],
+    pub leaves: &'a [u32],
+    pub top_mask: u32,
+    pub leaf0: Leaf0Masks,
+    pub msi_policy: GspSingleMsiPolicy,
+    pub fault_attached: bool,
+    pub fault_top_bit: u32,
+    pub slot_gsp: usize,
+    pub slot_disp: usize,
+}
+
+#[inline(always)]
+fn record_slot_mask<B: Ga10xTopBus>(bus: &mut B, mut mask: u32) {
+    while mask != 0 {
+        let slot = mask.trailing_zeros() as usize;
+        bus.record_seen(slot);
+        mask &= mask - 1;
+    }
+}
+
+#[inline(always)]
+fn collect_top_leaves<B: Ga10xTopBus>(
+    bus: &mut B,
+    cfg: &Ga10xTopConfig<'_>,
+    force_top_read: bool,
+) -> (u32, bool) {
+    let top_val = if force_top_read || cfg.leaves.len() > 1 || cfg.fault_attached {
+        let v = bus.rd32(GA10X_INTR_TOP0);
+        if v == 0 {
+            return (0, false);
+        }
+        if v == u32::MAX {
+            return (0, cfg.fault_attached);
+        }
+        Some(v)
+    } else {
+        None
+    };
+    let check_fault = cfg.fault_attached && top_val.is_some_and(|tv| (tv & cfg.fault_top_bit) != 0);
+    let mut got = 0u32;
+    for &leaf in cfg.leaves {
+        if let Some(tv) = top_val
+            && leaf < 64
+            && (tv & (1 << (leaf / 2))) == 0
+        {
+            continue;
+        }
+        let leaf_addr = GA10X_INTR_LEAF0 + 4 * leaf;
+        let v = bus.rd32(leaf_addr);
+        if v == 0 || v == u32::MAX {
+            continue;
+        }
+        let mut clear = 0u32;
+        for (slot, &vec) in cfg.vecs.iter().enumerate() {
+            if vec != u32::MAX && vec / 32 == leaf && v & (1 << (vec % 32)) != 0 {
+                clear |= 1 << (vec % 32);
+                got |= 1 << slot;
+                bus.record_seen(slot);
+            }
+        }
+        if clear != 0 {
+            bus.wr32(leaf_addr, clear);
+        }
+    }
+    (got, check_fault)
+}
+
+/// Top-half ISR core with leaf-0-first fast-path: checks and clears `INTR_LEAF(0)` and calls
+/// `fast_post_nonstall` *before* reading `INTR_TOP(0)`, then services remaining leaves, faults,
+/// `TOP_EN_CLEAR`/`TOP_EN_SET`, and single-MSI rearm.
+#[inline(always)]
+pub fn execute_ga10x_top<B: Ga10xTopBus>(bus: &mut B, cfg: &Ga10xTopConfig<'_>) -> u32 {
+    let non_engine_mask = (1u32 << cfg.slot_gsp) | (1u32 << cfg.slot_disp);
+    let mut got0 = 0u32;
+    let mut rem0 = 0u32;
+    let mut did_leaf0 = false;
+    if cfg.leaf0.nonstall_bits != 0 {
+        did_leaf0 = true;
+        let v0 = bus.rd32(GA10X_INTR_LEAF0);
+        if v0 != u32::MAX && (v0 & cfg.leaf0.any_bits()) != 0 {
+            let (clear0, engine0, non_engine0) =
+                decode_leaf0_hits(v0, cfg.vecs, cfg.slot_gsp, cfg.slot_disp);
+            if clear0 != 0 {
+                bus.wr32(GA10X_INTR_LEAF0, clear0);
+            }
+            if engine0 != 0 {
+                record_slot_mask(bus, engine0);
+                rem0 = bus.fast_post_nonstall(engine0);
+                if rem0 != 0 {
+                    bus.queue_pending(rem0);
+                }
+            }
+            if non_engine0 != 0 {
+                record_slot_mask(bus, non_engine0);
+            }
+            got0 = engine0 | non_engine0;
+        }
+    }
+
+    let (got_rest, check_fault) = collect_top_leaves(bus, cfg, did_leaf0);
+    let got = got0 | got_rest;
+    let fault_rc = if check_fault {
+        bus.service_fault()
+    } else {
+        GA10X_IRQ_NONE
+    };
+    if got == 0 {
+        if cfg.msi_policy.should_rearm_msi_on_isr_exit(got) {
+            bus.wr32(GA10X_MSI_REARM, 0);
+        }
+        return fault_rc;
+    }
+
+    if got & (1 << cfg.slot_gsp) != 0 {
+        bus.ack_gsp();
+    }
+    let (vblank_wake, disp_rm_events) = if got & (1 << cfg.slot_disp) != 0 {
+        bus.ack_disp()
+    } else {
+        (false, false)
+    };
+    let engine_rest = got_rest & !non_engine_mask;
+    let rem_engine = if engine_rest != 0 {
+        bus.fast_post_nonstall(engine_rest)
+    } else {
+        0
+    };
+    let rm_slots = (got & (1 << cfg.slot_gsp))
+        | rem_engine
+        | if disp_rm_events {
+            1 << cfg.slot_disp
+        } else {
+            0
+        };
+    if rm_slots != 0 {
+        bus.queue_pending(rm_slots);
+    }
+    bus.wr32(GA10X_INTR_TOP_EN_CLEAR, cfg.top_mask);
+    bus.wr32(GA10X_INTR_TOP_EN_SET, cfg.top_mask);
+    if cfg.msi_policy.should_rearm_msi_on_isr_exit(got) {
+        bus.wr32(GA10X_MSI_REARM, 0);
+    }
+    if rem0 != 0 || rm_slots != 0 || vblank_wake || fault_rc == GA10X_IRQ_WAKE_THREAD {
+        GA10X_IRQ_WAKE_THREAD
+    } else {
+        GA10X_IRQ_HANDLED
+    }
+}
+
 /// GPU MMU page-table format version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MmuFormat {
@@ -881,5 +1123,244 @@ mod tests {
         assert!(!tu106_intx.rearm_msi);
         assert!(!tu106_intx.gsp_retrigger);
         assert_eq!(tu106.with_single_msi(true), tu106);
+    }
+
+    mod leaf0_tests {
+        extern crate std;
+        use super::*;
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        enum BusEvent {
+            Rd(u32),
+            Wr(u32, u32),
+            Seen(usize),
+            FastPost(u32),
+            Pending(u32),
+            ServiceFault,
+            AckGsp,
+            AckDisp,
+        }
+
+        struct MockTopBus {
+            reads: std::collections::VecDeque<(u32, u32)>,
+            events: std::vec::Vec<BusEvent>,
+            fault_rc: u32,
+            fast_rem: u32,
+            disp_ret: (bool, bool),
+        }
+
+        impl MockTopBus {
+            fn new(reads: &[(u32, u32)]) -> Self {
+                Self {
+                    reads: reads.iter().copied().collect(),
+                    events: std::vec::Vec::new(),
+                    fault_rc: GA10X_IRQ_NONE,
+                    fast_rem: 0,
+                    disp_ret: (false, false),
+                }
+            }
+        }
+
+        impl Ga10xTopBus for MockTopBus {
+            fn rd32(&mut self, addr: u32) -> u32 {
+                self.events.push(BusEvent::Rd(addr));
+                match self.reads.front().copied() {
+                    Some((expected, val)) if expected == addr => {
+                        self.reads.pop_front();
+                        val
+                    }
+                    _ => 0,
+                }
+            }
+            fn wr32(&mut self, addr: u32, val: u32) {
+                self.events.push(BusEvent::Wr(addr, val));
+            }
+            fn record_seen(&mut self, slot: usize) {
+                self.events.push(BusEvent::Seen(slot));
+            }
+            fn fast_post_nonstall(&mut self, engine_slots: u32) -> u32 {
+                self.events.push(BusEvent::FastPost(engine_slots));
+                engine_slots & self.fast_rem
+            }
+            fn queue_pending(&mut self, rm_slots: u32) {
+                self.events.push(BusEvent::Pending(rm_slots));
+            }
+            fn service_fault(&mut self) -> u32 {
+                self.events.push(BusEvent::ServiceFault);
+                self.fault_rc
+            }
+            fn ack_gsp(&mut self) {
+                self.events.push(BusEvent::AckGsp);
+            }
+            fn ack_disp(&mut self) -> (bool, bool) {
+                self.events.push(BusEvent::AckDisp);
+                self.disp_ret
+            }
+        }
+
+        fn ad102_vecs() -> [u32; 29] {
+            let mut vecs = [u32::MAX; 29];
+            vecs[0] = 0; // GR0 nonstall in leaf 0
+            vecs[3] = 7; // CE2 nonstall in leaf 0
+            vecs[4] = 8; // CE3 nonstall in leaf 0
+            vecs[11] = 0x9b; // SLOT_GSP in leaf 4
+            vecs[12] = 0x9a; // SLOT_DISP in leaf 4
+            vecs
+        }
+
+        #[test]
+        fn leaf0_fast_path_posts_before_intr_top_and_handles_mixed_and_spurious() {
+            let vecs = ad102_vecs();
+            let leaf0 = Leaf0Masks::from_vecs(&vecs, 11, 12);
+            assert_eq!(leaf0.nonstall_bits, (1 << 0) | (1 << 7) | (1 << 8));
+            assert_eq!(leaf0.other_bits, 0);
+
+            let ada_msi =
+                GspSingleMsiPolicy::for_boot_id(&BootId::decode(0x1920_00a1, 0x1920_00a1));
+            let leaves = [0u32, 4u32];
+            let cfg = Ga10xTopConfig {
+                vecs: &vecs,
+                leaves: &leaves,
+                top_mask: 0x5,
+                leaf0,
+                msi_policy: ada_msi,
+                fault_attached: true,
+                fault_top_bit: 1 << 1, // leaf 2 fault subtree
+                slot_gsp: 11,
+                slot_disp: 12,
+            };
+
+            // 1. Pure leaf-0 non-stall compute IRQ: fast_post_nonstall fires BEFORE reading INTR_TOP(0),
+            //    and INTR_TOP(0)==0 skips re-reading leaf 0, while TOP_EN_CLEAR/SET + MSI_REARM still run.
+            let mut bus = MockTopBus::new(&[(GA10X_INTR_LEAF0, 1 << 0), (GA10X_INTR_TOP0, 0)]);
+            assert_eq!(execute_ga10x_top(&mut bus, &cfg), GA10X_IRQ_HANDLED);
+            assert!(bus.reads.is_empty());
+            assert_eq!(
+                bus.events,
+                std::vec![
+                    BusEvent::Rd(GA10X_INTR_LEAF0),
+                    BusEvent::Wr(GA10X_INTR_LEAF0, 1 << 0),
+                    BusEvent::Seen(0),
+                    BusEvent::FastPost(1 << 0),
+                    BusEvent::Rd(GA10X_INTR_TOP0),
+                    BusEvent::Wr(GA10X_INTR_TOP_EN_CLEAR, 0x5),
+                    BusEvent::Wr(GA10X_INTR_TOP_EN_SET, 0x5),
+                    BusEvent::Wr(GA10X_MSI_REARM, 0),
+                ]
+            );
+
+            // 2. Mixed leaf-0 (CE2) + leaf-4 (GSP+DISP) + leaf-2 (UVM fault): fast_post fires before INTR_TOP(0),
+            //    leaf 0 is NOT re-read since tv & 1 == 0, fault + GSP + DISP run, returns WAKE_THREAD.
+            let mut bus = MockTopBus::new(&[
+                (GA10X_INTR_LEAF0, 1 << 7),
+                (GA10X_INTR_TOP0, (1 << 1) | (1 << 2)),
+                (
+                    GA10X_INTR_LEAF0 + 4 * 4,
+                    (1 << (0x9b % 32)) | (1 << (0x9a % 32)),
+                ),
+            ]);
+            bus.fault_rc = GA10X_IRQ_WAKE_THREAD;
+            bus.disp_ret = (false, true);
+            assert_eq!(execute_ga10x_top(&mut bus, &cfg), GA10X_IRQ_WAKE_THREAD);
+            assert!(bus.reads.is_empty());
+            assert_eq!(
+                bus.events,
+                std::vec![
+                    BusEvent::Rd(GA10X_INTR_LEAF0),
+                    BusEvent::Wr(GA10X_INTR_LEAF0, 1 << 7),
+                    BusEvent::Seen(3),
+                    BusEvent::FastPost(1 << 3),
+                    BusEvent::Rd(GA10X_INTR_TOP0),
+                    BusEvent::Rd(GA10X_INTR_LEAF0 + 16),
+                    BusEvent::Seen(11),
+                    BusEvent::Seen(12),
+                    BusEvent::Wr(
+                        GA10X_INTR_LEAF0 + 16,
+                        (1 << (0x9b % 32)) | (1 << (0x9a % 32))
+                    ),
+                    BusEvent::ServiceFault,
+                    BusEvent::AckGsp,
+                    BusEvent::AckDisp,
+                    BusEvent::Pending((1 << 11) | (1 << 12)),
+                    BusEvent::Wr(GA10X_INTR_TOP_EN_CLEAR, 0x5),
+                    BusEvent::Wr(GA10X_INTR_TOP_EN_SET, 0x5),
+                    BusEvent::Wr(GA10X_MSI_REARM, 0),
+                ]
+            );
+
+            // 3. Pure stall/fault IRQ (leaf 0 idle): leaf 0 is read once, not re-read when tv & 1 == 0.
+            let mut bus = MockTopBus::new(&[
+                (GA10X_INTR_LEAF0, 0),
+                (GA10X_INTR_TOP0, 1 << 2),
+                (GA10X_INTR_LEAF0 + 16, 1 << (0x9b % 32)),
+            ]);
+            assert_eq!(execute_ga10x_top(&mut bus, &cfg), GA10X_IRQ_WAKE_THREAD);
+            assert!(bus.reads.is_empty());
+            assert!(!bus
+                .events
+                .iter()
+                .any(|e| matches!(e, BusEvent::FastPost(_))));
+
+            // 4. Spurious got == 0 with single-MSI still rearms MSI and returns NONE.
+            let mut bus = MockTopBus::new(&[(GA10X_INTR_LEAF0, 0), (GA10X_INTR_TOP0, 0)]);
+            assert_eq!(execute_ga10x_top(&mut bus, &cfg), GA10X_IRQ_NONE);
+            assert_eq!(
+                bus.events,
+                std::vec![
+                    BusEvent::Rd(GA10X_INTR_LEAF0),
+                    BusEvent::Rd(GA10X_INTR_TOP0),
+                    BusEvent::Wr(GA10X_MSI_REARM, 0),
+                ]
+            );
+
+            // 5. Racing leaf-0 edge arriving between Rd(INTR_LEAF0) and Rd(INTR_TOP0) is still caught!
+            let mut bus = MockTopBus::new(&[
+                (GA10X_INTR_LEAF0, 0),
+                (GA10X_INTR_TOP0, 1 << 0),
+                (GA10X_INTR_LEAF0, 1 << 8),
+            ]);
+            assert_eq!(execute_ga10x_top(&mut bus, &cfg), GA10X_IRQ_HANDLED);
+            assert!(bus.reads.is_empty());
+            assert!(bus.events.contains(&BusEvent::FastPost(1 << 4)));
+
+            // 6. Pure leaf-0 non-stall IRQ where fast_post_nonstall falls back (`rem0 != 0`, e.g.
+            //    SemaphoreSurface / kernel callback) MUST queue `rem0` AND return `GA10X_IRQ_WAKE_THREAD`.
+            let mut bus = MockTopBus::new(&[(GA10X_INTR_LEAF0, 1 << 0), (GA10X_INTR_TOP0, 0)]);
+            bus.fast_rem = 1 << 0;
+            assert_eq!(execute_ga10x_top(&mut bus, &cfg), GA10X_IRQ_WAKE_THREAD);
+            assert!(bus.reads.is_empty());
+            assert_eq!(
+                bus.events,
+                std::vec![
+                    BusEvent::Rd(GA10X_INTR_LEAF0),
+                    BusEvent::Wr(GA10X_INTR_LEAF0, 1 << 0),
+                    BusEvent::Seen(0),
+                    BusEvent::FastPost(1 << 0),
+                    BusEvent::Pending(1 << 0),
+                    BusEvent::Rd(GA10X_INTR_TOP0),
+                    BusEvent::Wr(GA10X_INTR_TOP_EN_CLEAR, 0x5),
+                    BusEvent::Wr(GA10X_INTR_TOP_EN_SET, 0x5),
+                    BusEvent::Wr(GA10X_MSI_REARM, 0),
+                ]
+            );
+
+            // 7. Fault-only IRQ (got == 0, fault_attached == true) still rearms single-MSI
+            //    before returning fault_rc (HANDLED or WAKE_THREAD).
+            for fault_rc in [GA10X_IRQ_HANDLED, GA10X_IRQ_WAKE_THREAD] {
+                let mut bus = MockTopBus::new(&[(GA10X_INTR_LEAF0, 0), (GA10X_INTR_TOP0, 1 << 1)]);
+                bus.fault_rc = fault_rc;
+                assert_eq!(execute_ga10x_top(&mut bus, &cfg), fault_rc);
+                assert!(bus.reads.is_empty());
+                assert_eq!(
+                    bus.events,
+                    std::vec![
+                        BusEvent::Rd(GA10X_INTR_LEAF0),
+                        BusEvent::Rd(GA10X_INTR_TOP0),
+                        BusEvent::ServiceFault,
+                        BusEvent::Wr(GA10X_MSI_REARM, 0),
+                    ]
+                );
+            }
+        }
     }
 }

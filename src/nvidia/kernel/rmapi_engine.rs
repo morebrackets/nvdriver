@@ -6012,6 +6012,12 @@ impl LiveEngine {
             };
             return Ok((vram, main_sz));
         }
+        // Reserve the context-record slot before advancing the monotonic VRAM arena so neither
+        // the `RetirePending { submitted: false }` retention path nor final insertion can drop
+        // the freshly allocated backing on heap-growth failure.
+        if !self.tsg_gr_ctxs.reserve_one() {
+            return Err(status::NO_MEMORY);
+        }
         let vram = match self.alloc_vram(main_sz, 0x1000) {
             Some(v) => v,
             None => return Err(status::NO_MEMORY),

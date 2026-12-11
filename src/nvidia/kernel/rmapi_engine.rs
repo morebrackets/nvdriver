@@ -12,7 +12,8 @@ use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
 use nv_rs_core::gpu::gr_global_buffers;
 use nv_rs_core::gpu::gv100_irq_service::{
-    clear_pgraph_exceptions, StormGuardedServicer, PMC_BIT_PGRAPH, PMC_INTR_EN_SET_0, XVE_EOI,
+    clear_pgraph_exceptions, ServiceOutcome, StormGuardedServicer, PMC_BIT_PGRAPH,
+    PMC_INTR_EN_SET_0, XVE_EOI,
 };
 use nv_rs_core::gpu::legacy_hal::{
     self,
@@ -594,6 +595,7 @@ pub enum ScrubCeOutcome {
 pub struct ScrubCeState {
     pub active: bool,
     pub retire_pending: bool,
+    pub init_retry_pending: bool,
     pub pde3: u64,
     pub pde0: u64,
     pub inst_vram: u64,
@@ -615,6 +617,7 @@ impl ScrubCeState {
         Self {
             active: false,
             retire_pending: false,
+            init_retry_pending: false,
             pde3: 0,
             pde0: 0,
             inst_vram: 0,
@@ -1390,47 +1393,47 @@ impl LiveEngine {
             return;
         }
         let mut last_err = status::OK;
+        let mut outcome = ServiceOutcome::default();
+        let mut succeeded = false;
         for attempt in 0..4u32 {
             if attempt > 0 {
                 unsafe { nv_rs_os_busy_us(50) };
             }
             let mut servicer = self.irq_servicer;
-            match servicer.thread_service(self) {
-                Ok(outcome) => {
+            match servicer.thread_service_into(self, &mut outcome) {
+                Ok(()) => {
                     self.irq_servicer = servicer;
-                    if outcome.pgraph_serviced != 0 || outcome.sw_methods_serviced != 0 {
-                        unsafe {
-                            nv_rs_bringup_note(self.pci, NOTE_IRQ_SERVICED, outcome.pgraph_serviced)
-                        };
-                    }
-                    if outcome.pgraph_exception != 0 {
-                        unsafe {
-                            nv_rs_bringup_note(
-                                self.pci,
-                                NOTE_PGRAPH_EXCEPTION,
-                                outcome.pgraph_exception,
-                            );
-                            if outcome.pgraph_exception_detail != 0 {
-                                nv_rs_bringup_note(
-                                    self.pci,
-                                    NOTE_PGRAPH_EXCEPTION_DETAIL,
-                                    outcome.pgraph_exception_detail,
-                                );
-                            }
-                        }
-                    }
-                    if outcome.stuck_mask != 0 {
-                        unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, outcome.stuck_mask) };
-                        if self.irq_servicer.active_mask == 0 {
-                            self.irq_armed = false;
-                        }
-                    }
-                    return;
+                    succeeded = true;
+                    break;
                 }
                 Err(err) => {
                     last_err = err;
                 }
             }
+        }
+        if outcome.pgraph_serviced != 0 || outcome.sw_methods_serviced != 0 {
+            unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_SERVICED, outcome.pgraph_serviced) };
+        }
+        if outcome.pgraph_exception != 0 {
+            unsafe {
+                nv_rs_bringup_note(self.pci, NOTE_PGRAPH_EXCEPTION, outcome.pgraph_exception);
+                if outcome.pgraph_exception_detail != 0 {
+                    nv_rs_bringup_note(
+                        self.pci,
+                        NOTE_PGRAPH_EXCEPTION_DETAIL,
+                        outcome.pgraph_exception_detail,
+                    );
+                }
+            }
+        }
+        if succeeded {
+            if outcome.stuck_mask != 0 {
+                unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, outcome.stuck_mask) };
+                if self.irq_servicer.active_mask == 0 {
+                    self.irq_armed = false;
+                }
+            }
+            return;
         }
         let failed_mask = self.irq_servicer.active_mask;
         self.irq_servicer.stuck_mask |= failed_mask;
@@ -5454,6 +5457,7 @@ impl LiveEngine {
             return;
         }
         self.scrub_ce.active = false;
+        self.scrub_ce.init_retry_pending = false;
         self.scrub_ce.gp_put = 0;
         self.scrub_ce.seq = 0;
         if !self.active
@@ -5476,6 +5480,7 @@ impl LiveEngine {
             self.scrub_ce.mb_vram
         } else {
             let Some(va) = self.alloc_gv100_method_buffer_single(METHOD_BUF_GROUP_INTERNAL) else {
+                self.scrub_ce.init_retry_pending = true;
                 unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 5) };
                 return;
             };
@@ -5581,6 +5586,7 @@ impl LiveEngine {
                 self.vram_cursor = saved_cursor;
                 self.unmap_bar2_method_buffers(Some(METHOD_BUF_GROUP_INTERNAL));
             }
+            self.scrub_ce.init_retry_pending = true;
             unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 8) };
             return;
         }
@@ -5761,12 +5767,13 @@ impl LiveEngine {
             if cur_ctx != u32::MAX {
                 self.wr32(0x40_9b00, cur_ctx & 0x7fff_ffff);
             }
-            self.rc_clear_pgraph_exceptions();
+            let pgraph_cleared = self.rc_clear_pgraph_exceptions();
             self.clear_pfifo_pbdma_intrs();
             let bus_ok = self.flush_bus_checked().is_ok();
             let preempt = self.rd32(TSG_PREEMPT_REG);
             let eng_rl = self.rd32(0x2284);
-            return bus_ok
+            return pgraph_cleared
+                && bus_ok
                 && preempt != u32::MAX
                 && (preempt & (1 << 20)) == 0
                 && eng_rl != u32::MAX
@@ -5907,7 +5914,17 @@ impl LiveEngine {
                 ScrubCeOutcome::RetirePending
             };
         }
-        if !self.scrub_ce.active || bytes == 0 {
+        if bytes == 0 {
+            return ScrubCeOutcome::Unavailable;
+        }
+        if !self.scrub_ce.active
+            && self.scrub_ce.init_retry_pending
+            && !self.ce_topo_hw_dirty
+            && !self.ce_topo_switch_pending
+        {
+            self.init_scrub_ce(runlists);
+        }
+        if !self.scrub_ce.active {
             return ScrubCeOutcome::Unavailable;
         }
         let mut rem = bytes;
@@ -6088,6 +6105,7 @@ impl LiveEngine {
     pub fn deactivate(&mut self) -> bool {
         self.scrub_ce.active = false;
         self.scrub_ce.retire_pending = false;
+        self.scrub_ce.init_retry_pending = false;
         let gv100_bar1_clean = self.restore_bar1_extended_pde1().is_ok();
         self.disable_replayable_fault_buffer();
         self.disarm_pgraph_irq();
@@ -7336,24 +7354,45 @@ impl LiveEngine {
     /// the shared stock-580.196.07 sequence (`gv100_irq_service::clear_pgraph_exceptions`)
     /// so `NV_PGRAPH_INTR` bit 21 (`0x200000`) deasserts and FECS can preempt cleanly.
     #[inline(never)]
-    pub fn rc_clear_pgraph_exceptions(&mut self) {
+    pub fn rc_clear_pgraph_exceptions(&mut self) -> bool {
         if !self.active || self.pci.is_null() {
-            return;
+            return false;
         }
-        let _ = clear_pgraph_exceptions(self, true);
+        let mut ok = clear_pgraph_exceptions(self, true).is_ok();
         // Acknowledge PGRAPH_INTR and ensure PGRAPH_FIFO is enabled.
+        let mut intr_cleared = false;
         for _ in 0..16 {
-            let gr_intr = self.rd32(0x40_0100);
-            if gr_intr == 0 || gr_intr == u32::MAX {
+            let Ok(gr_intr) = self.pci_read32_checked(0x40_0100) else {
+                ok = false;
+                break;
+            };
+            if gr_intr == 0 {
+                intr_cleared = true;
                 break;
             }
-            self.wr32(0x40_0100, gr_intr);
-            let ctl = self.rd32(0x40_0500);
-            if ctl != u32::MAX && (ctl & 1) == 0 {
-                self.wr32(0x40_0500, ctl | 1);
+            if gr_intr == u32::MAX {
+                ok = false;
+                break;
+            }
+            if self.pci_write32_checked(0x40_0100, gr_intr).is_err() {
+                ok = false;
+                break;
+            }
+            match self.pci_read32_checked(0x40_0500) {
+                Ok(ctl) if ctl != u32::MAX && (ctl & 1) == 0 => {
+                    if self.pci_write32_checked(0x40_0500, ctl | 1).is_err() {
+                        ok = false;
+                        break;
+                    }
+                }
+                Ok(u32::MAX) | Err(_) => {
+                    ok = false;
+                    break;
+                }
+                Ok(_) => {}
             }
         }
-        self.flush_bus();
+        self.flush_bus_checked().is_ok() && ok && intr_cleared
     }
 
     /// Clears post-fault HUB/PFIFO/PGRAPH exception interrupts, resets stuck PGRAPH ctxsw
@@ -7600,12 +7639,12 @@ impl LiveEngine {
                 }
                 self.wr32(0x40_0100, 0x10);
             }
-            if (gr_intr & 0x0020_0000) != 0 {
-                let _ = clear_pgraph_exceptions(self, false);
+            let mut ack_mask = gr_intr & !0x10;
+            if (gr_intr & 0x0020_0000) != 0 && clear_pgraph_exceptions(self, false).is_err() {
+                ack_mask &= !0x0020_0000;
             }
-            let other = gr_intr & !0x10;
-            if other != 0 {
-                self.wr32(0x40_0100, other);
+            if ack_mask != 0 {
+                self.wr32(0x40_0100, ack_mask);
             }
             let ctl = self.rd32(0x40_0500);
             if (ctl & 1) == 0 {
@@ -7728,14 +7767,14 @@ impl LiveEngine {
                 let _ = crate::bar2_io::read32(self.pci, flush_va as u32)?;
             }
         }
-        self.flush_bus_checked()?;
+        self.flush_gv100_bar1_bus_checked()?;
         self.wait_gv100_mmu(0x00ff_0000)?;
         let root = plan.page_directory();
         self.pci_write32_checked(0x10_0cb8, ((root >> 12) as u32) << 4)?;
         self.pci_write32_checked(0x10_0cec, ((root >> 40) as u32) & 0xf_ffff)?;
         self.pci_write32_checked(0x10_0cbc, 0x8000_0005)?;
         self.wait_gv100_mmu(0x8000)?;
-        self.flush_bus_checked()
+        self.flush_gv100_bar1_bus_checked()
     }
 
     #[inline(never)]
@@ -7851,6 +7890,39 @@ impl LiveEngine {
         }
     }
 
+    /// Retries PTE sparsification for all slots already marked `unmap_pending`, leaving live
+    /// slots untouched. Returns `(any_bar2_write, any_pramin_write)`.
+    #[inline(never)]
+    fn unmap_pending_method_buf_slots(
+        &mut self,
+        plan: &nv_rs_core::mmu::bar2_setup::Plan,
+    ) -> (bool, bool) {
+        let bytes = self.method_buf_bytes;
+        let len = self.method_bufs.len();
+        let mut any_bar2_write = false;
+        let mut any_pramin_write = false;
+        for idx in 0..len {
+            let (needs_unmap, va) = {
+                let slot = &self.method_bufs.as_slice()[idx];
+                (slot.unmap_pending, slot.va)
+            };
+            if needs_unmap {
+                let (all_ok, pramin) = self.bar2_unmap_method_buf_pages(plan, va, bytes);
+                if pramin {
+                    any_pramin_write = true;
+                } else {
+                    any_bar2_write = true;
+                }
+                if all_ok {
+                    let slot = &mut self.method_bufs.as_mut_slice()[idx];
+                    slot.unmap_pending = false;
+                    slot.inv_pending = true;
+                }
+            }
+        }
+        (any_bar2_write, any_pramin_write)
+    }
+
     /// Allocates or recycles one `method_buf_bytes` (16 KiB on GV100) VRAM fault method buffer
     /// and writes its hidden-BAR2 PTEs without issuing the BAR2 flush/TLB invalidate yet.
     ///
@@ -7867,6 +7939,17 @@ impl LiveEngine {
         let bytes_u64 = u64::from(bytes);
         if bytes < 0x1000 || (bytes & 0xfff) != 0 {
             return Err(status::INVALID_STATE);
+        }
+        // Retry any deferred rollback/unmap cleanup from earlier I/O failures so recovered
+        // BAR2 slots become reusable before falling through to new hidden-BAR2 allocation.
+        if self
+            .method_bufs
+            .as_slice()
+            .iter()
+            .any(|s| s.unmap_pending || s.inv_pending)
+        {
+            let _ = self.unmap_pending_method_buf_slots(plan);
+            let _ = self.flush_pending_method_buf_invalidations(plan, false);
         }
         let mut reuse_idx: Option<usize> = None;
         for (idx, slot) in self.method_bufs.as_slice().iter().enumerate() {
@@ -7975,32 +8058,12 @@ impl LiveEngine {
         let Some(plan) = self.bar2_plan else {
             return !self.has_live_or_pending_method_bufs();
         };
-        let bytes = self.method_buf_bytes;
-        let len = self.method_bufs.len();
-        let mut any_bar2_write = false;
-        let mut any_pramin_write = false;
-        for idx in 0..len {
-            let (needs_unmap, va) = {
-                let slot = &mut self.method_bufs.as_mut_slice()[idx];
-                if slot.in_use && group.is_none_or(|target| slot.group == target) && !slot.inv_pending {
-                    slot.unmap_pending = true;
-                }
-                (slot.unmap_pending, slot.va)
-            };
-            if needs_unmap {
-                let (all_ok, pramin) = self.bar2_unmap_method_buf_pages(&plan, va, bytes);
-                if pramin {
-                    any_pramin_write = true;
-                } else {
-                    any_bar2_write = true;
-                }
-                if all_ok {
-                    let slot = &mut self.method_bufs.as_mut_slice()[idx];
-                    slot.unmap_pending = false;
-                    slot.inv_pending = true;
-                }
+        for slot in self.method_bufs.as_mut_slice().iter_mut() {
+            if slot.in_use && group.is_none_or(|target| slot.group == target) && !slot.inv_pending {
+                slot.unmap_pending = true;
             }
         }
+        let (any_bar2_write, any_pramin_write) = self.unmap_pending_method_buf_slots(&plan);
         let allow_pramin_flush = !any_bar2_write && (any_pramin_write || group.is_none());
         let inv_ok = self.flush_pending_method_buf_invalidations(&plan, allow_pramin_flush);
         if group.is_none() {
@@ -10067,7 +10130,7 @@ impl LiveEnginePool {
                     // Never shrink PCE2LCE out from under a client that currently owns a live
                     // or unretired channel on a soon-to-be-stubbed LCE (#735).
                     if (user_ce_runlists & removed_runlists) == 0 {
-                        if eng.scrub_ce.active {
+                        if eng.scrub_ce.active || eng.scrub_ce.init_retry_pending {
                             eng.ce_topo_restart_scrub = true;
                         }
                         let quiesced = !scrub_owned || eng.stop_scrub_ce(runlists);

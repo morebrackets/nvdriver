@@ -181,7 +181,14 @@ pub fn clear_pgraph_exceptions(
     io: &mut impl RegisterIo,
     force_all: bool,
 ) -> Result<PgraphExceptionSummary, NvStatus> {
-    let ex = io.read32(PGRAPH_EXCEPTION)?;
+    let ex = if force_all {
+        // In forced RC recovery, every exception source register is cleared
+        // unconditionally regardless of the summary word; do not let a failed
+        // summary read abort the forced clears.
+        io.read32(PGRAPH_EXCEPTION).unwrap_or(0)
+    } else {
+        io.read32(PGRAPH_EXCEPTION)?
+    };
     if !force_all && ex == u32::MAX {
         return Ok(PgraphExceptionSummary {
             exception: u32::MAX,
@@ -231,9 +238,13 @@ pub fn clear_pgraph_exceptions(
     }
 
     // FECS Falcon ECC status (`_nv032018rm`, bit 31 = RESET).
-    let fecs_ecc = io.read32(FECS_ECC_STATUS)?;
-    if fecs_ecc != 0 && fecs_ecc != u32::MAX {
+    if force_all {
         io.write32(FECS_ECC_STATUS, PGRAPH_ECC_RESET_BIT31)?;
+    } else {
+        let fecs_ecc = io.read32(FECS_ECC_STATUS)?;
+        if fecs_ecc != 0 && fecs_ecc != u32::MAX {
+            io.write32(FECS_ECC_STATUS, PGRAPH_ECC_RESET_BIT31)?;
+        }
     }
 
     if (eff & PGRAPH_EX_GPC) != 0 {
@@ -275,7 +286,7 @@ pub fn clear_pgraph_exceptions(
 }
 
 /// Result of one storm-guarded top/bottom IRQ service pass.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ServiceOutcome {
     pub pfifo_serviced: u32,
     pub pgraph_serviced: u32,
@@ -330,12 +341,19 @@ impl StormGuardedServicer {
     /// services PFIFO (`0x2100`/`0x2a00`) and PGRAPH (`0x400100` + SW methods),
     /// then verifies `NV_PMC_INTR_0 & active_mask` cleared before re-arming `XVE_EOI` + `0x160`.
     pub fn thread_service(&mut self, io: &mut impl RegisterIo) -> Result<ServiceOutcome, NvStatus> {
-        let mut pfifo_serviced = 0u32;
-        let mut pgraph_serviced = 0u32;
-        let mut sw_methods_serviced = 0u32;
-        let mut pgraph_exception = 0u32;
-        let mut pgraph_exception_detail = 0u32;
+        let mut outcome = ServiceOutcome::default();
+        self.thread_service_into(io, &mut outcome)?;
+        Ok(outcome)
+    }
 
+    /// Accumulates serviced interrupt and exception telemetry into `outcome` as each source is
+    /// cleared so callers retrying a transient `XVE_EOI` / rearm error keep telemetry for
+    /// exceptions already cleared on an earlier attempt.
+    pub fn thread_service_into(
+        &mut self,
+        io: &mut impl RegisterIo,
+        outcome: &mut ServiceOutcome,
+    ) -> Result<(), NvStatus> {
         if (self.active_mask & PMC_BIT_PFIFO) != 0 {
             let fifo = io.read32(PFIFO_INTR_0)?;
             if (fifo & 0x4000_0000) != 0 {
@@ -349,7 +367,7 @@ impl StormGuardedServicer {
             if other_fifo != 0 {
                 io.write32(PFIFO_INTR_0, other_fifo)?;
             }
-            pfifo_serviced = fifo;
+            outcome.pfifo_serviced |= fifo;
         }
 
         if (self.active_mask & PMC_BIT_PGRAPH) != 0 {
@@ -358,7 +376,7 @@ impl StormGuardedServicer {
                 if gr_intr == 0 {
                     break;
                 }
-                pgraph_serviced |= gr_intr;
+                outcome.pgraph_serviced |= gr_intr;
                 if (gr_intr & PGRAPH_INTR_SW_METHOD) != 0 {
                     let trap_addr = io.read32(PGRAPH_TRAPPED_ADDR)?;
                     let trap_data = io.read32(PGRAPH_TRAPPED_DATA_LO)?;
@@ -403,13 +421,13 @@ impl StormGuardedServicer {
                         _ => {}
                     }
                     io.write32(PGRAPH_INTR, PGRAPH_INTR_SW_METHOD)?;
-                    sw_methods_serviced += 1;
+                    outcome.sw_methods_serviced = outcome.sw_methods_serviced.saturating_add(1);
                 }
                 if (gr_intr & PGRAPH_INTR_EXCEPTION) != 0 {
                     let summary = clear_pgraph_exceptions(io, false)?;
-                    pgraph_exception |= summary.exception;
-                    if pgraph_exception_detail == 0 {
-                        pgraph_exception_detail = summary.gpc_detail;
+                    outcome.pgraph_exception |= summary.exception;
+                    if outcome.pgraph_exception_detail == 0 {
+                        outcome.pgraph_exception_detail = summary.gpc_detail;
                     }
                 }
                 let other = gr_intr & !PGRAPH_INTR_SW_METHOD;
@@ -447,7 +465,6 @@ impl StormGuardedServicer {
         // Storm breaker: any bit still asserted in NV_PMC_INTR_0 is quarantined out of
         // active_mask, EXCEPT a newly arrived PGRAPH SW-method trap (`PGRAPH_INTR == 0x10`)
         // that landed before the `PMC_INTR_0` recheck.
-        let _ = sw_methods_serviced;
         let mut remaining = io.read32(PMC_INTR_0)? & self.active_mask;
         if (remaining & PMC_BIT_PGRAPH) != 0 {
             let fresh_gr = io.read32(PGRAPH_INTR)?;
@@ -460,6 +477,8 @@ impl StormGuardedServicer {
             self.stuck_mask |= remaining;
             io.write32(PMC_INTR_EN_CLEAR_0, remaining)?;
         }
+        outcome.stuck_mask = self.stuck_mask;
+        outcome.rearmed_mask = self.active_mask;
 
         if self.active_mask != 0 {
             io.write32(XVE_EOI, 0)?;
@@ -468,15 +487,7 @@ impl StormGuardedServicer {
         }
 
         self.total_serviced = self.total_serviced.saturating_add(1);
-        Ok(ServiceOutcome {
-            pfifo_serviced,
-            pgraph_serviced,
-            sw_methods_serviced,
-            pgraph_exception,
-            pgraph_exception_detail,
-            stuck_mask: self.stuck_mask,
-            rearmed_mask: self.active_mask,
-        })
+        Ok(())
     }
 }
 
@@ -771,5 +782,125 @@ mod tests {
             assert_eq!(gpu.get(reg), 0);
         }
         assert_eq!(gpu.get(0x0040_8944), 0);
+    }
+
+    #[test]
+    fn clear_pgraph_exceptions_force_all_survives_summary_read_error() {
+        struct FailingSummaryGpu {
+            base: FakeGpu,
+            fail_be_write: bool,
+        }
+        impl RegisterIo for FailingSummaryGpu {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == PGRAPH_EXCEPTION || offset == FECS_ECC_STATUS {
+                    return Err(NvStatus(0x28));
+                }
+                self.base.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if self.fail_be_write && offset == 0x0040_8944 {
+                    return Err(NvStatus(0x28));
+                }
+                self.base.write32(offset, value)
+            }
+        }
+
+        let mut gpu = FailingSummaryGpu {
+            base: FakeGpu::new(),
+            fail_be_write: false,
+        };
+        let summary = clear_pgraph_exceptions(&mut gpu, true).unwrap();
+        assert_eq!(summary.exception, 0);
+        assert_eq!(gpu.base.get(FECS_ECC_STATUS), PGRAPH_ECC_RESET_BIT31);
+        for reg in BCAST_SM_ECC_STATUS_REGS {
+            assert_eq!(gpu.base.get(reg), PGRAPH_HWW_RESET_BIT30);
+        }
+        assert_eq!(gpu.base.get(0x0040_8944), PGRAPH_HWW_RESET_BIT30);
+
+        // Actual source-register write failures must still propagate in force_all mode.
+        let mut failing_write_gpu = FailingSummaryGpu {
+            base: FakeGpu::new(),
+            fail_be_write: true,
+        };
+        assert_eq!(
+            clear_pgraph_exceptions(&mut failing_write_gpu, true),
+            Err(NvStatus(0x28))
+        );
+    }
+
+    #[test]
+    fn thread_service_into_preserves_exception_telemetry_across_eoi_retry() {
+        struct FlakyEoiGpu {
+            base: FakeGpu,
+            lrf_ecc_pending: bool,
+            fail_first_eoi: bool,
+        }
+        impl RegisterIo for FlakyEoiGpu {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    PGRAPH_INTR => {
+                        let mut v = self.base.get(PGRAPH_INTR);
+                        if self.lrf_ecc_pending {
+                            v |= PGRAPH_INTR_EXCEPTION;
+                        }
+                        Ok(v)
+                    }
+                    PGRAPH_EXCEPTION => {
+                        if self.lrf_ecc_pending {
+                            Ok(PGRAPH_EX_GPC)
+                        } else {
+                            Ok(0)
+                        }
+                    }
+                    PMC_INTR_0 => {
+                        let mut pmc = self.base.stuck_pmc;
+                        if self.read32(PGRAPH_INTR)? != 0 {
+                            pmc |= PMC_BIT_PGRAPH;
+                        }
+                        Ok(pmc)
+                    }
+                    _ => self.base.read32(offset),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == 0x0041_9b58 && (value & PGRAPH_HWW_RESET_BIT30) != 0 {
+                    self.lrf_ecc_pending = false;
+                }
+                if offset == XVE_EOI && self.fail_first_eoi {
+                    self.fail_first_eoi = false;
+                    return Err(NvStatus(0x65));
+                }
+                self.base.write32(offset, value)
+            }
+        }
+
+        let mut gpu = FlakyEoiGpu {
+            base: FakeGpu::new(),
+            lrf_ecc_pending: true,
+            fail_first_eoi: true,
+        };
+        let gpc2_tpc1 = 0x0050_4000 + 2 * 0x8000 + 0x800;
+        gpu.base.set(PGRAPH_EXCEPTION1, 1 << 2);
+        gpu.base.set(gpc2_tpc1 + 0x508, 0x2);
+        gpu.base.set(gpc2_tpc1 + 0x358, 0x1234);
+        gpu.base.set(gpc2_tpc1 + 0x614, 0x56);
+
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+        let mut outcome = ServiceOutcome::default();
+        // Attempt 1 clears the exception, then fails at XVE_EOI.
+        let mut attempt1 = svc;
+        assert_eq!(
+            attempt1.thread_service_into(&mut gpu, &mut outcome),
+            Err(NvStatus(0x65))
+        );
+        // Attempt 2 finds hardware cleared, rearms cleanly, and retains captured exception telemetry.
+        let mut attempt2 = svc;
+        assert!(attempt2.thread_service_into(&mut gpu, &mut outcome).is_ok());
+        svc = attempt2;
+        assert_eq!(svc.active_mask, PMC_BIT_PGRAPH);
+        assert_eq!(outcome.pgraph_serviced, PGRAPH_INTR_EXCEPTION);
+        assert_eq!(outcome.pgraph_exception, PGRAPH_EX_GPC);
+        assert_eq!(outcome.pgraph_exception_detail, 0x2156_1234);
+        assert_eq!(outcome.rearmed_mask, PMC_BIT_PGRAPH);
     }
 }

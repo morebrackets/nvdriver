@@ -707,16 +707,19 @@ mod tests {
             lcs2: u32,
             lcs2_writes: u32,
             retrain_strobes: u32,
+            post_strobe_lcs_reads: u32,
         }
         impl RegisterIo for RestoreFailRegs {
             fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
                 match offset {
                     NV_XVE_LINK_CONTROL_STATUS => {
                         if self.retrain_strobes > 0 {
-                            Err(NvStatus(0x20))
-                        } else {
-                            Ok(self.lcs)
+                            self.post_strobe_lcs_reads += 1;
+                            if self.post_strobe_lcs_reads == 1 {
+                                return Err(NvStatus(0x20));
+                            }
                         }
+                        Ok(self.lcs)
                     }
                     NV_XVE_LINK_CONTROL_STATUS_2 => Ok(self.lcs2),
                     _ => Ok(0),
@@ -747,6 +750,7 @@ mod tests {
             lcs2: 3,
             lcs2_writes: 0,
             retrain_strobes: 0,
+            post_strobe_lcs_reads: 0,
         };
         let err = bif.transition_link_speed_with_retrain_tracked(
             &mut rf,

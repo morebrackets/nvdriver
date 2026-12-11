@@ -110,6 +110,7 @@ pub struct KernelGpu {
     // could not confirm full restoration, so a subsequent session or device removal can retry.
     retained_gv100_p0: Cell<Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>>,
     retained_gv100_pmu_volt: Cell<Option<PendingPmuVoltRestore>>,
+    retained_gv100_idle_pcie_gen: Cell<Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>>,
 }
 
 /// Exact `nv_pm_action_t` values from 580.178.04 `rm_power_management` (`0x6ee4bd0`)
@@ -965,6 +966,32 @@ impl LockedGpuRegisters {
             sync_durable_gv100_recovery(gpu);
         }
     }
+    pub(crate) fn retained_gv100_idle_pcie_gen(
+        &self,
+    ) -> Option<nv_rs_core::gpu::pcie_bif::PcieSpeed> {
+        unsafe {
+            (*self.registers.gpu.raw.as_ptr())
+                .retained_gv100_idle_pcie_gen
+                .get()
+        }
+    }
+    pub(crate) fn retain_gv100_idle_pcie_gen(
+        &mut self,
+        speed: nv_rs_core::gpu::pcie_bif::PcieSpeed,
+    ) {
+        unsafe {
+            (*self.registers.gpu.raw.as_ptr())
+                .retained_gv100_idle_pcie_gen
+                .set(Some(speed));
+        }
+    }
+    pub(crate) fn clear_retained_gv100_idle_pcie_gen(&mut self) {
+        unsafe {
+            (*self.registers.gpu.raw.as_ptr())
+                .retained_gv100_idle_pcie_gen
+                .set(None);
+        }
+    }
     pub(crate) fn probe_inputs(&self) -> Result<(PciIdentity, BootRegisters), i32> {
         Ok((
             self.registers.gpu.pci_identity()?,
@@ -1164,6 +1191,7 @@ impl KernelGpu {
                 gv100_slot_owned: Cell::new(false),
                 retained_gv100_p0: Cell::new(None),
                 retained_gv100_pmu_volt: Cell::new(None),
+                retained_gv100_idle_pcie_gen: Cell::new(None),
             })
         }
     }
@@ -1305,6 +1333,10 @@ impl KernelGpu {
             ptr::write(
                 ptr::addr_of_mut!((*storage).retained_gv100_pmu_volt),
                 self.retained_gv100_pmu_volt,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).retained_gv100_idle_pcie_gen),
+                self.retained_gv100_idle_pcie_gen,
             );
         }
     }
@@ -2155,12 +2187,30 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_gv100_p0_restore(storage: *mut KernelGp
                 (*storage).retained_gv100_p0.set(None);
             }
         }
+        if let Some(orig_speed) = (*storage).retained_gv100_idle_pcie_gen.get() {
+            let mut io = DirectPciRegIo((*storage).pci.as_ptr());
+            let bif = nv_rs_core::gpu::pcie_bif::PcieBifState::new(
+                nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+            );
+            if matches!(
+                bif.transition_link_speed_with_retrain_tracked(
+                    &mut io,
+                    orig_speed,
+                    orig_speed,
+                    |us| nv_rs_os_busy_us(us),
+                ),
+                Ok((_, after)) if after >= orig_speed
+            ) {
+                (*storage).retained_gv100_idle_pcie_gen.set(None);
+            }
+        }
         let rem_p0 = (*storage).retained_gv100_p0.take();
         let rem_volt = (*storage).retained_gv100_pmu_volt.take();
+        let rem_pcie = (*storage).retained_gv100_idle_pcie_gen.get();
         if (*storage).gv100_slot_owned.replace(false) {
             handoff_gv100_recovery_at_removal((*storage).gv100_owner_gen, rem_p0, rem_volt);
         }
-        if rem_p0.is_some() {
+        if rem_p0.is_some() || rem_pcie.is_some() {
             -5
         } else if rem_volt.is_some() {
             -11

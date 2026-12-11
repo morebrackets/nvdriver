@@ -313,6 +313,20 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
     }
 }
 
+/// Updates whether the GPU's idle P-state governor is currently holding a P8 low-power state.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn set_live_pstate_low_power(gpu_id: u32, low_power: bool) {
+    unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return;
+        }
+        if let Some(f) = (*node_ptr).gpus.facts_mut(gpu_id) {
+            f.live_pstate_low_power = low_power;
+        }
+    }
+}
+
 /// Bytes of a GV100's video memory its BAR1 identity window maps from VRAM 0 (`bar1_bringup`'s
 /// initial window — 252 MiB on 256 MiB BAR1 SKUs, 2 GiB - 2 MiB on >= 2 GiB BAR1 SKUs —
 /// or what `extend_bar1_identity_map` extended it to); 0 without a window.

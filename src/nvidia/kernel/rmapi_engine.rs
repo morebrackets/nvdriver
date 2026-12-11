@@ -5923,6 +5923,9 @@ impl LiveEngine {
             && !self.ce_topo_switch_pending
         {
             self.init_scrub_ce(runlists);
+            if self.scrub_ce.retire_pending {
+                return ScrubCeOutcome::RetirePending;
+            }
         }
         if !self.scrub_ce.active {
             return ScrubCeOutcome::Unavailable;

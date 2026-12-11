@@ -357,10 +357,15 @@ impl IdlePstateGovernor {
         self.idle_secs = self.idle_secs.saturating_add(1);
         if self.mode == IdlePstateMode::LowPower {
             self.total_idle_secs = self.total_idle_secs.saturating_add(1);
-            if self.applied_idle_ndiv != Some(idle_ndiv)
-                && apply_clock(IdlePstateMode::LowPower, idle_ndiv)
-            {
-                self.applied_idle_ndiv = Some(idle_ndiv);
+            if self.applied_idle_ndiv != Some(idle_ndiv) {
+                if apply_clock(IdlePstateMode::LowPower, idle_ndiv) {
+                    self.applied_idle_ndiv = Some(idle_ndiv);
+                } else {
+                    // A failed live reconfiguration may have partially mutated hardware
+                    // (e.g. rail or fabric clocks before GPC readback failed); clear the
+                    // cached NDIV so even reverting to the previous target reapplies.
+                    self.applied_idle_ndiv = None;
+                }
             }
             return None;
         }

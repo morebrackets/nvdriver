@@ -3851,10 +3851,18 @@ fn run_runtime_engines(
                                                                 regs, wake_ndiv,
                                                             )
                                                         {
-                                                            tick_aux.wake_pending = false;
-                                                            idle_applied =
-                                                                Some((mode, cur_ndiv, cur_duty));
-                                                            true
+                                                            if nv_rs_core::gpu::gv100_p0_boost::read_gv100_gpc_nafll_ndiv(regs)
+                                                                == Some(cur_ndiv)
+                                                            {
+                                                                tick_aux.wake_pending = false;
+                                                                idle_applied =
+                                                                    Some((mode, cur_ndiv, cur_duty));
+                                                                true
+                                                            } else {
+                                                                tick_aux.wake_pending = true;
+                                                                idle_failed = true;
+                                                                false
+                                                            }
                                                         } else {
                                                             tick_aux.wake_pending = true;
                                                             idle_failed = true;
@@ -4155,46 +4163,66 @@ fn run_runtime_engines(
                                                         ..
                                                     } => {
                                                         let eff_gpc = saved.cur_gpc_ndiv;
-                                                        applied_gpc_ndiv = eff_gpc;
-                                                        boost_dirty = false;
-                                                        if eff_gpc < prev_gpc {
-                                                            if let (Some(cur_v), Some(dst_v)) =
-                                                                (live_volt_uv, desired_volt_uv)
-                                                            {
-                                                                if dst_v < cur_v {
-                                                                    #[cfg(not(nv_rs_edu_guest))]
-                                                                    {
-                                                                        let mut pio = PmuIo {
-                                                                            registers: &mut *regs,
-                                                                            parts: unsafe { &mut *parts_ptr },
-                                                                        };
-                                                                        live_volt_uv =
-                                                                            runtime_pmu_volt_step_live(
-                                                                                &mut pio,
-                                                                                Some(cur_v),
-                                                                                dst_v,
-                                                                            );
+                                                        let gpc_confirmed = nv_rs_core::gpu::gv100_p0_boost::read_gv100_gpc_nafll_ndiv(regs)
+                                                            == Some(eff_gpc);
+                                                        if !gpc_confirmed {
+                                                            // Clock write was not confirmed by hardware
+                                                            // readback: retain current rail and retry.
+                                                            boost_dirty = true;
+                                                            if let Some(ref mut st) = p0_restore {
+                                                                st.sync_after_failed_boost(regs);
+                                                            } else {
+                                                                let mut st = match p0_baseline {
+                                                                    Some(base) => {
+                                                                        saved.with_baseline(base)
                                                                     }
-                                                                    if live_volt_uv.is_some_and(|v| v <= dst_v) {
-                                                                        pending_volt_drop_uv = None;
-                                                                    } else {
-                                                                        pending_volt_drop_uv = Some(dst_v);
+                                                                    None => saved,
+                                                                };
+                                                                st.sync_after_failed_boost(regs);
+                                                                p0_restore = Some(st);
+                                                            }
+                                                        } else {
+                                                            applied_gpc_ndiv = eff_gpc;
+                                                            boost_dirty = false;
+                                                            if eff_gpc < prev_gpc {
+                                                                if let (Some(cur_v), Some(dst_v)) =
+                                                                    (live_volt_uv, desired_volt_uv)
+                                                                {
+                                                                    if dst_v < cur_v {
+                                                                        #[cfg(not(nv_rs_edu_guest))]
+                                                                        {
+                                                                            let mut pio = PmuIo {
+                                                                                registers: &mut *regs,
+                                                                                parts: unsafe { &mut *parts_ptr },
+                                                                            };
+                                                                            live_volt_uv =
+                                                                                runtime_pmu_volt_step_live(
+                                                                                    &mut pio,
+                                                                                    Some(cur_v),
+                                                                                    dst_v,
+                                                                                );
+                                                                        }
+                                                                        if live_volt_uv.is_some_and(|v| v <= dst_v) {
+                                                                            pending_volt_drop_uv = None;
+                                                                        } else {
+                                                                            pending_volt_drop_uv = Some(dst_v);
+                                                                        }
                                                                     }
                                                                 }
                                                             }
-                                                        }
-                                                        if let Some(ref mut st) = p0_restore {
-                                                            st.cur_gpc_ndiv = eff_gpc;
-                                                            st.cur_vid_duty = saved.cur_vid_duty;
-                                                            st.max_gpc_ndiv =
-                                                                st.max_gpc_ndiv.max(eff_gpc);
-                                                        } else {
-                                                            p0_restore = Some(match p0_baseline {
-                                                                Some(base) => {
-                                                                    saved.with_baseline(base)
-                                                                }
-                                                                None => saved,
-                                                            });
+                                                            if let Some(ref mut st) = p0_restore {
+                                                                st.cur_gpc_ndiv = eff_gpc;
+                                                                st.cur_vid_duty = saved.cur_vid_duty;
+                                                                st.max_gpc_ndiv =
+                                                                    st.max_gpc_ndiv.max(eff_gpc);
+                                                            } else {
+                                                                p0_restore = Some(match p0_baseline {
+                                                                    Some(base) => {
+                                                                        saved.with_baseline(base)
+                                                                    }
+                                                                    None => saved,
+                                                                });
+                                                            }
                                                         }
                                                     }
                                                     nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Disabled
@@ -4221,6 +4249,7 @@ fn run_runtime_engines(
                                             // even when NDIV is unchanged, provided the verified
                                             // live clock still permits `drop_v`.
                                             if volt_raised && pmu_volt_loaded {
+                                                let hw_gpc = nv_rs_core::gpu::gv100_p0_boost::read_gv100_gpc_nafll_ndiv(regs);
                                                 let min_safe_v =
                                                     pmu_volt::target_volt_uv_for_ndiv(live_gpc)
                                                         .max(base_volt_floor);
@@ -4228,6 +4257,13 @@ fn run_runtime_engines(
                                                     || live_volt_uv.is_some_and(|v| v <= drop_v)
                                                 {
                                                     pending_volt_drop_uv = None;
+                                                } else if hw_gpc != Some(live_gpc) {
+                                                    // Live hardware clock is unconfirmed or differs
+                                                    // from `live_gpc`: keep current rail and retry clock.
+                                                    boost_dirty = true;
+                                                    if let Some(ref mut st) = p0_restore {
+                                                        st.sync_after_failed_boost(regs);
+                                                    }
                                                 } else {
                                                     #[cfg(not(nv_rs_edu_guest))]
                                                     {
@@ -5285,7 +5321,7 @@ fn effective_v100_p0_gpc_ndiv(
     pci: *mut c_void,
     vbios_vf: Option<nv_rs_core::gpu::gv100_pmu_tables::Gv100VbiosVfProfile>,
 ) -> u16 {
-    let raw = {
+    let raw: u32 = {
         let mut dom = 0u16;
         let mut bus = 0u8;
         let mut dev = 0u8;
@@ -5299,12 +5335,12 @@ fn effective_v100_p0_gpc_ndiv(
             if let Some(val) = nv_rs_core::gpu::hbm_clock::parse_bdf_clock_override_bytes(
                 bytes, dom, bus, dev, func,
             ) {
-                mapped = Some(val.min(511) as u16);
+                mapped = Some(val);
             }
         }
-        mapped.unwrap_or_else(|| unsafe { nv_rs_v100_p0_gpc_ndiv() }.min(511) as u16)
+        mapped.unwrap_or_else(|| unsafe { nv_rs_v100_p0_gpc_ndiv() })
     };
-    if raw == nv_rs_core::gpu::gv100_p0_boost::AUTO_VBIOS_GPC_NDIV {
+    if raw == u32::from(nv_rs_core::gpu::gv100_p0_boost::AUTO_VBIOS_GPC_NDIV) {
         // Cap automatic open-loop `SW_OVERRIDE_NDIV` boost at `DEFAULT_P0_GPC_NDIV`
         // (`1425 MHz` / `190` on V100-SXM2, `1380 MHz` / `184` on V100-PCIe): rigid
         // `SW_OVERRIDE_NDIV` bypasses GV100 hardware NAFLL ADC/LUT `di/dt` voltage-droop
@@ -5312,8 +5348,12 @@ fn effective_v100_p0_gpc_ndiv(
         // under dense SM70 Tensor Core bursts. Explicit `v100_p0_gpc_ndiv=204` still works.
         let max_auto = nv_rs_core::gpu::gv100_p0_boost::DEFAULT_P0_GPC_NDIV;
         vbios_vf.map_or(max_auto, |vf| vf.boost_gpc_ndiv.min(max_auto))
+    } else if raw <= u32::from(nv_rs_core::gpu::gv100_p0_boost::MAX_SAFE_GPC_NDIV) {
+        raw as u16
     } else {
-        raw
+        // Reject out-of-range positive requests (such as 512) before any narrowing cast so
+        // they never alias `AUTO_VBIOS_GPC_NDIV` (511) or authorize automatic PMU scaling.
+        0
     }
 }
 

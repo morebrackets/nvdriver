@@ -175,7 +175,8 @@ pub const fn max_ndiv_for_volt_ceiling(requested_ndiv: u16, vbios_max_uv: u32) -
     }
     let ceiling = clamp_safe_volt_uv(vbios_max_uv);
     let floor = crate::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV;
-    if requested_ndiv < floor {
+    let max_safe = crate::gpu::gv100_p0_boost::MAX_SAFE_GPC_NDIV;
+    if requested_ndiv < floor || requested_ndiv > max_safe {
         return None;
     }
     let mut ndiv = requested_ndiv;

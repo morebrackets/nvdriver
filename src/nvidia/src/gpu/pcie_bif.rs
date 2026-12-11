@@ -289,23 +289,25 @@ impl PcieBifState {
         let lcs0 = io
             .read32(NV_XVE_LINK_CONTROL_STATUS)
             .map_err(|st| (st, None))?;
-        let before = PcieSpeed::from_raw(((lcs0 >> 16) & 0xf) as u8).unwrap_or(PcieSpeed::Gen1);
+        let entry_speed =
+            PcieSpeed::from_raw(((lcs0 >> 16) & 0xf) as u8).unwrap_or(PcieSpeed::Gen1);
         let effective = requested.min(self.max_speed).min(upstream_max);
-        let current = if (lcs0 & LINK_STATUS_TRAINING_BIT) != 0 {
-            // Never report a no-op match while an earlier (e.g. rollback) retrain is
-            // still in flight: wait for training to settle and inspect the final speed.
+        let before = if (lcs0 & LINK_STATUS_TRAINING_BIT) != 0 {
+            // Never report a no-op match or mid-training baseline while an earlier
+            // (e.g. rollback) retrain is still in flight: wait for training to settle
+            // and use the settled pre-change speed as `before`.
             Self::wait_for_link_training_clear(io, &mut delay_us)
-                .map_err(|st| (st, Some(before)))?;
+                .map_err(|st| (st, Some(entry_speed)))?;
             self.read_link_status(io)
-                .map_err(|st| (st, Some(before)))?
+                .map_err(|st| (st, Some(entry_speed)))?
                 .speed
         } else {
-            before
+            entry_speed
         };
-        if current == effective {
-            return Ok((before, current));
+        if before == effective {
+            return Ok((before, before));
         }
-        self.retrain_to_effective_speed(io, current, effective, delay_us)
+        self.retrain_to_effective_speed(io, before, effective, delay_us)
             .map(|(_, after)| (before, after))
             .map_err(|st| (st, Some(before)))
     }

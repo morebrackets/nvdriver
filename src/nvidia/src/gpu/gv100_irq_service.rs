@@ -322,6 +322,16 @@ impl StormGuardedServicer {
         Ok(())
     }
 
+    /// Clears only `mask` in the stall enable bank (`NV_PMC_INTR_EN_CLEAR_0 = 0x180`) and
+    /// flushes `NV_PMC_INTR_EN_0`, preserving the separate non-stall enable bank (`0x184`).
+    pub fn mask_stall(io: &mut impl RegisterIo, mask: u32) -> Result<(), NvStatus> {
+        if mask != 0 {
+            io.write32(PMC_INTR_EN_CLEAR_0, mask)?;
+            let _ = io.read32(PMC_INTR_EN_0)?;
+        }
+        Ok(())
+    }
+
     /// Hardirq top-half: checks `NV_PMC_INTR_0 & active_mask`; if non-zero, masks
     /// `active_mask` in `0x180`, flushes `0x140`, and returns `true` to wake thread.
     pub fn top_half(&self, io: &mut impl RegisterIo) -> Result<bool, NvStatus> {

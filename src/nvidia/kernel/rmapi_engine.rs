@@ -1522,7 +1522,7 @@ impl LiveEngine {
         let failed_mask = self.irq_servicer.active_mask;
         self.irq_servicer.stuck_mask |= failed_mask;
         self.irq_servicer.active_mask = 0;
-        let _ = StormGuardedServicer::mask_all(self);
+        let _ = StormGuardedServicer::mask_stall(self, failed_mask);
         self.irq_armed = false;
         unsafe {
             nv_rs_bringup_note(
@@ -6356,7 +6356,6 @@ impl LiveEngine {
             return;
         }
         self.scrub_ce.active = false;
-        self.scrub_ce.init_retry_pending = false;
         self.scrub_ce.gp_put = 0;
         self.scrub_ce.seq = 0;
         if !self.active
@@ -6532,6 +6531,7 @@ impl LiveEngine {
             Some(n) if n > 0 => match self.scrub_ce_submit(n, seq, 100_000, runlists) {
                 ScrubCeOutcome::Done => {
                     self.scrub_ce.seq = seq;
+                    self.scrub_ce.init_retry_pending = false;
                     unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 0) };
                 }
                 ScrubCeOutcome::Unavailable => {

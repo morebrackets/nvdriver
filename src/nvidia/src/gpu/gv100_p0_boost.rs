@@ -434,14 +434,22 @@ impl SavedP0State {
     /// case a pre-voltage clock reduction already lowered GPC.
     pub fn sync_after_failed_boost<R: RegisterIo>(&mut self, regs: &mut R) {
         self.cur_vid_duty = VID_DUTY_UNKNOWN;
-        let req = rd(regs, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ);
-        if !is_bus_error(req) {
-            let live = ((req >> 4) & 0x1ff) as u16;
+        if let Some(live) = read_gv100_gpc_nafll_ndiv(regs) {
             if (MIN_SAFE_GPC_NDIV..=MAX_SAFE_GPC_NDIV).contains(&live) {
                 self.cur_gpc_ndiv = live;
             }
         }
     }
+}
+
+/// Reads the live GV100 GPC NAFLL requested NDIV (`SW_FREQ_REQ[12:4]`), returning `None`
+/// on a bus/PRI error.
+pub fn read_gv100_gpc_nafll_ndiv<R: RegisterIo>(regs: &mut R) -> Option<u16> {
+    let req = rd(regs, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ);
+    if is_bus_error(req) {
+        return None;
+    }
+    Some(((req >> 4) & 0x1ff) as u16)
 }
 
 /// Captures the GPU's untouched pre-boost VBIOS hardware state (`VID0_PWM_0/1`,

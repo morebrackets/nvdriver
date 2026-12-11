@@ -2851,6 +2851,11 @@ fn run_runtime_engines(
                                         && p0_baseline.is_some()
                                         && io.registers.reserve_gv100_recovery_slot()
                                     {
+                                        if let Some(retained) = io.registers.retained_gv100_p0() {
+                                            p0_baseline = Some(retained);
+                                            p0_touched = true;
+                                            boost_dirty = true;
+                                        }
                                         if pending_pmu_volt.is_none() {
                                             pending_pmu_volt =
                                                 io.registers.retained_gv100_pmu_volt();
@@ -2880,7 +2885,7 @@ fn run_runtime_engines(
                                             };
                                             pending_pmu_volt = Some(pending);
                                             io.registers.retain_gv100_pmu_volt(pending);
-                                        } else if pending_pmu_volt.is_none() {
+                                        } else if !p0_touched && pending_pmu_volt.is_none() {
                                             // No voltage change occurred and no pending recovery
                                             // was inherited; release any empty reservation/pin now.
                                             io.registers.release_clean_gv100_recovery_slot();
@@ -2951,12 +2956,14 @@ fn run_runtime_engines(
                                             if !registers.reserve_gv100_recovery_slot() {
                                                 return None;
                                             }
-                                            if p0_baseline.is_none() {
-                                                p0_baseline = registers.retained_gv100_p0().or_else(|| {
-                                                    nv_rs_core::gpu::gv100_p0_boost::snapshot_gv100_p0_baseline(
-                                                        registers,
-                                                    )
-                                                });
+                                            if let Some(retained) = registers.retained_gv100_p0() {
+                                                p0_baseline = Some(retained);
+                                                p0_touched = true;
+                                                boost_dirty = true;
+                                            } else if p0_baseline.is_none() {
+                                                p0_baseline = nv_rs_core::gpu::gv100_p0_boost::snapshot_gv100_p0_baseline(
+                                                    registers,
+                                                );
                                             }
                                             if p0_baseline.is_none() {
                                                 boost_dirty = true;
@@ -3654,10 +3661,20 @@ fn run_runtime_engines(
                                                                     eff_idle_ndiv,
                                                                 )
                                                             {
-                                                                if volt_raised
+                                                                let gpc_readback =
+                                                                    nv_rs_core::gpu::gv100_p0_boost::read_gv100_gpc_nafll_ndiv(
+                                                                        regs,
+                                                                    );
+                                                                let target_verified = if volt_raised
                                                                     && pmu_volt_loaded
-                                                                    && cur_ndiv < eff_idle_ndiv
                                                                 {
+                                                                    cur_ndiv == eff_idle_ndiv
+                                                                        && gpc_readback
+                                                                            == Some(eff_idle_ndiv)
+                                                                } else {
+                                                                    gpc_readback == Some(cur_ndiv)
+                                                                };
+                                                                if !target_verified {
                                                                     idle_failed = true;
                                                                     false
                                                                 } else {

@@ -2848,6 +2848,7 @@ fn run_runtime_engines(
                                 let mut boost_dirty = p0_touched;
                                 let (volt_raised, mut live_volt_uv) =
                                     if startup_volt_uv != 0
+                                        && p0_baseline.is_some()
                                         && io.registers.reserve_gv100_recovery_slot()
                                     {
                                         if pending_pmu_volt.is_none() {
@@ -3714,6 +3715,7 @@ fn run_runtime_engines(
                                                                 && crate::adapter_start::effective_force_pcie_gen(
                                                                     regs.pci_token(),
                                                                 ) == 0
+                                                                && regs.reserve_gv100_recovery_slot()
                                                             {
                                                                 match step_idle_pcie_speed(
                                                                     regs,
@@ -3905,6 +3907,22 @@ fn run_runtime_engines(
                                             let saved_max = st.max_gpc_ndiv;
                                             let mut eff_max =
                                                 saved_max.min(tick_aux.wake_fallback_cap);
+                                            #[cfg(not(nv_rs_edu_guest))]
+                                            if tick_aux.wake_fallback_cap < u16::MAX
+                                                && unsafe {
+                                                    (*(*parts_ptr).persist.as_ptr())
+                                                        .transport
+                                                        .has_failed()
+                                                }
+                                            {
+                                                eff_max = match wake_pwm_fallback_cap(
+                                                    regs,
+                                                    boot_volt_cap,
+                                                ) {
+                                                    Some(hw_cap) => eff_max.min(hw_cap),
+                                                    None => eff_max.min(st.cur_gpc_ndiv),
+                                                };
+                                            }
                                             if effective_pl_mw != 0 && applied_gpc_ndiv > 0 {
                                                 eff_max = eff_max.min(applied_gpc_ndiv);
                                             }
@@ -4066,6 +4084,34 @@ fn run_runtime_engines(
                                                             &mut pending_pmu_volt,
                                                             &mut live_volt_uv,
                                                         );
+                                                        // In PWM fallback mode (after an idle FBQ
+                                                        // timeout), authorize power-cap recovery up
+                                                        // to `wake_fallback_cap` using a fresh valid
+                                                        // live PWM sample; reject `Unknown` samples
+                                                        // and targets above the verified ceiling.
+                                                        if !volt_up_ok
+                                                            && tick_aux.wake_fallback_cap < u16::MAX
+                                                            && unsafe {
+                                                                (*(*parts_ptr).persist.as_ptr())
+                                                                    .transport
+                                                                    .has_failed()
+                                                            }
+                                                        {
+                                                            if let Some(hw_cap) =
+                                                                wake_pwm_fallback_cap(
+                                                                    regs,
+                                                                    boot_volt_cap,
+                                                                )
+                                                            {
+                                                                if eff_pl_gpc
+                                                                    <= hw_cap.min(
+                                                                        tick_aux.wake_fallback_cap,
+                                                                    )
+                                                                {
+                                                                    volt_up_ok = true;
+                                                                }
+                                                            }
+                                                        }
                                                     }
                                                     if eff_pl_gpc > boot_volt_cap
                                                         && !rail_supports_ndiv(

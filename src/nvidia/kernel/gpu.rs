@@ -833,7 +833,7 @@ impl LockedGpuRegisters {
                 return;
             }
             let uuid = read_or_cached_gv100_silicon_uuid(gpu);
-            let (p0, volt, claimed) = claim_retained_gv100_recovery_on_probe(
+            let (p0, volt, pcie, claimed) = claim_retained_gv100_recovery_payload_on_probe(
                 uuid,
                 (*gpu).boot.boot0,
                 (*gpu).gv100_owner_gen,
@@ -845,6 +845,9 @@ impl LockedGpuRegisters {
                 }
                 if volt.is_some() && (*gpu).retained_gv100_pmu_volt.get().is_none() {
                     (*gpu).retained_gv100_pmu_volt.set(volt);
+                }
+                if pcie.is_some() && (*gpu).retained_gv100_idle_pcie_gen.get().is_none() {
+                    (*gpu).retained_gv100_idle_pcie_gen.set(pcie);
                 }
             }
         }
@@ -866,7 +869,7 @@ impl LockedGpuRegisters {
             let Some(uuid) = read_or_cached_gv100_silicon_uuid(gpu) else {
                 return false;
             };
-            let (ok, p0, volt) = reserve_gv100_recovery_slot_for_owner(
+            let (ok, p0, volt, pcie) = reserve_gv100_recovery_payload_for_owner(
                 uuid,
                 (*gpu).boot.boot0,
                 (*gpu).gv100_owner_gen,
@@ -878,6 +881,9 @@ impl LockedGpuRegisters {
                 }
                 if volt.is_some() && (*gpu).retained_gv100_pmu_volt.get().is_none() {
                     (*gpu).retained_gv100_pmu_volt.set(volt);
+                }
+                if pcie.is_some() && (*gpu).retained_gv100_idle_pcie_gen.get().is_none() {
+                    (*gpu).retained_gv100_idle_pcie_gen.set(pcie);
                 }
             }
             ok
@@ -893,10 +899,11 @@ impl LockedGpuRegisters {
             if !(*gpu).gv100_slot_owned.get()
                 || (*gpu).retained_gv100_p0.get().is_some()
                 || (*gpu).retained_gv100_pmu_volt.get().is_some()
+                || (*gpu).retained_gv100_idle_pcie_gen.get().is_some()
             {
                 return;
             }
-            handoff_gv100_recovery_at_removal((*gpu).gv100_owner_gen, None, None);
+            handoff_gv100_recovery_at_removal((*gpu).gv100_owner_gen, None, None, None);
             (*gpu).gv100_slot_owned.set(false);
         }
     }
@@ -925,6 +932,7 @@ impl LockedGpuRegisters {
             }
             (*gpu).retained_gv100_p0.set(None);
             (*gpu).retained_gv100_pmu_volt.set(None);
+            (*gpu).retained_gv100_idle_pcie_gen.set(None);
             self.release_clean_gv100_recovery_slot();
         }
     }
@@ -980,16 +988,16 @@ impl LockedGpuRegisters {
         speed: nv_rs_core::gpu::pcie_bif::PcieSpeed,
     ) {
         unsafe {
-            (*self.registers.gpu.raw.as_ptr())
-                .retained_gv100_idle_pcie_gen
-                .set(Some(speed));
+            let gpu = self.registers.gpu.raw.as_ptr();
+            (*gpu).retained_gv100_idle_pcie_gen.set(Some(speed));
+            sync_durable_gv100_recovery(gpu);
         }
     }
     pub(crate) fn clear_retained_gv100_idle_pcie_gen(&mut self) {
         unsafe {
-            (*self.registers.gpu.raw.as_ptr())
-                .retained_gv100_idle_pcie_gen
-                .set(None);
+            let gpu = self.registers.gpu.raw.as_ptr();
+            (*gpu).retained_gv100_idle_pcie_gen.set(None);
+            sync_durable_gv100_recovery(gpu);
         }
     }
     pub(crate) fn probe_inputs(&self) -> Result<(PciIdentity, BootRegisters), i32> {
@@ -1236,7 +1244,13 @@ impl KernelGpu {
         if self.gv100_slot_owned.replace(false) {
             let pending_p0 = self.retained_gv100_p0.take();
             let pending_volt = self.retained_gv100_pmu_volt.take();
-            handoff_gv100_recovery_at_removal(self.gv100_owner_gen, pending_p0, pending_volt);
+            let pending_pcie = self.retained_gv100_idle_pcie_gen.take();
+            handoff_gv100_recovery_at_removal(
+                self.gv100_owner_gen,
+                pending_p0,
+                pending_volt,
+                pending_pcie,
+            );
         }
         if let Some(owner) = self.software.get_mut().as_ref() {
             unsafe { (owner.operations.close_children)(owner.allocation)? };
@@ -1403,11 +1417,12 @@ pub unsafe extern "C" fn nv_rs_gpu_set_probe_identity(
                     (*storage).gv100_owner_gen,
                 );
             } else {
-                let (retained_p0, retained_volt, claimed) = claim_retained_gv100_recovery_on_probe(
-                    silicon_uuid,
-                    boot0,
-                    (*storage).gv100_owner_gen,
-                );
+                let (retained_p0, retained_volt, retained_pcie, claimed) =
+                    claim_retained_gv100_recovery_payload_on_probe(
+                        silicon_uuid,
+                        boot0,
+                        (*storage).gv100_owner_gen,
+                    );
                 if claimed {
                     (*storage).gv100_slot_owned.set(true);
                     if retained_p0.is_some() {
@@ -1415,6 +1430,9 @@ pub unsafe extern "C" fn nv_rs_gpu_set_probe_identity(
                     }
                     if retained_volt.is_some() {
                         (*storage).retained_gv100_pmu_volt.set(retained_volt);
+                    }
+                    if retained_pcie.is_some() {
+                        (*storage).retained_gv100_idle_pcie_gen.set(retained_pcie);
                     }
                 }
             }
@@ -1752,6 +1770,7 @@ struct RetainedGv100Slot {
     module_pinned: bool,
     p0_baseline: Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
     pmu_volt: Option<PendingPmuVoltRestore>,
+    idle_pcie_gen: Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>,
 }
 
 const EMPTY_RETAINED_GV100: RetainedGv100Slot = RetainedGv100Slot {
@@ -1763,6 +1782,7 @@ const EMPTY_RETAINED_GV100: RetainedGv100Slot = RetainedGv100Slot {
     module_pinned: false,
     p0_baseline: None,
     pmu_volt: None,
+    idle_pcie_gen: None,
 };
 
 struct RetainedGv100Table(UnsafeCell<[RetainedGv100Slot; 32]>);
@@ -1931,7 +1951,7 @@ fn is_gv100_slot_owned_by(owner_gen: u64) -> bool {
 ///   if all 32 slots are occupied so callers leave the GPU untuned instead of risking an
 ///   unrecoverable close or module unload.
 #[inline(never)]
-fn reserve_gv100_recovery_slot_with_hooks(
+fn reserve_gv100_recovery_payload_with_hooks(
     silicon_uuid: [u8; 16],
     boot0: u32,
     owner_gen: u64,
@@ -1941,15 +1961,16 @@ fn reserve_gv100_recovery_slot_with_hooks(
     bool,
     Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
     Option<PendingPmuVoltRestore>,
+    Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>,
 ) {
     if silicon_uuid == [0u8; 16]
         || owner_gen == 0
         || boot0 != nv_rs_core::gpu::gv100_p0_boost::BOOT0_GV100
     {
-        return (false, None, None);
+        return (false, None, None, None);
     }
     if !module_get() {
-        return (false, None, None);
+        return (false, None, None, None);
     }
     let (result, need_put) = {
         let _guard = Gv100RetentionGuard::lock();
@@ -1958,13 +1979,16 @@ fn reserve_gv100_recovery_slot_with_hooks(
         for slot in slots.iter_mut() {
             if slot.occupied && slot.silicon_uuid == silicon_uuid && slot.boot0 == boot0 {
                 if slot.owner_gen > owner_gen || (slot.reserved && slot.owner_gen != owner_gen) {
-                    outcome = Some(((false, None, None), true));
+                    outcome = Some(((false, None, None, None), true));
                 } else {
                     let already_pinned = slot.module_pinned;
                     slot.owner_gen = owner_gen;
                     slot.reserved = true;
                     slot.module_pinned = true;
-                    outcome = Some(((true, slot.p0_baseline, slot.pmu_volt), already_pinned));
+                    outcome = Some((
+                        (true, slot.p0_baseline, slot.pmu_volt, slot.idle_pcie_gen),
+                        already_pinned,
+                    ));
                 }
                 break;
             }
@@ -1984,15 +2008,16 @@ fn reserve_gv100_recovery_slot_with_hooks(
                         module_pinned: true,
                         p0_baseline: None,
                         pmu_volt: None,
+                        idle_pcie_gen: None,
                     };
                     allocated = true;
                     break;
                 }
             }
             if allocated {
-                ((true, None, None), false)
+                ((true, None, None, None), false)
             } else {
-                ((false, None, None), true)
+                ((false, None, None, None), true)
             }
         }
     };
@@ -2002,7 +2027,29 @@ fn reserve_gv100_recovery_slot_with_hooks(
     result
 }
 
-fn reserve_gv100_recovery_slot_for_owner(
+#[cfg(test)]
+fn reserve_gv100_recovery_slot_with_hooks(
+    silicon_uuid: [u8; 16],
+    boot0: u32,
+    owner_gen: u64,
+    module_get: fn() -> bool,
+    module_put: fn(),
+) -> (
+    bool,
+    Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
+    Option<PendingPmuVoltRestore>,
+) {
+    let (ok, p0, volt, _) = reserve_gv100_recovery_payload_with_hooks(
+        silicon_uuid,
+        boot0,
+        owner_gen,
+        module_get,
+        module_put,
+    );
+    (ok, p0, volt)
+}
+
+fn reserve_gv100_recovery_payload_for_owner(
     silicon_uuid: [u8; 16],
     boot0: u32,
     owner_gen: u64,
@@ -2010,8 +2057,9 @@ fn reserve_gv100_recovery_slot_for_owner(
     bool,
     Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
     Option<PendingPmuVoltRestore>,
+    Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>,
 ) {
-    reserve_gv100_recovery_slot_with_hooks(
+    reserve_gv100_recovery_payload_with_hooks(
         silicon_uuid,
         boot0,
         owner_gen,
@@ -2026,23 +2074,24 @@ fn reserve_gv100_recovery_slot_for_owner(
 ///
 /// Matches across any PCI BDF so bus renumbering or hotplug slot swaps still reconcile the
 /// right physical die. Never deletes or unpins any other die's waiting record; if no waiting
-/// slot matches (or `silicon_uuid` is `None` / `[0; 16]`), returns `(None, None, false)` and
-/// leaves every slot and module pin intact.
+/// slot matches (or `silicon_uuid` is `None` / `[0; 16]`), returns `(None, None, None, false)`
+/// and leaves every slot and module pin intact.
 #[inline(never)]
-fn claim_retained_gv100_recovery_on_probe(
+fn claim_retained_gv100_recovery_payload_on_probe(
     silicon_uuid: Option<[u8; 16]>,
     boot0: u32,
     owner_gen: u64,
 ) -> (
     Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
     Option<PendingPmuVoltRestore>,
+    Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>,
     bool,
 ) {
     if owner_gen == 0 || boot0 != nv_rs_core::gpu::gv100_p0_boost::BOOT0_GV100 {
-        return (None, None, false);
+        return (None, None, None, false);
     }
     let Some(uuid) = silicon_uuid.filter(|u| *u != [0u8; 16]) else {
-        return (None, None, false);
+        return (None, None, None, false);
     };
     let _guard = Gv100RetentionGuard::lock();
     let slots = unsafe { &mut *RETAINED_GV100_RECOVERY.0.get() };
@@ -2053,20 +2102,36 @@ fn claim_retained_gv100_recovery_on_probe(
             }
             slot.owner_gen = owner_gen;
             slot.reserved = true;
-            return (slot.p0_baseline, slot.pmu_volt, true);
+            return (slot.p0_baseline, slot.pmu_volt, slot.idle_pcie_gen, true);
         }
     }
-    (None, None, false)
+    (None, None, None, false)
+}
+
+#[cfg(test)]
+fn claim_retained_gv100_recovery_on_probe(
+    silicon_uuid: Option<[u8; 16]>,
+    boot0: u32,
+    owner_gen: u64,
+) -> (
+    Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
+    Option<PendingPmuVoltRestore>,
+    bool,
+) {
+    let (p0, volt, _, ok) =
+        claim_retained_gv100_recovery_payload_on_probe(silicon_uuid, boot0, owner_gen);
+    (p0, volt, ok)
 }
 
 /// Updates the pending payload in `owner_gen`'s reserved slot without releasing the
 /// reservation or its module pin (keeping capacity guaranteed for subsequent runtime
 /// sessions on this device). A superseded, handed-off, or non-owning caller cannot mutate
 /// the slot.
-fn update_gv100_recovery_for_owner(
+fn update_gv100_recovery_payload_for_owner(
     owner_gen: u64,
     p0_baseline: Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
     pmu_volt: Option<PendingPmuVoltRestore>,
+    idle_pcie_gen: Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>,
 ) -> bool {
     if owner_gen == 0 {
         return false;
@@ -2080,26 +2145,37 @@ fn update_gv100_recovery_for_owner(
             }
             slot.p0_baseline = p0_baseline;
             slot.pmu_volt = pmu_volt;
+            slot.idle_pcie_gen = idle_pcie_gen;
             return true;
         }
     }
     false
 }
 
+#[cfg(test)]
+fn update_gv100_recovery_for_owner(
+    owner_gen: u64,
+    p0_baseline: Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
+    pmu_volt: Option<PendingPmuVoltRestore>,
+) -> bool {
+    update_gv100_recovery_payload_for_owner(owner_gen, p0_baseline, pmu_volt, None)
+}
+
 /// Final one-time handoff when `owner_gen` leaves hardware (clean teardown, PCI removal,
 /// or close):
 /// - If no state is pending, frees the reserved slot cleanly and releases its `THIS_MODULE` pin.
-/// - If P0 or PMU VOLT state remains pending, marks `reserved = false`, keeps `module_pinned`
-///   held so `rmmod` returns `-EBUSY` instead of discarding the only recovery baseline, and
-///   leaves the verified record durable for a matching re-probe at any PCI BDF.
+/// - If P0, PMU VOLT, or idle PCIe link state remains pending, marks `reserved = false`, keeps
+///   `module_pinned` held so `rmmod` returns `-EBUSY` instead of discarding the only recovery
+///   baseline, and leaves the verified record durable for a matching re-probe at any PCI BDF.
 /// - If the slot was already handed off (`!slot.reserved`) or a newer owner already claimed
 ///   it (`slot.owner_gen != owner_gen`), does nothing so a retired owner can never republish,
 ///   clear, or unpin a waiting or re-claimed record.
 #[inline(never)]
-fn handoff_gv100_recovery_at_removal_with_hooks(
+fn handoff_gv100_recovery_payload_at_removal_with_hooks(
     owner_gen: u64,
     p0_baseline: Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
     pmu_volt: Option<PendingPmuVoltRestore>,
+    idle_pcie_gen: Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>,
     module_put: fn(),
 ) {
     if owner_gen == 0 {
@@ -2114,12 +2190,13 @@ fn handoff_gv100_recovery_at_removal_with_hooks(
                 if !slot.reserved {
                     break;
                 }
-                if p0_baseline.is_none() && pmu_volt.is_none() {
+                if p0_baseline.is_none() && pmu_volt.is_none() && idle_pcie_gen.is_none() {
                     put = slot.module_pinned;
                     *slot = EMPTY_RETAINED_GV100;
                 } else {
                     slot.p0_baseline = p0_baseline;
                     slot.pmu_volt = pmu_volt;
+                    slot.idle_pcie_gen = idle_pcie_gen;
                     slot.reserved = false;
                 }
                 break;
@@ -2132,15 +2209,33 @@ fn handoff_gv100_recovery_at_removal_with_hooks(
     }
 }
 
+#[cfg(test)]
+fn handoff_gv100_recovery_at_removal_with_hooks(
+    owner_gen: u64,
+    p0_baseline: Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
+    pmu_volt: Option<PendingPmuVoltRestore>,
+    module_put: fn(),
+) {
+    handoff_gv100_recovery_payload_at_removal_with_hooks(
+        owner_gen,
+        p0_baseline,
+        pmu_volt,
+        None,
+        module_put,
+    );
+}
+
 fn handoff_gv100_recovery_at_removal(
     owner_gen: u64,
     p0_baseline: Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
     pmu_volt: Option<PendingPmuVoltRestore>,
+    idle_pcie_gen: Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>,
 ) {
-    handoff_gv100_recovery_at_removal_with_hooks(
+    handoff_gv100_recovery_payload_at_removal_with_hooks(
         owner_gen,
         p0_baseline,
         pmu_volt,
+        idle_pcie_gen,
         real_gv100_module_put,
     );
 }
@@ -2152,7 +2247,8 @@ unsafe fn sync_durable_gv100_recovery(gpu: *mut KernelGpu) -> bool {
         }
         let p0 = (*gpu).retained_gv100_p0.get();
         let volt = (*gpu).retained_gv100_pmu_volt.get();
-        update_gv100_recovery_for_owner((*gpu).gv100_owner_gen, p0, volt)
+        let pcie = (*gpu).retained_gv100_idle_pcie_gen.get();
+        update_gv100_recovery_payload_for_owner((*gpu).gv100_owner_gen, p0, volt, pcie)
     }
 }
 
@@ -2206,9 +2302,14 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_gv100_p0_restore(storage: *mut KernelGp
         }
         let rem_p0 = (*storage).retained_gv100_p0.take();
         let rem_volt = (*storage).retained_gv100_pmu_volt.take();
-        let rem_pcie = (*storage).retained_gv100_idle_pcie_gen.get();
+        let rem_pcie = (*storage).retained_gv100_idle_pcie_gen.take();
         if (*storage).gv100_slot_owned.replace(false) {
-            handoff_gv100_recovery_at_removal((*storage).gv100_owner_gen, rem_p0, rem_volt);
+            handoff_gv100_recovery_at_removal(
+                (*storage).gv100_owner_gen,
+                rem_p0,
+                rem_volt,
+                rem_pcie,
+            );
         }
         if rem_p0.is_some() || rem_pcie.is_some() {
             -5

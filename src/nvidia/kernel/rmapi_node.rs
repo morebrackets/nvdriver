@@ -317,13 +317,16 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn set_live_pstate_low_power(gpu_id: u32, low_power: bool) {
     unsafe {
+        nv_rs_rmapi_node_lock();
         let node_ptr = RMAPI_NODE_PTR;
         if node_ptr.is_null() {
+            nv_rs_rmapi_node_unlock();
             return;
         }
         if let Some(f) = (*node_ptr).gpus.facts_mut(gpu_id) {
             f.live_pstate_low_power = low_power;
         }
+        nv_rs_rmapi_node_unlock();
     }
 }
 

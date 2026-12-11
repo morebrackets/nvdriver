@@ -7680,29 +7680,53 @@ fn preempt_wait_loop(
 }
 
 impl LiveEngine {
+    /// Writes one 64-bit BAR2 PTE for `va`, returning `Ok(false)` when written through BAR2
+    /// or `Ok(true)` when written through PRAMIN over BAR0 (when `allow_pramin_fallback` is
+    /// set and BAR2 CPU mapping has already been torn down during deferred retirement).
     #[inline(never)]
     fn bar2_write_pte(
-        &self,
+        &mut self,
         plan: &nv_rs_core::mmu::bar2_setup::Plan,
         va: u64,
         pte: u64,
-    ) -> Result<(), NvStatus> {
+        allow_pramin_fallback: bool,
+    ) -> Result<bool, NvStatus> {
         let at = plan
             .entry_offset(va)
             .map_err(nv_rs_core::mmu::bar2_setup::status)?;
-        crate::bar2_io::write32(self.pci, at, pte as u32)?;
-        crate::bar2_io::write32(self.pci, at + 4, (pte >> 32) as u32)
+        if crate::bar2_io::write32(self.pci, at, pte as u32).is_ok()
+            && crate::bar2_io::write32(self.pci, at + 4, (pte >> 32) as u32).is_ok()
+        {
+            return Ok(false);
+        }
+        if allow_pramin_fallback {
+            let phys = plan
+                .entry_vram_phys(va)
+                .map_err(nv_rs_core::mmu::bar2_setup::status)?;
+            self.pramin_write64_checked(phys, pte)
+                .map_err(|(st, _)| st)?;
+            return Ok(true);
+        }
+        Err(NvStatus(0xffff))
     }
 
     /// Flushes BAR2 PTE updates and invalidates GV100's BAR2 HUB TLB (`_nv040843rm`:
     /// `INVALIDATE_BAR = 0x8000_0005` on `plan.page_directory()`).
+    ///
+    /// When `pramin_only` is `false`, performs the BAR2 flush-page read before the BAR0 FB flush
+    /// and HUB TLB invalidate. When `pramin_only` is `true` (deferred retirement after outer
+    /// BAR2 unmap), flushes and invalidates purely through BAR0 so cleanup completes even when
+    /// BAR2 CPU mapping is no longer present.
     #[inline(never)]
-    fn bar2_flush_and_invalidate(
+    fn bar2_flush_and_invalidate_inner(
         &mut self,
         plan: &nv_rs_core::mmu::bar2_setup::Plan,
+        pramin_only: bool,
     ) -> Result<(), NvStatus> {
-        if let Some(flush_va) = plan.flush_pointer_va() {
-            let _ = crate::bar2_io::read32(self.pci, flush_va as u32)?;
+        if !pramin_only {
+            if let Some(flush_va) = plan.flush_pointer_va() {
+                let _ = crate::bar2_io::read32(self.pci, flush_va as u32)?;
+            }
         }
         self.flush_bus_checked()?;
         self.wait_gv100_mmu(0x00ff_0000)?;
@@ -7715,8 +7739,16 @@ impl LiveEngine {
     }
 
     #[inline(never)]
+    fn bar2_flush_and_invalidate(
+        &mut self,
+        plan: &nv_rs_core::mmu::bar2_setup::Plan,
+    ) -> Result<(), NvStatus> {
+        self.bar2_flush_and_invalidate_inner(plan, false)
+    }
+
+    #[inline(never)]
     fn bar2_map_method_buf_pages(
-        &self,
+        &mut self,
         plan: &nv_rs_core::mmu::bar2_setup::Plan,
         va: u64,
         vram: u64,
@@ -7728,47 +7760,37 @@ impl LiveEngine {
             let off = u64::from(p) * 0x1000;
             let pte = nv_rs_core::mmu::bar2_setup::page_entry(vram + off)
                 .map_err(nv_rs_core::mmu::bar2_setup::status)?;
-            if let Err(err) = self.bar2_write_pte(plan, va + off, pte) {
-                let mut r = 0u32;
-                while r <= p {
-                    let _ = self.bar2_write_pte(
-                        plan,
-                        va + u64::from(r) * 0x1000,
-                        nv_rs_core::mmu::bar2_setup::SPARSE_PTE,
-                    );
-                    r += 1;
-                }
-                return Err(err);
-            }
+            self.bar2_write_pte(plan, va + off, pte, false)?;
             p += 1;
         }
         Ok(())
     }
 
+    /// Sparsifies all PTEs for one method-buffer slot. Returns `(all_ok, used_pramin)`.
     #[inline(never)]
     fn bar2_unmap_method_buf_pages(
-        &self,
+        &mut self,
         plan: &nv_rs_core::mmu::bar2_setup::Plan,
         va: u64,
         bytes: u32,
-    ) -> bool {
+    ) -> (bool, bool) {
         let pages = bytes / 0x1000;
         let mut p = 0u32;
         let mut all_ok = true;
+        let mut used_pramin = false;
         while p < pages {
-            if self
-                .bar2_write_pte(
-                    plan,
-                    va + u64::from(p) * 0x1000,
-                    nv_rs_core::mmu::bar2_setup::SPARSE_PTE,
-                )
-                .is_err()
-            {
-                all_ok = false;
+            match self.bar2_write_pte(
+                plan,
+                va + u64::from(p) * 0x1000,
+                nv_rs_core::mmu::bar2_setup::SPARSE_PTE,
+                true,
+            ) {
+                Ok(pramin) => used_pramin |= pramin,
+                Err(_) => all_ok = false,
             }
             p += 1;
         }
-        all_ok
+        (all_ok, used_pramin)
     }
 
     fn has_live_or_pending_method_bufs(&self) -> bool {
@@ -7781,12 +7803,20 @@ impl LiveEngine {
     fn flush_pending_method_buf_invalidations(
         &mut self,
         plan: &nv_rs_core::mmu::bar2_setup::Plan,
+        allow_pramin_flush: bool,
     ) -> bool {
         let any_inv = self.method_bufs.as_slice().iter().any(|s| s.inv_pending);
         if !any_inv {
             return true;
         }
-        if self.bar2_flush_and_invalidate(plan).is_ok() {
+        let ok = if allow_pramin_flush {
+            self.bar2_flush_and_invalidate_inner(plan, false)
+                .or_else(|_| self.bar2_flush_and_invalidate_inner(plan, true))
+                .is_ok()
+        } else {
+            self.bar2_flush_and_invalidate_inner(plan, false).is_ok()
+        };
+        if ok {
             for slot in self.method_bufs.as_mut_slice().iter_mut() {
                 if slot.inv_pending {
                     slot.inv_pending = false;
@@ -7812,7 +7842,8 @@ impl LiveEngine {
             slot.va
         };
         let bytes = self.method_buf_bytes;
-        if self.bar2_unmap_method_buf_pages(plan, va, bytes) {
+        let (all_ok, _) = self.bar2_unmap_method_buf_pages(plan, va, bytes);
+        if all_ok {
             if let Some(slot) = self.method_bufs.as_mut_slice().get_mut(idx) {
                 slot.unmap_pending = false;
                 slot.inv_pending = true;
@@ -7822,6 +7853,10 @@ impl LiveEngine {
 
     /// Allocates or recycles one `method_buf_bytes` (16 KiB on GV100) VRAM fault method buffer
     /// and writes its hidden-BAR2 PTEs without issuing the BAR2 flush/TLB invalidate yet.
+    ///
+    /// Recovery ownership (`self.method_bufs[idx]` with `unmap_pending = true`) is reserved
+    /// BEFORE writing any hardware PTE so a partial map or rollback failure can never leave
+    /// an untracked live translation or reuse its VA/VRAM backing.
     #[inline(never)]
     fn alloc_bar2_method_buf_slot(
         &mut self,
@@ -7842,17 +7877,29 @@ impl LiveEngine {
         }
         if let Some(idx) = reuse_idx {
             let (va, vram) = {
-                let slot = self.method_bufs.as_slice()[idx];
+                let slot = &mut self.method_bufs.as_mut_slice()[idx];
+                slot.group = group;
+                slot.in_use = true;
+                slot.unmap_pending = true;
+                slot.inv_pending = false;
                 (slot.va, slot.vram)
             };
-            self.pramin_zero_checked(vram, bytes_u64)?;
-            self.flush_bus_checked()?;
-            self.bar2_map_method_buf_pages(plan, va, vram, bytes)?;
-            let slot = &mut self.method_bufs.as_mut_slice()[idx];
-            slot.group = group;
-            slot.in_use = true;
-            slot.unmap_pending = false;
-            slot.inv_pending = false;
+            if let Err(err) = self
+                .pramin_zero_checked(vram, bytes_u64)
+                .and_then(|()| self.flush_bus_checked())
+            {
+                let slot = &mut self.method_bufs.as_mut_slice()[idx];
+                slot.in_use = false;
+                slot.unmap_pending = false;
+                slot.group = 0;
+                return Err(err);
+            }
+            if let Err(err) = self.bar2_map_method_buf_pages(plan, va, vram, bytes) {
+                self.rollback_method_buf_slot(plan, idx);
+                let _ = self.flush_pending_method_buf_invalidations(plan, false);
+                return Err(err);
+            }
+            self.method_bufs.as_mut_slice()[idx].unmap_pending = false;
             return Ok(idx);
         }
         let hidden_base = plan.inputs().hidden_base;
@@ -7869,14 +7916,6 @@ impl LiveEngine {
         }
         let saved_cursor = self.vram_cursor;
         let vram = self.alloc_vram(bytes_u64, 0x1000).ok_or(status::NO_MEMORY)?;
-        if let Err(err) = self
-            .pramin_zero_checked(vram, bytes_u64)
-            .and_then(|()| self.flush_bus_checked())
-            .and_then(|()| self.bar2_map_method_buf_pages(plan, va, vram, bytes))
-        {
-            self.vram_cursor = saved_cursor;
-            return Err(err);
-        }
         let idx = self.method_bufs.len();
         if self
             .method_bufs
@@ -7885,19 +7924,33 @@ impl LiveEngine {
                 va,
                 vram,
                 in_use: true,
-                unmap_pending: false,
+                unmap_pending: true,
                 inv_pending: false,
             })
             .is_none()
         {
-            let unmap_ok = self.bar2_unmap_method_buf_pages(plan, va, bytes)
-                && self.bar2_flush_and_invalidate(plan).is_ok();
-            if unmap_ok {
-                self.vram_cursor = saved_cursor;
-            }
+            self.vram_cursor = saved_cursor;
             return Err(status::NO_MEMORY);
         }
         self.bar2_hidden_next = va + bytes_u64;
+        if let Err(err) = self
+            .pramin_zero_checked(vram, bytes_u64)
+            .and_then(|()| self.flush_bus_checked())
+        {
+            // No PTEs were written yet: keep the already-recorded slot clean and reusable
+            // without rewinding `bar2_hidden_next` or `vram_cursor`.
+            let slot = &mut self.method_bufs.as_mut_slice()[idx];
+            slot.in_use = false;
+            slot.unmap_pending = false;
+            slot.group = 0;
+            return Err(err);
+        }
+        if let Err(err) = self.bar2_map_method_buf_pages(plan, va, vram, bytes) {
+            self.rollback_method_buf_slot(plan, idx);
+            let _ = self.flush_pending_method_buf_invalidations(plan, false);
+            return Err(err);
+        }
+        self.method_bufs.as_mut_slice()[idx].unmap_pending = false;
         Ok(idx)
     }
 
@@ -7911,7 +7964,7 @@ impl LiveEngine {
         let idx = self.alloc_bar2_method_buf_slot(&plan, group).ok()?;
         if self.bar2_flush_and_invalidate(&plan).is_err() {
             self.rollback_method_buf_slot(&plan, idx);
-            let _ = self.flush_pending_method_buf_invalidations(&plan);
+            let _ = self.flush_pending_method_buf_invalidations(&plan, false);
             return None;
         }
         Some(self.method_bufs.as_slice()[idx].va)
@@ -7924,6 +7977,8 @@ impl LiveEngine {
         };
         let bytes = self.method_buf_bytes;
         let len = self.method_bufs.len();
+        let mut any_bar2_write = false;
+        let mut any_pramin_write = false;
         for idx in 0..len {
             let (needs_unmap, va) = {
                 let slot = &mut self.method_bufs.as_mut_slice()[idx];
@@ -7932,13 +7987,22 @@ impl LiveEngine {
                 }
                 (slot.unmap_pending, slot.va)
             };
-            if needs_unmap && self.bar2_unmap_method_buf_pages(&plan, va, bytes) {
-                let slot = &mut self.method_bufs.as_mut_slice()[idx];
-                slot.unmap_pending = false;
-                slot.inv_pending = true;
+            if needs_unmap {
+                let (all_ok, pramin) = self.bar2_unmap_method_buf_pages(&plan, va, bytes);
+                if pramin {
+                    any_pramin_write = true;
+                } else {
+                    any_bar2_write = true;
+                }
+                if all_ok {
+                    let slot = &mut self.method_bufs.as_mut_slice()[idx];
+                    slot.unmap_pending = false;
+                    slot.inv_pending = true;
+                }
             }
         }
-        let inv_ok = self.flush_pending_method_buf_invalidations(&plan);
+        let allow_pramin_flush = !any_bar2_write && (any_pramin_write || group.is_none());
+        let inv_ok = self.flush_pending_method_buf_invalidations(&plan, allow_pramin_flush);
         if group.is_none() {
             inv_ok && !self.has_live_or_pending_method_bufs()
         } else {
@@ -8246,14 +8310,14 @@ impl Engine for LiveEngine {
                 Ok(s) => s,
                 Err(err) => {
                     self.rollback_method_buf_slot(&plan, s0);
-                    let _ = self.flush_pending_method_buf_invalidations(&plan);
+                    let _ = self.flush_pending_method_buf_invalidations(&plan, false);
                     return Err(err);
                 }
             };
             if let Err(err) = self.bar2_flush_and_invalidate(&plan) {
                 self.rollback_method_buf_slot(&plan, s1);
                 self.rollback_method_buf_slot(&plan, s0);
-                let _ = self.flush_pending_method_buf_invalidations(&plan);
+                let _ = self.flush_pending_method_buf_invalidations(&plan, false);
                 return Err(err);
             }
             let slice = self.method_bufs.as_slice();

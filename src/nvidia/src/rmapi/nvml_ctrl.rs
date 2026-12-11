@@ -403,10 +403,62 @@ fn adjust_prom_ptr(raw_ptr: u32, image0_end: u32, expansion_delta: u32) -> Optio
     (ptr < PROM_BYTES).then_some(ptr)
 }
 
+/// P0 memory clock (kHz) from the VBIOS P-state Table **4.0** (`0x40`, Maxwell). The header is
+/// version, header size, base entry size, clock-entry size, clock-entry count and entry count;
+/// each entry is a P-state byte and base fields, then one clock entry per clock domain whose
+/// low 14 bits are MHz. Clock domain 3 is the memory clock on GM10x (Nouveau `gk104_clk`
+/// `nv_clk_src_mem`, VBIOS domain `0x03`). Stock `0x2080a026` reports, for each requested
+/// domain, the value of the P-state its virtual P-state entry names (`_nv058431rm` ->
+/// `_nv050458rm` -> `_nv050425rm`); on GM107 VBIOS that P-state is P0 (`0x0f`). Observed on
+/// three GM107 boards, P0 domain 3 against stock's MCLK answer (#1251, #1279): GTX 850M 900
+/// and 900000 kHz, Tesla M10 2600 and 2600000 kHz (all four dies), GTX 750 Ti 2700 and
+/// 2700000 kHz.
+///
+/// Returns `None` for any other version, a header too small to hold domain 3, no P0 entry,
+/// an entry outside the PROM, or a clock outside 100 MHz..=10 GHz.
+#[inline(never)]
+fn prom_pstate40_p0_mclk_khz(
+    rd32: &mut impl FnMut(u64) -> u32,
+    perf_table_raw: u32,
+    image0_end: u32,
+    expansion_delta: u32,
+) -> Option<u32> {
+    const MCLK_DOMAIN: u32 = 3;
+    const P0: u8 = 0x0f;
+
+    let pptr = adjust_prom_ptr(perf_table_raw, image0_end, expansion_delta)?;
+    if pptr.checked_add(6)? > PROM_BYTES || prom_u8(rd32, pptr) != 0x40 {
+        return None;
+    }
+    let header_bytes = u32::from(prom_u8(rd32, pptr + 1));
+    let base_bytes = u32::from(prom_u8(rd32, pptr + 2));
+    let clock_bytes = u32::from(prom_u8(rd32, pptr + 3));
+    let clock_count = u32::from(prom_u8(rd32, pptr + 4));
+    let entry_count = u32::from(prom_u8(rd32, pptr + 5));
+    if header_bytes < 6 || base_bytes == 0 || clock_bytes < 2 || clock_count <= MCLK_DOMAIN {
+        return None;
+    }
+    let stride = base_bytes.checked_add(clock_bytes.checked_mul(clock_count)?)?;
+    let mut entry = pptr.checked_add(header_bytes)?;
+    for _ in 0..entry_count {
+        if entry.checked_add(stride)? > PROM_BYTES {
+            return None;
+        }
+        if prom_u8(rd32, entry) == P0 {
+            let clock = entry + base_bytes + MCLK_DOMAIN * clock_bytes;
+            let khz = (u32::from(prom_u16(rd32, clock)) & 0x3fff).saturating_mul(1000);
+            return (100_000..=10_000_000).contains(&khz).then_some(khz);
+        }
+        entry += stride;
+    }
+    None
+}
+
 /// Reads per-board `(base_gpc_khz, boost_gpc_khz, p0_mclk_khz)` from PROM VBIOS tables
 /// (`BIT 'C'` Clock Domains 3.0/3.5 `_nv013024rm`/`_nv059905rm`, `BIT 'P'` P-state 5.0
 /// `_nv013091rm`/`_nv013087rm`/`_nv000258rm`, and Virtual P-state 2.0 `_nv013055rm`)
-/// through 32-bit BAR0 reads with no stack ROM buffer.
+/// through 32-bit BAR0 reads with no stack ROM buffer. A Maxwell P-state 4.0 table yields
+/// only `p0_mclk_khz`; the graphics clocks stay 0, which means "not provided".
 #[inline(never)]
 pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<VbiosP0Clocks> {
     const TOKEN_CLOCK: u8 = 0x43;
@@ -446,6 +498,20 @@ pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbi
         }
     }
 
+    // Maxwell (P-state Table 4.0): only the P0 memory clock is taken. The graphics clocks of
+    // this table and the Virtual P-state 1.0 table are not decoded here, so they stay 0 and
+    // the caller keeps its defaults for them.
+    if let Some(p0_mclk_khz) =
+        prom_pstate40_p0_mclk_khz(&mut rd32, perf_table_raw, image0_end, expansion_delta)
+    {
+        return Some(VbiosP0Clocks {
+            base_gpc_khz: 0,
+            boost_gpc_khz: 0,
+            cuda_max_gpc_khz: 0,
+            p0_mclk_khz,
+        });
+    }
+
     // 1. Decode clock domain index map from BIT 'C'[2] (`clocksHAL` at header +4, `_nv059905rm`).
     let cptr = adjust_prom_ptr(clocks_table_raw, image0_end, expansion_delta)?;
     if cptr + 5 > PROM_BYTES {
@@ -472,8 +538,9 @@ pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbi
     let mut p0_mclk_mhz = 0u32;
     if let Some(pptr) = adjust_prom_ptr(perf_table_raw, image0_end, expansion_delta) {
         if pptr < PROM_BYTES && prom_u8(&mut rd32, pptr) == 0x40 {
-            // Maxwell P-state 4.0 uses a different layout; keep arch defaults instead of
-            // partially overlaying VPSTATE without P-state 5.0 validation.
+            // A Maxwell P-state 4.0 table without a usable P0 memory clock (see above): keep
+            // arch defaults instead of partially overlaying VPSTATE without P-state 5.0
+            // validation.
             return None;
         }
         if pptr + 10 <= PROM_BYTES && prom_u8(&mut rd32, pptr) == 0x50 {
@@ -3221,6 +3288,68 @@ mod tests {
                 p0_mclk_khz: 715_000,
             })
         );
+    }
+
+    /// PROM with a checksummed BIT header and a `'P'` token whose data (at 0x300) points to a P-state Table 4.0 at
+    /// 0x400 with the given (P-state, word of clock domain 3) entries: 1-byte base entries
+    /// and 4-byte clock entries, as on GM107 VBIOS. Other clock domains hold a distinct value.
+    fn prom_with_pstate40(version: u8, clock_count: u8, entries: &[(u8, u16)]) -> [u8; 0x600] {
+        let mut prom = prom_with_tokens(8, &[(0x50, 2, 0x3c, 0x300)]);
+        bit_header_at(&mut prom, 0x1b0, 12, 8, 1, true);
+        prom[0x400 + 0x43] = 0;
+        prom[0x500 + 0x43] = 0;
+        prom[0x300..0x304].copy_from_slice(&0x0400u32.to_le_bytes());
+        let stride = 1 + 4 * usize::from(clock_count);
+        prom[0x400..0x406].copy_from_slice(&[version, 6, 1, 4, clock_count, entries.len() as u8]);
+        for (i, (pstate, word)) in entries.iter().enumerate() {
+            let e = 0x406 + i * stride;
+            prom[e] = *pstate;
+            for d in 0..usize::from(clock_count) {
+                let w = if d == 3 { *word } else { 0x0438 };
+                prom[e + 1 + d * 4..e + 3 + d * 4].copy_from_slice(&w.to_le_bytes());
+            }
+        }
+        prom
+    }
+
+    /// The P0 memory clock comes from P-state 4.0 clock domain 3 (low 14 bits, MHz), and the
+    /// graphics clocks stay "not provided". The P0 and P8 values are those read from VBIOS
+    /// images of three GM107 boards whose stock `0x2080a026` MCLK answer equals the P0 value
+    /// (#1251, #1279): GTX 850M (900 with bit 14 set; stock 900000 kHz), Tesla M10 (2600;
+    /// stock 2600000 kHz on all four dies) and GTX 750 Ti (2700; stock 2700000 kHz).
+    #[test]
+    fn read_prom_vbios_p0_clocks_reads_maxwell_pstate40_p0_mclk() {
+        for (p8, p0, khz) in [
+            (405u16, 0x4000 | 900u16, 900_000u32),
+            (405, 2600, 2_600_000),
+            (405, 2700, 2_700_000),
+        ] {
+            let prom = prom_with_pstate40(0x40, 9, &[(0x07, p8), (0x0f, p0)]);
+            assert_eq!(
+                read_prom_vbios_p0_clocks(prom_reader(&prom)),
+                Some(VbiosP0Clocks {
+                    base_gpc_khz: 0,
+                    boost_gpc_khz: 0,
+                    cuda_max_gpc_khz: 0,
+                    p0_mclk_khz: khz,
+                })
+            );
+        }
+    }
+
+    /// No P0 entry, too few clock domains, a clock of 0 or another table version give no
+    /// memory clock: the result is `None`, as before this table was read.
+    #[test]
+    fn read_prom_vbios_p0_clocks_rejects_unusable_pstate40_tables() {
+        for (version, count, rows) in [
+            (0x40u8, 9u8, &[(0x07u8, 405u16), (0x0a, 800)][..]),
+            (0x40, 3, &[(0x0f, 900)][..]),
+            (0x40, 9, &[(0x0f, 0)][..]),
+            (0x41, 9, &[(0x0f, 900)][..]),
+        ] {
+            let prom = prom_with_pstate40(version, count, rows);
+            assert_eq!(read_prom_vbios_p0_clocks(prom_reader(&prom)), None);
+        }
     }
 
     #[test]

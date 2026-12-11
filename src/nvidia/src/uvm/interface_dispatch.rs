@@ -1090,7 +1090,9 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             return NV_ERR_INVALID_OBJECT_HANDLE;
         };
         if await_acknowledgment
-            && slot.is_some_and(|retired| matches!(retired.state, SessionState::Retiring { acknowledge: true }))
+            && slot.is_some_and(|retired| {
+                matches!(retired.state, SessionState::Retiring { acknowledge: true })
+            })
             && !self.session_completions.record(session)
         {
             return status::BUSY_RETRY;
@@ -1530,7 +1532,9 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             .flatten()
             .filter(|slot| match slot.state {
                 SessionState::Active => false,
-                SessionState::Retiring { acknowledge } => !acknowledge || !self.session_completions.is_full(),
+                SessionState::Retiring { acknowledge } => {
+                    !acknowledge || !self.session_completions.is_full()
+                }
             })
             .map(|slot| UvmDestroyParent::Session(slot.handle))
             .chain(

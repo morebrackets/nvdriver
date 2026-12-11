@@ -121,11 +121,19 @@ pub enum Constructed {
     DeviceDefault,
 }
 
+/// Whether the active RM interface still supports `NV_VASPACE_ALLOCATION_FLAGS_IS_MIRRORED` (`0x20`).
+/// Present in 580.178.04 and 615.71.09; removed from `nvos.h` and `vaspace_api.c` in 620+.
+fn mirrored_flag_supported() -> bool {
+    crate::profile::active().is_none_or(|p| p.major() < 620)
+}
+
 /// `translateAllocFlagsToVASpaceFlags` for a caller without kernel privilege.
 fn flags_refused(flags: u32) -> bool {
     flags & (FLAG_NVLINK_ATS | FLAG_NVLINK_ATS_TEST) != 0
         || (flags & FLAG_PAGE_FAULTING != 0 && flags & FLAG_EXTERNALLY_OWNED == 0)
-        || (flags & FLAG_MIRRORED != 0 && flags & FLAG_EXTERNALLY_OWNED != 0)
+        || (mirrored_flag_supported()
+            && flags & FLAG_MIRRORED != 0
+            && flags & FLAG_EXTERNALLY_OWNED != 0)
 }
 
 /// The VaSpaceApi constructor for a caller without kernel privilege. `device_mode` is the
@@ -167,8 +175,8 @@ pub fn construct(
                     return Err(status::NOT_SUPPORTED);
                 }
             }
-            // gvaspaceConstruct_: a mirrored space needs the version 1 format.
-            if flags & FLAG_MIRRORED != 0 {
+            // gvaspaceConstruct_: a mirrored space needs the version 1 format (flag removed in 620+).
+            if mirrored_flag_supported() && flags & FLAG_MIRRORED != 0 {
                 return Err(status::ILLEGAL_ACTION);
             }
             // A limit of 0 asks for the whole space.
@@ -427,5 +435,44 @@ mod tests {
         let mut short = [0u8; 8];
         assert_eq!(p2p.register(&mut short, false), status::INVALID_ARGUMENT);
         assert_eq!(p2p.unregister(&[0u8; 2]), status::INVALID_ARGUMENT);
+    }
+
+    #[test]
+    fn mirrored_flag_removed_in_620_profiles() {
+        // 580 and 615 still translate FLAG_MIRRORED (0x20): rejected with EXTERNALLY_OWNED
+        // (INVALID_ARGUMENT) and alone on version-2 GMMU (ILLEGAL_ACTION).
+        for prof in [None, Some(&crate::profile::v615_71_09::PROFILE)] {
+            crate::profile::set_thread_override(Some(prof));
+            let mut p1 = block(0, FLAG_MIRRORED | FLAG_EXTERNALLY_OWNED, 0, 0x1000);
+            assert_eq!(construct(&mut p1, 2, None), Err(status::INVALID_ARGUMENT));
+            let mut p2 = block(0, FLAG_MIRRORED, 0, 0x1000);
+            assert_eq!(construct(&mut p2, 2, None), Err(status::ILLEGAL_ACTION));
+        }
+
+        // 620.85.02 and 621.73.03 removed NV_VASPACE_ALLOCATION_FLAGS_IS_MIRRORED (0x20):
+        // bit 0x20 is ignored, while ATS / non-external faulting remain refused.
+        for prof in [
+            &crate::profile::v620_85_02::PROFILE,
+            &crate::profile::v621_73_03::PROFILE,
+        ] {
+            crate::profile::set_thread_override(Some(Some(prof)));
+            let mut p1 = block(0, FLAG_MIRRORED | FLAG_EXTERNALLY_OWNED, 0, 0x1000);
+            assert!(construct(&mut p1, 2, None).is_ok());
+            let mut p2 = block(0, FLAG_MIRRORED, 0, 0x1000);
+            assert!(construct(&mut p2, 2, None).is_ok());
+            let mut ats = block(0, FLAG_NVLINK_ATS | FLAG_EXTERNALLY_OWNED, 0, 0x1000);
+            assert_eq!(construct(&mut ats, 2, None), Err(status::INVALID_ARGUMENT));
+            let mut ats_test = block(0, FLAG_NVLINK_ATS_TEST, 0, 0x1000);
+            assert_eq!(
+                construct(&mut ats_test, 2, None),
+                Err(status::INVALID_ARGUMENT)
+            );
+            let mut fault_only = block(0, FLAG_PAGE_FAULTING, 0, 0x1000);
+            assert_eq!(
+                construct(&mut fault_only, 2, None),
+                Err(status::INVALID_ARGUMENT)
+            );
+        }
+        crate::profile::set_thread_override(None);
     }
 }

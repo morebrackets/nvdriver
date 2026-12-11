@@ -8,23 +8,27 @@
 # Needs nvidia_rs loaded and healthy (tools/dev_health.sh). It only opens the driver's nodes
 # like any CUDA program; it never swaps drivers.
 set -u
-cd "$(dirname "$0")/../.." || exit 2
+usage() {
+    cat <<'EOF'
+usage: replay_live.sh [--update]
+       replay_live.sh -h | --help
+
+Replay nvidia-smi -L, nvidia-smi and cuda-basic against the loaded driver.
+By default, compare with the stock capture and fail on new divergences.
+--update  Replace each replayed workload's baseline with its current divergences.
+EOF
+}
+
 UPDATE=
-case "$#" in
-0) ;;
-1)
-    if [ "$1" = "--update" ]; then
-        UPDATE=--update-baseline
-    else
-        echo "usage: $0 [--update]" >&2
-        exit 2
-    fi
-    ;;
-*)
-    echo "usage: $0 [--update]" >&2
-    exit 2
-    ;;
-esac
+[ "$#" -le 1 ] || { usage >&2; exit 2; }
+if [ "$#" -eq 1 ]; then
+    case "$1" in
+        --update) UPDATE=--update-baseline ;;
+        -h|--help) usage; exit 0 ;;
+        *) usage >&2; exit 2 ;;
+    esac
+fi
+cd "$(dirname "$0")/../.." || exit 2
 GOLDEN=captures/golden/stock-620.73.04.json
 [ -f "$GOLDEN" ] || { echo "missing golden capture: $GOLDEN" >&2; exit 2; }
 [ ! -f tools/dev_health.sh ] || sh tools/dev_health.sh pre >/dev/null 2>&1 || { echo "dev_health pre failed; not replaying"; exit 1; }

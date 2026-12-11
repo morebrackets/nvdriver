@@ -533,6 +533,142 @@ pub fn parse_bit_display_ptrs(
         tmds_info_table_ptr: rd_u32(4),
     })
 }
+
+/// Computes `offset + header_size + entry_size * entry_count` when all arithmetic
+/// is overflow-free and the resulting exclusive end fits within `rom_len`.
+#[inline]
+fn table_extent_end(
+    rom_len: usize,
+    offset: usize,
+    header_size: usize,
+    entry_size: usize,
+    entry_count: usize,
+) -> Option<usize> {
+    let entries_bytes = entry_size.checked_mul(entry_count)?;
+    let total_bytes = header_size.checked_add(entries_bytes)?;
+    let end = offset.checked_add(total_bytes)?;
+    (end <= rom_len).then_some(end)
+}
+
+/// Returns `true` iff a VBIOS table at `offset` (`header_size` bytes followed by
+/// `entry_count` entries of `entry_size` bytes) fits inside `rom_len` without overflow.
+#[inline]
+pub fn table_extent_fits(
+    rom_len: usize,
+    offset: usize,
+    header_size: usize,
+    entry_size: usize,
+    entry_count: usize,
+) -> bool {
+    table_extent_end(rom_len, offset, header_size, entry_size, entry_count).is_some()
+}
+
+/// Returns `&rom[offset..end]` iff the full VBIOS table fits inside `rom` without overflow.
+#[inline]
+pub fn table_slice(
+    rom: &[u8],
+    offset: usize,
+    header_size: usize,
+    entry_size: usize,
+    entry_count: usize,
+) -> Option<&[u8]> {
+    let end = table_extent_end(rom.len(), offset, header_size, entry_size, entry_count)?;
+    rom.get(offset..end)
+}
+
+/// Validates that the full VBIOS table fits inside `rom_len` and `index < entry_count`,
+/// returning the byte offset `offset + header_size + index * entry_size` of entry `index`.
+#[inline]
+pub fn table_entry_offset(
+    rom_len: usize,
+    offset: usize,
+    header_size: usize,
+    entry_size: usize,
+    entry_count: usize,
+    index: usize,
+) -> Option<usize> {
+    if index >= entry_count {
+        return None;
+    }
+    table_extent_end(rom_len, offset, header_size, entry_size, entry_count)?;
+    offset
+        .checked_add(header_size)?
+        .checked_add(entry_size.checked_mul(index)?)
+}
+
+/// Returns `true` iff `rom` contains a structurally valid, checksum-verified BIT header
+/// at `offset`.
+///
+/// Requires:
+/// - signature `0xff, 0xb8, b'B', b'I', b'T', 0x00`;
+/// - `header_size >= 12` and `token_size >= 6`;
+/// - the entire header plus token directory (`header_size + token_size * token_entries`)
+///   fits inside `rom` without overflow;
+/// - the 8-bit wrapping sum of `rom[offset..offset + header_size]` equals `0`.
+pub fn is_valid_bit_header_at(rom: &[u8], offset: usize) -> bool {
+    let Some(end12) = offset.checked_add(12) else {
+        return false;
+    };
+    let Some(hdr) = rom.get(offset..end12) else {
+        return false;
+    };
+    if crate::le::idx::u16(hdr, 0) != 0xb8ff || crate::le::idx::u32(hdr, 2) != 0x0054_4942 {
+        return false;
+    }
+    let header_size = usize::from(hdr[8]);
+    let token_size = usize::from(hdr[9]);
+    let token_entries = usize::from(hdr[10]);
+    if header_size < 12 || token_size < 6 {
+        return false;
+    }
+    let Some(table) = table_slice(rom, offset, header_size, token_size, token_entries) else {
+        return false;
+    };
+    let Some(full_hdr) = table.get(..header_size) else {
+        return false;
+    };
+    let mut sum = 0u8;
+    for &b in full_hdr {
+        sum = sum.wrapping_add(b);
+    }
+    sum == 0
+}
+
+/// Scans `rom` (including offsets beyond 4 KiB) for the first offset satisfying
+/// [`is_valid_bit_header_at`], continuing past malformed or bad-checksum decoy headers.
+pub fn locate_validated(rom: &[u8]) -> Option<usize> {
+    if rom.len() < 12 {
+        return None;
+    }
+    let last = rom.len() - 12;
+    let mut offset = 0usize;
+    while offset <= last {
+        if rom[offset] == 0xff && is_valid_bit_header_at(rom, offset) {
+            return Some(offset);
+        }
+        offset += 1;
+    }
+    None
+}
+
+/// Reads one 32-bit word from PROM at `offset`, enforcing 4-byte alignment and rejecting
+/// `Err` as `None` (never substituting a silent `0`).
+///
+/// Intentionally does **not** filter out `0xffff_ffff` or `0xbad?_????` words: erased SPI
+/// NOR flash and unused VBIOS ROM padding legitimately contain `0xffff_ffff`, and arbitrary
+/// ROM payload bytes can match any 32-bit pattern. Bus or transport failures must be
+/// surfaced via `Err` by `read_word`, and corrupt ROM images are rejected by higher-level
+/// structure/checksum validation (such as [`is_valid_bit_header_at`]).
+#[inline]
+pub fn prom_read32_checked<E, F: FnMut(u32) -> Result<u32, E>>(
+    read_word: &mut F,
+    offset: u32,
+) -> Option<u32> {
+    if (offset & 3) != 0 {
+        return None;
+    }
+    read_word(offset).ok()
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -737,5 +873,168 @@ mod tests {
                 .dp_info_table_ptr,
             0x7000
         );
+    }
+
+    fn write_bit_header(
+        rom: &mut [u8],
+        offset: usize,
+        header_size: u8,
+        token_size: u8,
+        token_entries: u8,
+        checksum_delta: u8,
+    ) {
+        rom[offset] = 0xff;
+        rom[offset + 1] = 0xb8;
+        rom[offset + 2] = b'B';
+        rom[offset + 3] = b'I';
+        rom[offset + 4] = b'T';
+        rom[offset + 5] = 0x00;
+        rom[offset + 6] = 0x00;
+        rom[offset + 7] = 0x01;
+        rom[offset + 8] = header_size;
+        rom[offset + 9] = token_size;
+        rom[offset + 10] = token_entries;
+        rom[offset + 11] = 0x00;
+        let len = usize::from(header_size).min(rom.len() - offset);
+        let mut sum = 0u8;
+        for &b in &rom[offset..offset + len] {
+            sum = sum.wrapping_add(b);
+        }
+        if len >= 12 {
+            rom[offset + 11] = 0u8.wrapping_sub(sum).wrapping_add(checksum_delta);
+        } else if len >= 8 {
+            rom[offset + 7] = rom[offset + 7]
+                .wrapping_sub(sum)
+                .wrapping_add(checksum_delta);
+        }
+    }
+
+    #[test]
+    fn table_extent_helpers_check_bounds_and_overflow() {
+        // Exact-fit boundary: 16 + 12 + 4 * 8 = 60.
+        assert!(table_extent_fits(60, 16, 12, 8, 4));
+        assert!(!table_extent_fits(59, 16, 12, 8, 4));
+
+        // Zero entries fits header-only, but entry offset has no valid index.
+        assert!(table_extent_fits(28, 16, 12, 8, 0));
+        assert_eq!(table_entry_offset(28, 16, 12, 8, 0, 0), None);
+
+        // Zero-sized entries with valid index yield offset + header_size.
+        assert_eq!(table_entry_offset(28, 16, 12, 0, 3, 2), Some(28));
+        assert_eq!(table_entry_offset(28, 16, 12, 0, 3, 3), None);
+
+        // Valid entry offsets within a fitting table.
+        assert_eq!(table_entry_offset(60, 16, 12, 8, 4, 0), Some(28));
+        assert_eq!(table_entry_offset(60, 16, 12, 8, 4, 3), Some(52));
+        assert_eq!(table_entry_offset(60, 16, 12, 8, 4, 4), None);
+
+        // Truncated table rejects even index 0 because the full table must fit.
+        assert_eq!(table_entry_offset(59, 16, 12, 8, 4, 0), None);
+
+        // Arithmetic overflow guards in every term.
+        assert!(!table_extent_fits(usize::MAX, 0, 0, usize::MAX, 2));
+        assert!(!table_extent_fits(usize::MAX, 0, usize::MAX, 1, 1));
+        assert!(!table_extent_fits(usize::MAX, usize::MAX, 1, 0, 0));
+        assert_eq!(table_entry_offset(usize::MAX, 0, 0, usize::MAX, 2, 0), None);
+        assert_eq!(table_entry_offset(usize::MAX, usize::MAX, 1, 4, 1, 0), None);
+
+        // table_slice returns the exact subslice iff the table fits.
+        let mut rom = [0u8; 64];
+        for (i, b) in rom.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        let s = table_slice(&rom, 16, 12, 8, 4).unwrap();
+        assert_eq!(s.len(), 44);
+        assert_eq!(s[0], 16);
+        assert_eq!(s[43], 59);
+        assert!(table_slice(&rom[..59], 16, 12, 8, 4).is_none());
+        assert!(table_slice(&rom, usize::MAX, 12, 8, 1).is_none());
+    }
+
+    #[test]
+    fn locate_validated_skips_decoys_and_finds_header_beyond_4k() {
+        extern crate std;
+        // Short ROMs (< 12 bytes) never match.
+        for len in 0..12 {
+            let short = [0u8; 12];
+            assert_eq!(locate_validated(&short[..len]), None);
+            assert!(!is_valid_bit_header_at(&short[..len], 0));
+        }
+
+        // Exact 12-byte ROM with valid 0-token BIT header at offset 0.
+        let mut minimal = [0u8; 12];
+        write_bit_header(&mut minimal, 0, 12, 6, 0, 0);
+        assert!(is_valid_bit_header_at(&minimal, 0));
+        assert_eq!(locate_validated(&minimal), Some(0));
+        assert!(!is_valid_bit_header_at(&minimal, usize::MAX - 4));
+
+        // Build an 8 KiB ROM with four distinct malformed decoy headers before a valid
+        // 16-byte BIT header at 0x1420 (past 4 KiB).
+        let mut rom = std::vec![0u8; 8192];
+        // Decoy 1: header_size < 12.
+        write_bit_header(&mut rom, 0x0040, 8, 6, 1, 0);
+        assert!(!is_valid_bit_header_at(&rom, 0x0040));
+
+        // Decoy 2: token_size < 6.
+        write_bit_header(&mut rom, 0x0080, 12, 4, 1, 0);
+        assert!(!is_valid_bit_header_at(&rom, 0x0080));
+
+        // Decoy 3: valid sizes + checksum == 0, but token array runs past end of ROM.
+        // At 0x1f80 (128 bytes from end), 12 + 8 * 20 = 172 > 128.
+        write_bit_header(&mut rom, 0x1f80, 12, 8, 20, 0);
+        assert!(!is_valid_bit_header_at(&rom, 0x1f80));
+
+        // Decoy 3b: header itself extends past end of ROM (header_size = 64 at 0x1fe0).
+        write_bit_header(&mut rom, 0x1fe0, 64, 6, 0, 0);
+        assert!(!is_valid_bit_header_at(&rom, 0x1fe0));
+
+        // Decoy 4: structurally valid & fits, but bad checksum (+1).
+        write_bit_header(&mut rom, 0x0200, 12, 6, 2, 1);
+        assert!(!is_valid_bit_header_at(&rom, 0x0200));
+
+        // Only decoys present so far -> None.
+        assert_eq!(locate_validated(&rom), None);
+
+        // Install valid 16-byte BIT header beyond 4 KiB (0x1420) with non-zero extension byte.
+        rom[0x1420 + 14] = 0x5a;
+        write_bit_header(&mut rom, 0x1420, 16, 8, 3, 0);
+        assert!(is_valid_bit_header_at(&rom, 0x1420));
+        assert_eq!(locate_validated(&rom), Some(0x1420));
+
+        // Corrupting a byte inside the extended header (12..16) invalidates the checksum.
+        rom[0x1420 + 14] ^= 0x01;
+        assert!(!is_valid_bit_header_at(&rom, 0x1420));
+        assert_eq!(locate_validated(&rom), None);
+    }
+
+    #[test]
+    fn prom_read32_checked_enforces_alignment_and_preserves_valid_rom_words() {
+        let calls = core::cell::Cell::new(0u32);
+        let mut reader = |off: u32| -> Result<u32, NvStatus> {
+            calls.set(calls.get() + 1);
+            match off {
+                0x00 => Ok(0x0000_0000),
+                0x04 => Ok(u32::MAX),    // erased NOR flash / ROM padding
+                0x08 => Ok(0xbadf_5040), // arbitrary payload bytes
+                0x0c => Ok(0x1234_5678),
+                _ => Err(NvStatus(0x0f)),
+            }
+        };
+
+        // Misaligned offsets fail before invoking the callback.
+        for bad_off in [1u32, 2, 3, 5, 0x102, u32::MAX] {
+            assert_eq!(prom_read32_checked(&mut reader, bad_off), None);
+        }
+        assert_eq!(calls.get(), 0);
+
+        // Aligned valid reads return exact words, including 0x0, 0xffff_ffff, and 0xbadf_xxxx.
+        assert_eq!(prom_read32_checked(&mut reader, 0x00), Some(0x0000_0000));
+        assert_eq!(prom_read32_checked(&mut reader, 0x04), Some(u32::MAX));
+        assert_eq!(prom_read32_checked(&mut reader, 0x08), Some(0xbadf_5040));
+        assert_eq!(prom_read32_checked(&mut reader, 0x0c), Some(0x1234_5678));
+
+        // Aligned Err propagates as None (never silent 0).
+        assert_eq!(prom_read32_checked(&mut reader, 0x10), None);
+        assert_eq!(calls.get(), 5);
     }
 }

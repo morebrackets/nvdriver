@@ -176,16 +176,57 @@ class TestLlamaAndPerfBench(unittest.TestCase):
             ):
                 with self.subTest(log=log):
                     result = subprocess.CompletedProcess([], 0, "A complete deterministic answer.", log)
-                    with (mock.patch.object(mod, "resolve_llama_paths", return_value=(binary, model, "")),
+                    with (mock.patch.dict(os.environ, {}, clear=True),
+                          mock.patch.object(mod, "resolve_llama_paths", return_value=(binary, model, "")),
                           mock.patch.object(mod.subprocess, "run", return_value=result),
                           mock.patch("builtins.print") as output):
                         rc = mod.main()
                     self.assertEqual(rc, 0 if expected else 1)
                     self.assertIs(json.loads(output.call_args.args[0])["passed"], expected)
 
+    def test_llama_parity_requires_selected_vulkan_device_offload(self):
+        mod = _load_tool("llama_cpp_parity")
+        with tempfile.TemporaryDirectory() as td:
+            binary = Path(td) / "llama-completion"
+            model = Path(td) / "model.gguf"
+            binary.touch()
+            model.touch()
+            for layers, buffer_device, size, expected in (
+                (25, "Vulkan1", 68.25, True),
+                (25, "Vulkan0", 68.25, False),
+                (25, "Vulkan_Host", 68.25, False),
+                (25, "CUDA1", 68.25, False),
+                (25, "Vulkan1", 0.0, False),
+                (0, "Vulkan1", 68.25, False),
+            ):
+                with self.subTest(layers=layers, buffer_device=buffer_device, size=size):
+                    log = (f"load_tensors: offloaded {layers}/25 layers to GPU\n"
+                           f"load_tensors: {buffer_device} model buffer size = {size} MiB")
+                    result = subprocess.CompletedProcess([], 0, "A complete deterministic answer.", log)
+                    with (mock.patch.dict(os.environ, {"LLAMA_VULKAN_DEVICE": "Vulkan1"}),
+                          mock.patch.object(mod, "resolve_llama_paths", return_value=(binary, model, "")),
+                          mock.patch.object(mod.subprocess, "run", return_value=result) as run,
+                          mock.patch("builtins.print") as output):
+                        rc = mod.main()
+                    self.assertEqual(run.call_args.args[0][-2:], ["--device", "Vulkan1"])
+                    self.assertEqual(rc, 0 if expected else 1)
+                    payload = json.loads(output.call_args.args[0])
+                    self.assertIs(payload["passed"], expected)
+                    self.assertEqual(payload["vulkan_device"], "Vulkan1")
+
+    def test_llama_parity_rejects_invalid_vulkan_device(self):
+        mod = _load_tool("llama_cpp_parity")
+        with (mock.patch.dict(os.environ, {"LLAMA_VULKAN_DEVICE": "CPU"}),
+              mock.patch.object(mod.subprocess, "run") as run,
+              mock.patch("builtins.print") as output):
+            self.assertEqual(mod.main(), 1)
+        run.assert_not_called()
+        self.assertIn("LLAMA_VULKAN_DEVICE", json.loads(output.call_args.args[0])["error"])
+
     def test_llama_parity_emits_json_when_missing(self):
         with tempfile.TemporaryDirectory() as td:
             env = os.environ.copy()
+            env.pop("LLAMA_VULKAN_DEVICE", None)
             env["LLAMA_COMPLETION"] = str(Path(td) / "missing-completion")
             env["LLAMA_MODEL"] = str(Path(td) / "missing-model.gguf")
             proc = subprocess.run(

@@ -15,6 +15,21 @@ ENGINE = ROOT / "src/nvidia/kernel/rmapi_engine.rs"
 HARNESS = r"""
 use std::collections::VecDeque;
 
+// The engine shares its checked PCI reader with other engines. Keep its
+// unit-test hooks inactive so all operations reach the scripted PCI stub.
+use Pci as c_void;
+type NvStatus = u32;
+mod status {
+    pub const INVALID_STATE: u32 = 1;
+}
+mod tests {
+    use super::{NvStatus, Pci};
+    pub fn mock_pci_read32(_: *mut Pci, _: u64) -> Option<Result<u32, NvStatus>> { None }
+    pub fn mock_pci_write32(_: *mut Pci, _: u64, _: u32) -> Option<Result<(), NvStatus>> { None }
+}
+
+/* PCI_READER */
+
 struct Pci {
     status: VecDeque<Option<u32>>,
     accesses: Vec<(char, u64, u32)>,
@@ -43,6 +58,10 @@ unsafe fn nv_rs_pci_write32(pci: *mut Pci, reg: u64, value: u32) -> i32 {
 struct LiveEngine {
     active: bool,
     pci: *mut Pci,
+}
+
+fn clear_pgraph_exceptions(_: &mut LiveEngine, _: bool) -> Result<(), NvStatus> {
+    panic!("fixture has no PGRAPH exception interrupt");
 }
 
 impl LiveEngine {
@@ -88,15 +107,23 @@ fn valid_interrupts_keep_the_ack_and_fifo_enable() {
 
 class GrInterruptServiceTests(unittest.TestCase):
     def test_mmio_accesses(self):
+        engine = ENGINE.read_text()
+        live = engine.split("impl LiveEngine {", 1)[1].split("\n}", 1)[0]
         methods = re.findall(
-            r"^    (?:pub )?fn (?:rd32|wr32|read_pci_checked|read_pri_register|"
+            r"^    (?:pub )?fn (?:rd32|wr32|pci_read32_checked|read_pci_checked|read_pri_register|"
             r"service_interrupts)\(.*?^    \}",
-            ENGINE.read_text(), re.MULTILINE | re.DOTALL,
+            live, re.MULTILINE | re.DOTALL,
         )
+        reader = re.search(
+            r"^pub\(crate\) fn pci_read32_checked\(.*?^\}",
+            engine, re.MULTILINE | re.DOTALL,
+        )
+        self.assertIsNotNone(reader)
+        harness = HARNESS.replace("/* PCI_READER */", reader.group())
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "gr_interrupt.rs"
             runner = Path(directory) / "gr_interrupt"
-            source.write_text(HARNESS.replace("/* ENGINE_METHODS */", "\n".join(methods)))
+            source.write_text(harness.replace("/* ENGINE_METHODS */", "\n".join(methods)))
             subprocess.run(
                 ["rustc", "--edition=2024", "--test", source, "-o", runner],
                 cwd=ROOT, check=True,

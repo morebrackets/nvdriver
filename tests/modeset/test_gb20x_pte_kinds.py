@@ -50,6 +50,13 @@ class Gb20xPteKinds(unittest.TestCase):
             self.assertNotEqual(filtered, -1, f"{name}: kind not filtered for GB20x")
             self.assertLess(resolved, filtered, name)
 
+    def test_system_backing_resolves_from_its_own_kind(self):
+        arm = self.map_dma.split("nv_rs_core::rmapi::memory::Backing::System", 1)[1]
+        m = re.search(r"resolve_mapping_pte_attrs\((.*?)\)", arm, re.S)
+        assert m is not None, "System arm does not resolve its kind"
+        args = [a.strip() for a in m.group(1).split(",") if a.strip()]
+        self.assertEqual(args[5], "pte_kind", "backing kind of a system memory map")
+
     def test_filter_is_gmk_only_on_gb20x(self):
         helper = fn_body(self.route, "gpu_pte_kind")
         self.assertIn("g.gmk_only_kinds()", helper)

@@ -3838,12 +3838,15 @@ pub fn forward_escape(
             let client = idx::u32(top, 0);
             let object = idx::u32(top, 4);
             let cmd = idx::u32(top, 8);
-            // SET_INTERLEAVE_LEVEL: stock CPU-RM as a GSP client answers NOT_SUPPORTED for any failure of the RPC to
-            // GSP-RM, the level check included (it runs in GSP-RM after the RPC); see `gsp_route::pre`.
+            // SET_INTERLEAVE_LEVEL: under 580/615 (`table_nice == true`) stock CPU-RM answers NOT_SUPPORTED for any
+            // GSP-RM RPC failure (including `level > 2`); under 620.73.04+ (`table_nice == false`)
+            // `kfifoValidateInterleaveLevelAccess_IMPL` returns INVALID_ARGUMENT for `level > 2` and propagates
+            // RPC errors via `NV_CHECK_OK_OR_RETURN`. See `gsp_route::pre`.
             let st = if matches!(cmd, 0xa06c_0107 | 0xa06f_0109) && params.len() >= 4 {
                 let req_level = idx::u32(params, 0);
+                let table_nice = nv_rs_core::gpu_nice::interleave_table_requires_nice(cmd);
                 if req_level > 2 {
-                    NvStatus::NOT_SUPPORTED
+                    nv_rs_core::gpu_nice::interleave_invalid_level_status(table_nice)
                 } else {
                     #[cfg(not(nv_rs_edu_guest))]
                     let (has_nice_cap, can_unpriv_high, eff_level) = unsafe {
@@ -3857,7 +3860,13 @@ pub fn forward_escape(
                     };
                     #[cfg(nv_rs_edu_guest)]
                     let (has_nice_cap, can_unpriv_high, eff_level) = (true, true, req_level);
-                    if !has_nice_cap && (eff_level != 2 || !can_unpriv_high) {
+                    if !nv_rs_core::gpu_nice::interleave_level_permitted(
+                        table_nice,
+                        req_level,
+                        eff_level,
+                        has_nice_cap,
+                        can_unpriv_high,
+                    ) {
                         nv_rs_core::rmapi::status::INSUFFICIENT_PERMISSIONS
                     } else {
                         let mut p = eff_level.to_le_bytes();
@@ -3893,7 +3902,11 @@ pub fn forward_escape(
                             }
                             match rpc_res {
                                 Ok(NvStatus::OK) => NvStatus::OK,
-                                _ => NvStatus::NOT_SUPPORTED,
+                                Ok(st) | Err((st, _)) => {
+                                    nv_rs_core::gpu_nice::interleave_rpc_error_status(
+                                        table_nice, st,
+                                    )
+                                }
                             }
                         };
                         #[cfg(nv_rs_edu_guest)]

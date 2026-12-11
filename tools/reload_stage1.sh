@@ -221,7 +221,7 @@ restore_module() {
             insmod "${STOCK_DIR}/nvidia-drm.ko" modeset=1 || true
             ;;
         nvidia_rs_modeset)
-            insmod "${MOD_DIR}/nvidia_rs_modeset.ko" || true
+            insmod "${MOD_DIR}/nvidia_rs_modeset.ko" "${SAVED_MODESET_ARGS[@]}" || true
             if [ -e /dev/nvidia-rs-modeset ] && [ ! -e /dev/nvidia-modeset ]; then
                 ln -sf nvidia-rs-modeset /dev/nvidia-modeset || true
             fi
@@ -291,6 +291,13 @@ done
 
 REMOVED_MODS=()
 UNBOUND_NVIDIA_RS=0
+SAVED_MODESET_ARGS=()
+if [ -r /sys/module/nvidia_rs_modeset/parameters/modeset_sysfs_compat ]; then
+    case "$(cat /sys/module/nvidia_rs_modeset/parameters/modeset_sysfs_compat 2>/dev/null || true)" in
+        Y|y|1) SAVED_MODESET_ARGS+=("modeset_sysfs_compat=1") ;;
+        N|n|0) SAVED_MODESET_ARGS+=("modeset_sysfs_compat=0") ;;
+    esac
+fi
 echo "=== 2. Unloading Stage 1/2 modules ==="
 for mod in nvidia_rs_drm nvidia_rs_modeset nvidia_drm nvidia_modeset nvidia_rs_modeset_bridge; do
     if lsmod | awk '{print $1}' | grep -qx "${mod}"; then

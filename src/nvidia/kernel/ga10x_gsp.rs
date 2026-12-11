@@ -2713,7 +2713,15 @@ impl Ga10xGsp {
         }
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
         let msg = &mut elem[ELEM_PAYLOAD..ELEM_PAYLOAD + max];
-        fw::zero(msg);
+        // Only zero the unused tail of the final 4 KiB queue element (`send_command` copies
+        // whole `ELEMENT_SIZE_MIN` slices up to `padded`).
+        let total = ELEM_PAYLOAD + RPC_HEADER_BYTES + payload.len();
+        let elem_min = msgq_gmc::ELEMENT_SIZE_MIN as usize;
+        let padded = total.div_ceil(elem_min) * elem_min;
+        let tail_end = (padded - ELEM_PAYLOAD).min(max);
+        if RPC_HEADER_BYTES + payload.len() < tail_end {
+            fw::zero(&mut msg[RPC_HEADER_BYTES + payload.len()..tail_end]);
+        }
         let hdr = if function == func::CONTINUATION_RECORD {
             RpcHeader::continuation(payload.len() as u32, seq)
         } else {
@@ -2756,6 +2764,10 @@ impl Ga10xGsp {
         end: u64,
     ) -> Result<(u32, usize), i32> {
         use nv_rs_core::gpu::gsp_rpc::RPC_HEADER_BYTES;
+        // Spin-poll first (`kgspRecvPoll_IMPL` spins with `osSpinLoop()`) for up to 20 ms so
+        // runtime alloc/control/ctx RPCs complete without scheduler `usleep_range` wakeup
+        // latency, then fall back to `sleep_us(20)` on long stalls/boot waits.
+        let spin_end = now_ns() + 20_000_000;
         loop {
             match self.drain_gmc(function, seq, end, &mut DrainOut::default()) {
                 Ok(true) => break,
@@ -2765,7 +2777,8 @@ impl Ga10xGsp {
                     return Err(e);
                 }
             }
-            if now_ns() > end {
+            let now = now_ns();
+            if now > end {
                 self.error(
                     b"gmc: rpc timeout (function, sequence)\0",
                     u64::from(function),
@@ -2777,7 +2790,13 @@ impl Ga10xGsp {
                 self.mark_stale(function, seq);
                 return Err(ETIMEDOUT);
             }
-            sleep_us(20);
+            if now < spin_end {
+                for _ in 0..8 {
+                    core::hint::spin_loop();
+                }
+            } else {
+                sleep_us(20);
+            }
         }
         let elem = unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
         // the reply is read from its own record only: a length past the record or max_rpc_size is malformed
@@ -4673,7 +4692,7 @@ impl Ga10xGsp {
     ) -> Result<bool, i32> {
         use gsp_gmc::StatusRecord;
         loop {
-            if now_ns() > end {
+            if out.records > 0 && now_ns() > end {
                 return Ok(false);
             }
             let t = match self.recv_gmc().inspect_err(|_| out.rx_failed = true)? {

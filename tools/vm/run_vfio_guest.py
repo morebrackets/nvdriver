@@ -922,6 +922,37 @@ def required_guest_phys_bits(*, ram_mb: int = 4096, hole64_gb: int = 64) -> int:
     return max(DEFAULT_PHYS_BITS_LIMIT, bits)
 
 
+def host_iommu_aperture_bits(bdfs: Iterable[str] = (), *, sys_class: str = "/sys/class/iommu",
+                             sysfs: str = "/sys/bus/pci/devices") -> Optional[int]:
+    """Return the minimum Intel VT-d aperture width of the units that own `bdfs`. AMD hosts
+    return None and are not checked."""
+    links = [Path(sysfs, bdf, "iommu") for bdf in bdfs]
+    # Without an iommu link for every device the owners are unknown, so every unit counts.
+    owners = {link.resolve().name for link in links} if links and all(link.exists() for link in links) else None
+    widths = []
+    for cap_path in Path(sys_class).glob("dmar*/intel-iommu/cap"):
+        if owners is not None and cap_path.parent.parent.name not in owners:
+            continue
+        try:
+            cap = int(cap_path.read_text(encoding="ascii").strip(), 16)
+        except (OSError, ValueError):
+            continue
+        widths.append(((cap >> 16) & 0x3f) + 1)
+    return min(widths, default=None)
+
+
+def check_host_aperture(guest_bits: int, bdfs: Iterable[str] = (), *, sys_class: str = "/sys/class/iommu",
+                        sysfs: str = "/sys/bus/pci/devices") -> None:
+    aperture = host_iommu_aperture_bits(bdfs, sys_class=sys_class, sysfs=sysfs)
+    if aperture is not None and guest_bits > aperture:
+        raise RuntimeError(
+            f"The {guest_bits}-bit guest RAM plus 64-bit PCI window does not fit the "
+            f"{aperture}-bit host IOMMU aperture, so every BAR map would fail with "
+            "VFIO_MAP_DMA EINVAL. Use fewer GPUs, lower NV_RS_VM_RAM_MB, or set "
+            "NV_RS_VM_CPU to override."
+        )
+
+
 def guest_cpu(*, ram_mb: int = 4096, hole64_gb: int = 64) -> str:
     """Guest CPU model for the FW/VM.
 
@@ -1432,11 +1463,13 @@ def main() -> int:
         block_index += 1
     mount_block = "\n".join(mount_lines)
 
+    hole64_gb = hole64_gb_for(bdfs)
+    ram_mb = int(os.environ.get("NV_RS_VM_RAM_MB") or max(4096, 2048 * len(bdfs)))
+    if os.environ.get("NV_RS_VM_CPU") is None:
+        check_host_aperture(required_guest_phys_bits(ram_mb=ram_mb, hole64_gb=hole64_gb), bdfs)
     ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind)
     build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path, mount_block, bool(args.extra_blk))
 
-    hole64_gb = hole64_gb_for(bdfs)
-    ram_mb = int(os.environ.get("NV_RS_VM_RAM_MB") or max(4096, 2048 * len(bdfs)))
     qemu_cmd = build_qemu_cmd(
         bdfs,
         ram_mb=ram_mb,

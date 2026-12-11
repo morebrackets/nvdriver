@@ -1424,7 +1424,11 @@ pub(crate) unsafe fn on_gsp_client_free(client: u32) {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
-            (&mut *ptr).gpu_nice.remove_client(client);
+            let _ = (&mut *ptr).close_client_full(
+                &mut KernelOs,
+                &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                client,
+            );
             (&mut *ptr).classes.remove_client(client);
         }
     }
@@ -4666,7 +4670,11 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                     .is_some_and(|m| {
                         matches!(m.backing, nv_rs_core::rmapi::memory::Backing::UserPages { .. })
                     });
+            let host_watchdog_ctrl = escape == 0x2a
+                && top.len() >= 12
+                && crate::gsp_route::is_host_watchdog_control(nv_rs_core::le::idx::u32(top, 8));
             if !local_mem_free
+                && !host_watchdog_ctrl
                 && crate::gsp_bringup::any_active_session()
                 && matches!(escape, 0x29 | 0x2a | 0x2b | 0x34 | 0x57)
             {
@@ -4885,7 +4893,11 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                     .is_some_and(|m| {
                         matches!(m.backing, nv_rs_core::rmapi::memory::Backing::UserPages { .. })
                     });
+            let host_watchdog_ctrl = escape == 0x2a
+                && top.len() >= 12
+                && crate::gsp_route::is_host_watchdog_control(nv_rs_core::le::idx::u32(top, 8));
             if !local_mem_free
+                && !host_watchdog_ctrl
                 && crate::gsp_bringup::any_active_session()
                 && matches!(escape, 0x29 | 0x2a | 0x2b | 0x34 | 0x57)
             {
@@ -5008,7 +5020,13 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                     has_nice_cap,
                 )
                 .unwrap_or(req_level);
-                if !has_nice_cap && (eff_level != 2 || !can_unpriv_high) {
+                if !nv_rs_core::gpu_nice::interleave_level_permitted(
+                    nv_rs_core::gpu_nice::interleave_table_requires_nice(cmd),
+                    req_level,
+                    eff_level,
+                    has_nice_cap,
+                    can_unpriv_high,
+                ) {
                     let b = nv_rs_core::rmapi::status::INSUFFICIENT_PERMISSIONS
                         .0
                         .to_le_bytes();

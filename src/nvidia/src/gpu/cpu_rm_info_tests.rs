@@ -71,10 +71,13 @@ fn indices_left_to_gsp_rm_and_config_space_not_read_without_need() {
 
 #[test]
 fn gpu_info_dmabuf_capability() {
-    let entries = [(0x37, 1), (0x3d, 0), (0x3a, 0)];
+    let entries = [(0x37, 1), (0x3d, 0), (0x3a, 0), (0x48, 0xdead)];
     let mut b = list(&entries);
     patch_gpu_info_list(&mut b, 4, entries.len());
-    assert_eq!((data(&b, 0), data(&b, 1), data(&b, 2)), (1, 1, 0));
+    assert_eq!(
+        (data(&b, 0), data(&b, 1), data(&b, 2), data(&b, 3)),
+        (1, 1, 0, 0)
+    );
 }
 
 #[test]

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from pathlib import Path
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -37,6 +38,29 @@ def main(argv=None):
     options = parser.parse_args(argv)
     R = Path(__file__).resolve().parents[2]
     O = R / "target/vm"
+    try:
+        lock = (O / ".build.lock").open("rb")
+    except FileNotFoundError:
+        return run_guest(R, O, options)  # Standalone or missing artifacts.
+    with lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return run_guest(R, O, options, build_busy=True)
+        return run_guest(R, O, options)
+
+
+def run_guest(R, O, options, build_busy=False):
+    initrd = O / "initramfs.cpio.gz"
+    kernel = O / "vmlinuz"
+    edu_kernel = O / "edu-vmlinuz"
+    try:
+        dedicated = initrd.samefile(O / "edu-initramfs.cpio.gz")
+    except FileNotFoundError:
+        # Older output directories could contain only the dedicated kernel or only the shared one.
+        dedicated = not os.path.lexists(kernel) and os.path.lexists(edu_kernel)
+    if dedicated:
+        kernel = edu_kernel
     ram_mb = _parse_ram_mb(os.environ.get("NV_RS_VM_RAM_MB", "1024"))
     args = qemu_command() + [
         "-m", ram_mb,
@@ -48,8 +72,8 @@ def main(argv=None):
         "-no-reboot",
         "-nic", "none",
         "-device", "edu,addr=01.0,dma_mask=4294967295",
-        "-kernel", str(O / "vmlinuz"),
-        "-initrd", str(O / "initramfs.cpio.gz"),
+        "-kernel", str(kernel),
+        "-initrd", str(initrd),
         "-append", "console=ttyS0 rdinit=/init panic=-1 nokaslr ignore_loglevel",
     ]
     if options.iommu:
@@ -58,9 +82,16 @@ def main(argv=None):
     suffix = "-iommu" if options.iommu else ""
     timeout = False
     validation_errors = []
-    required_inputs = (O / "vmlinuz", O / "initramfs.cpio.gz", R / "target/vm-module/nv_rs_edu_test.ko")
+    required_inputs = (kernel, initrd, R / "target/vm-module/nv_rs_edu_test.ko")
+    publishing = O / ".edu-publishing"
+    if build_busy:
+        validation_errors.append("EDU guest artifacts are being built")
+    elif publishing.is_file() and initrd.is_file() and publishing.samefile(initrd):
+        validation_errors.append("EDU publication was interrupted. Rebuild with tools/vm/build_initramfs.sh")
+    if validation_errors:
+        required_inputs = ()
     missing = [str(p.relative_to(R)) for p in required_inputs if not p.is_file()]
-    if missing:
+    if missing or validation_errors:
         out = ""
         code = None
         for rel in missing:

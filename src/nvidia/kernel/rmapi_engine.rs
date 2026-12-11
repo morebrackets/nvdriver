@@ -11460,7 +11460,7 @@ impl Engine for LiveEnginePool {
                     pdb_phys == 0 || crate::gsp_route::ga10x_has_vas_root(gpu, pdb_phys);
                 #[cfg(nv_rs_edu_guest)]
                 let gsp_pdb_ok = pdb_phys == 0;
-                if !gsp_pdb_ok || !matches!(pte_kind, 0 | 0x06) {
+                if !gsp_pdb_ok || !nv_rs_core::rmapi::memory::sysmem_map_kind_ok(pte_kind) {
                     return status::NOT_SUPPORTED;
                 }
                 status::OK
@@ -11653,6 +11653,29 @@ mod tests {
                 }
                 return 0;
             }
+        }
+        -19
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_pci_bar2_read32(pci: *mut c_void, _offset: u64, value: *mut u32) -> i32 {
+        if ACTIVE_MOCK_PCI.with(|c| c.get() == pci)
+            && MOCK_PRAMIN.with(|m| m.borrow().as_ref().is_some_and(|p| !p.removed))
+        {
+            if !value.is_null() {
+                unsafe { *value = 0 };
+            }
+            return 0;
+        }
+        -19
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_pci_bar2_write32(pci: *mut c_void, _offset: u64, _value: u32) -> i32 {
+        if ACTIVE_MOCK_PCI.with(|c| c.get() == pci)
+            && MOCK_PRAMIN.with(|m| m.borrow().as_ref().is_some_and(|p| !p.removed))
+        {
+            return 0;
         }
         -19
     }

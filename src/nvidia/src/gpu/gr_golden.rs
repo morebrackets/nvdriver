@@ -145,11 +145,7 @@ pub const fn method_class_kind(class_id: u16) -> u32 {
     }
 }
 
-/// Returns true for PCIe bus-loss (`0xffff_ffff`) or PRI error (`0xbad0_xxxx`) readbacks.
-#[inline]
-pub(crate) const fn is_pri_error(v: u32) -> bool {
-    v == u32::MAX || (v & 0xfff0_0000) == 0xbad0_0000
-}
+pub(crate) use super::bar0_poll::is_pri_fault_word as is_pri_error;
 
 /// Polls GR until idle (`_nv033729rm` core check: `0x400700`, `0x409b00`, `0x200`, `0x40060c`).
 pub fn wait_gr_idle<I: Io>(io: &mut I) -> NvStatus {

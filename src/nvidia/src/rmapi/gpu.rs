@@ -3142,6 +3142,27 @@ impl GpuFacts {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x140, 0)
     }
+    /// MCLK (kHz) reported for a virtual P-state (`0x2080a026`): the VBIOS P0 rating until a
+    /// live sample arrives, then the larger of that rating (or the architecture default) and
+    /// the live clock. On Maxwell the rating comes from P-state Table 4.0 clock domain 3, which
+    /// is established for GM10x (`0x110`) only, so GM20x (`0x120`) keeps the default (#1251).
+    ///
+    /// Kept out of line so the control handler's stack frame stays within the kernel object's
+    /// 1,024-byte limit (`tools/check_kernel_module.py`).
+    #[inline(never)]
+    pub fn vp_mclk_khz(&self) -> u32 {
+        let [architecture, _, _] = self.arch();
+        let rating = match self.vbios_clocks {
+            Some(c) if architecture != 0x120 => c.p0_mclk_khz,
+            _ => 0,
+        };
+        if !self.live_mclk_observed && rating != 0 {
+            return rating;
+        }
+        let (_, _, default) = Self::arch_clock_defaults(self.boot0);
+        let p0 = if rating != 0 { rating } else { default };
+        p0.max(self.live_mclk_khz)
+    }
     /// Tesla P100 (`GP100`, `0x130:0`).
     pub fn is_gp100(&self) -> bool {
         let [architecture, implementation, _] = self.arch();
@@ -3538,10 +3559,13 @@ pub fn gpu_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
 /// Tesla M60 (`10de:13f2`, GM204GL): "GM204GL-A", as stock 580.178.04 answers [O].
 /// Tesla P100 PCIe 16 GB (`10de:15f8`): "GP100GL-A", as stock 580.178.04 answers [O]. Other
 /// GP100 boards keep "GP100" (not observed).
+/// GTX 850M (`10de:1391`, GM107): "GM107-A", as stock 580.196.11 answers [O]. Other GM107
+/// boards keep "GM10x" (not observed).
 pub fn gpu_short_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
     clear(params);
     let arch = (gpu.boot0 >> 20) & 0x1ff;
     let short: &[u8] = match arch {
+        0x117 if gpu.pci_device_id >> 16 == 0x1391 => b"GM107-A",
         0x110..=0x11f => b"GM10x",
         0x124 if gpu.pci_device_id >> 16 == 0x13f2 => b"GM204GL-A",
         0x120..=0x12f => b"GM20x",
@@ -3671,6 +3695,9 @@ pub fn gpu_info_v2_with_pdi(pdi: u64, params: &mut [u8]) -> NvStatus {
             0x23 => pdi as u32,
             0x24 => (pdi >> 32) as u32,
             0x22 | 0x27 | 0x2a | 0x2d | 0x3a | 0x3b | 0x3c | 0x3e | 0x44 => 0,
+            // 0x48 GPU_CXL_DEVICE: added in R620 (588-byte / 73-entry layout); keep rejected on
+            // 564-byte (580) and 580-byte (615) layouts while supporting R620-on-R580 588-byte blocks.
+            0x48 if max_count >= 73 => 0,
             _ => return status::INVALID_ARGUMENT,
         };
         put(params, 8 + 8 * i, val);
@@ -4430,9 +4457,16 @@ const GV100_GR_CAPS: [u8; 23] = [
     0x10, 0x00, 0x80, 0x00, 0x04, 0x80, 0x00,
 ];
 
+// [O] The 23-byte table is from one GTX 850M (10de:1391) running stock 580.196.11,
+// captured through 0x20801227. It is not a parity claim for other GM107 boards or driver versions.
+const GM107_GR_CAPS: [u8; 23] = [
+    0xb0, 0x62, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0x00, 0x08, 0x00, 0x10,
+    0x10, 0x00, 0x00, 0x00, 0x1c, 0x80, 0x00,
+];
+
 /// 0x20801227 `NV2080_CTRL_CMD_GR_GET_CAPS_V2` (`_nv058160rm` [D], 48 bytes).
-pub fn gr_caps_v2(params: &mut [u8]) -> NvStatus {
-    crate::le::idx::copy(params, &GV100_GR_CAPS);
+pub fn gr_caps_v2(table: &[u8; 23], params: &mut [u8]) -> NvStatus {
+    crate::le::idx::copy(params, table);
     params[0x28] = 1;
     status::OK
 }
@@ -8109,6 +8143,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     gpu_cacheable: request.gpu_cacheable,
                     kernel_mapped: request.kernel_mapping,
                     shared: false,
+                    pte_kind: get(&reply, 32) as u8,
                 },
                 p2p: 0,
                 duped: false,
@@ -8164,6 +8199,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     gpu_cacheable: false,
                     kernel_mapped: false,
                     shared: false,
+                    pte_kind: 0,
                 },
                 p2p: 0,
                 duped: false,
@@ -9798,6 +9834,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                             gpu_cacheable: false,
                             kernel_mapped: false,
                             shared: true,
+                            pte_kind: 0,
                         };
                         let already_held =
                             self.classes.memory.has_backing_ref(gpu_id, shared_backing);
@@ -11369,19 +11406,20 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let orig_flag = get(params, 8) & 0x1000_0000;
                 put(params, 8, 0x4 | orig_flag);
                 put(params, 12, 0x1); // P0
-                let (base_gpc_khz, boost_gpc_khz, cuda_max_gpc_khz, p0_mclk_khz) =
-                    match gpu.vbios_clocks {
-                        Some(c) => (
-                            c.base_gpc_khz,
-                            c.boost_gpc_khz,
-                            c.cuda_max_gpc_khz,
-                            c.p0_mclk_khz,
-                        ),
-                        None => {
-                            let (base, boost, mclk) = GpuFacts::arch_clock_defaults(gpu.boot0);
-                            (base, boost, boost, mclk)
-                        }
-                    };
+
+                // A zero clock in a parsed VBIOS entry means this VBIOS did not provide that
+                // field (a Maxwell P-state 4.0 table gives only the memory clock), so each one
+                // falls back to its architecture default independently.
+                let (d_base, d_boost, _) = GpuFacts::arch_clock_defaults(gpu.boot0);
+                let or = |v: u32, default: u32| if v != 0 { v } else { default };
+                let (base_gpc_khz, boost_gpc_khz, cuda_max_gpc_khz) =
+                    gpu.vbios_clocks.map_or((d_base, d_boost, d_boost), |c| {
+                        (
+                            or(c.base_gpc_khz, d_base),
+                            or(c.boost_gpc_khz, d_boost),
+                            or(c.cuda_max_gpc_khz, d_boost),
+                        )
+                    });
                 let gpc_khz = match idx {
                     1 => cuda_max_gpc_khz,
                     3 => boost_gpc_khz,
@@ -11392,10 +11430,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 // above the VBIOS/arch baseline (e.g. GV100 HBM2 at 1107 MHz vs 877.5 MHz stock).
                 // Before a live hardware sample arrives, do not let the arch seed override a lower
                 // VBIOS P0 MCLK rating.
-                let mclk_khz = match gpu.vbios_clocks {
-                    Some(c) if !gpu.live_mclk_observed => c.p0_mclk_khz,
-                    _ => p0_mclk_khz.max(gpu.live_mclk_khz),
-                };
+                let mclk_khz = gpu.vp_mclk_khz();
                 for i in 0..count {
                     let base = 20 + i * 16;
                     let dom = get(params, base);
@@ -11696,11 +11731,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 } else if populated {
                     status::OK
                 } else {
-                    gr_caps_v2(params)
+                    gr_caps_v2(&GV100_GR_CAPS, params)
                 }
             }
             CMD_GR_CAPS_V2 => match &gpu.gr_fs {
-                Some(_) => gr_caps_v2(params),
+                Some(_) => gr_caps_v2(
+                    match gpu.arch() {
+                        [0x110, 7, _] => &GM107_GR_CAPS,
+                        _ => &GV100_GR_CAPS,
+                    },
+                    params,
+                ),
                 None => status::NOT_SUPPORTED,
             },
             CMD_GR_GLOBAL_SM_ORDER => match &gpu.gr_fs {

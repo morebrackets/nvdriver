@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Real-world llama.cpp (CUDA 12.9.1 sm_70) GGUF inference parity runner.
+"""Real-world llama.cpp GGUF inference parity runner.
 
 Runs unmodified target/llama.cpp/build/bin/llama-completion on real
 SmolLM2-135M-Instruct-Q4_K_M.gguf with deterministic greedy decoding
 (--temp 0 --seed 42 -ngl 99 -n 64 --no-display-prompt) and emits JSON with
 exact output text and SHA-256 digest for stock vs nvidia_rs.ko parity.
+CUDA is the default. For Vulkan, select a Vulkan build with LLAMA_COMPLETION
+and set LLAMA_VULKAN_DEVICE using llama-completion --list-devices.
+Verify that the selected name refers to the same physical GPU in both runs.
 """
 import hashlib
 import json
@@ -41,13 +44,26 @@ def resolve_llama_paths() -> tuple[Path, Path, str]:
     return bin_path, model_path, ":".join(ld_parts)
 
 
-def has_cuda_model_offload(log: str) -> bool:
+def _has_model_offload(log: str, device_pattern: str) -> bool:
     offloaded = re.search(r"\boffloaded [1-9]\d*/\d+ layers to GPU\b", log)
-    cuda_buffers = re.findall(r"\bCUDA\d+ model buffer size\s*=\s*(\d+(?:\.\d+)?) MiB\b", log)
-    return offloaded is not None and any(float(size) > 0 for size in cuda_buffers)
+    model_buffers = re.findall(
+        rf"\b{device_pattern} model buffer size\s*=\s*(\d+(?:\.\d+)?) MiB\b", log
+    )
+    return offloaded is not None and any(float(size) > 0 for size in model_buffers)
+
+
+def has_cuda_model_offload(log: str) -> bool:
+    return _has_model_offload(log, r"CUDA\d+")
 
 
 def main() -> int:
+    vulkan_device = os.environ.get("LLAMA_VULKAN_DEVICE")
+    if vulkan_device is not None and not re.fullmatch(r"Vulkan[0-9]+", vulkan_device):
+        print(json.dumps({
+            "passed": False,
+            "error": "LLAMA_VULKAN_DEVICE must be a Vulkan device name, e.g. Vulkan0",
+        }))
+        return 1
     bin_path, model_path, ld = resolve_llama_paths()
     if not bin_path.is_file():
         print(json.dumps({"passed": False, "error": f"llama-completion binary not found: {bin_path}"}))
@@ -71,6 +87,9 @@ def main() -> int:
         "--no-display-prompt",
         "--simple-io",
     ]
+    if vulkan_device is not None:
+        # Some builds hide model allocation logs at their default verbosity.
+        cmd.extend(["--verbose", "--device", vulkan_device])
     try:
         proc = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180)
     except subprocess.TimeoutExpired as exc:
@@ -85,7 +104,11 @@ def main() -> int:
         if re.search(r"\bCUDA\d+\b", ln)
         or any(k in ln for k in ("Tesla V100", "ggml_cuda_init", "offloaded", "graphs reused"))
     ]
-    passed = proc.returncode == 0 and len(out_text) > 20 and has_cuda_model_offload(proc.stderr)
+    if vulkan_device is None:
+        offloaded = has_cuda_model_offload(proc.stderr)
+    else:
+        offloaded = _has_model_offload(proc.stderr, re.escape(vulkan_device))
+    passed = proc.returncode == 0 and len(out_text) > 20 and offloaded
     result = {
         "passed": passed,
         "rc": proc.returncode,
@@ -95,6 +118,13 @@ def main() -> int:
         "output_digest": digest,
         "output_text": out_text,
     }
+    if vulkan_device is not None:
+        del result["cuda_devices"]
+        result["vulkan_device"] = vulkan_device
+        result["vulkan_log"] = [
+            ln.strip() for ln in proc.stderr.splitlines()
+            if re.search(rf"\b{re.escape(vulkan_device)}\b", ln)
+        ][:10]
     if not passed:
         result["stderr_tail"] = proc.stderr[-1000:]
     print(json.dumps(result))

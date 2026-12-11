@@ -8,6 +8,14 @@ override RUST_CALL_PADDING_RECEIPT := $(RUST_RECEIPT_DIR)/call-padding.txt
 override RUST_FLAGS_RECEIPT := $(RUST_RECEIPT_DIR)/rust-flags.txt
 override RUST_BINUTILS_RECEIPT := $(RUST_RECEIPT_DIR)/binutils.txt
 include $(ROOT)/utils.mk
+# The recipes treat RUSTC as one executable path, including spaces.
+# Fail before reusing cached artifacts, but permit compiler-free clean.
+ifneq ($(MAKECMDGOALS),clean)
+# GNU Make before 4.4 does not export command-line PATH to $(shell).
+ifneq ($(shell compiler=$$($(if $(filter undefined,$(origin PATH)),,PATH=$(call nv_rs_shell_quote,$(PATH))) command -v -- $(call nv_rs_shell_quote,$(RUSTC)) 2>/dev/null) && test -f "$$compiler" && test -x "$$compiler" && printf ok),ok)
+$(error rustc not found (set RUSTC to an executable compiler or add rustc to PATH))
+endif
+endif
 RUST_COMMON := $(filter-out --crate-type=lib --emit=obj,$(RUST_KERNEL_FLAGS)) -C embed-bitcode=yes $(RUST_KERNEL_EXTRA_FLAGS)
 OUT := $(ROOT)/kernel-open/nvidia
 RLIB_DIR := $(RUST_KERNEL_RLIB_DIR)

@@ -151,3 +151,11 @@ level and nonfinite numeric values, including overflowed decimal exponents.
 A matching SHA-256 digest alone does not make ambiguous JSON acceptable.
 This applies to report inputs, matrix and performance manifests, and the
 build audit. It preserves valid JSON evidence and adds no hardware operation.
+
+Performance manifests may independently use schema 2 (structured capture
+content verification). Both matrix schemas check these artifacts against
+the manifest, not only their hashes. The verdict reports
+all_performance_capture_contents_checked=true only when all architecture
+rows' structured performance artifacts were verified. Legacy opaque
+captures remain supported and report false. This is content consistency,
+not independent physical evidence.

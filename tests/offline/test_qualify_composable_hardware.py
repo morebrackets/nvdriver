@@ -9,7 +9,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 from qualify_composable_hardware import qualify
-from test_compare_performance_evidence import fixture
+from test_compare_performance_evidence import fixture, structured_captures
 
 COMMIT = "a" * 40
 MODULE = "b" * 64
@@ -72,6 +72,24 @@ class MatrixTests(unittest.TestCase):
                 row["first_open"] = {"path": path.name,
                                      "sha256": hashlib.sha256(raw).hexdigest()}
                 self.assertFalse(self.check([a, row])["passes_declared_checks"])
+
+    def test_structured_performance_coverage_and_mismatch(self):
+        rows = [self.row(0x17), self.row(0x19)]
+        self.assertFalse(self.check(rows)["all_performance_capture_contents_checked"])
+        for row in rows:
+            name = row["performance"]["path"]
+            data = json.loads((self.root / name).read_bytes())
+            row["performance"] = self.report(name, structured_captures(data, self.root))
+        result = self.check(rows)
+        self.assertTrue(result["passes_declared_checks"])
+        self.assertTrue(result["all_performance_capture_contents_checked"])
+        name = rows[0]["performance"]["path"]
+        data = json.loads((self.root / name).read_bytes())
+        data["pairs"][0]["candidate"]["frame_ms"][0] = 1.0
+        rows[0]["performance"] = self.report(name, data)
+        result = self.check(rows)
+        self.assertFalse(result["passes_declared_checks"])
+        self.assertFalse(result["all_performance_capture_contents_checked"])
 
     def test_two_architectures_required(self):
         a, b = self.row(0x17), self.row(0x19)

@@ -50,6 +50,7 @@ def qualify(matrix, directory):
         raise ValueError("build receipts require matrix schema 2")
     results, passed_families, seen_arches, seen_artifacts = [], set(), set(), set()
     build_checked = 0
+    contents_checked = 0
     seen_parity = set()
     for row in rows:
         arch, impl = row["arch"], row["implementation"]
@@ -105,6 +106,7 @@ def qualify(matrix, directory):
                 reasons.append("parity/lifecycle/identity gate failed")
             comparison = compare(perf)
             verify_artifacts(perf, root)
+            contents_checked += int(perf["schema"] == 2)
             if not comparison["passes_declared_checks"]:
                 reasons.extend(comparison["blockers"])
             environment = comparison["environment"]
@@ -138,6 +140,7 @@ def qualify(matrix, directory):
             passed_families.add(arch)
         results.append({"arch": arch, "implementation": impl, "blockers": sorted(set(reasons))})
     return {"schema": matrix["schema"], "candidate_commit": commit, "rows": results,
+            "all_performance_capture_contents_checked": bool(rows) and contents_checked == len(rows),
             "all_build_receipts_checked": matrix["schema"] == 2 and bool(rows) and build_checked == len(rows),
             "architectures_passing": len(passed_families),
             "passes_declared_checks": len(passed_families) >= 2 and all(not r["blockers"] for r in results),

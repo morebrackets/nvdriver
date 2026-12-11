@@ -64,7 +64,7 @@ def capture_metrics(capture, required):
 
 
 def compare(manifest):
-    if type(manifest.get("schema")) is not int or manifest["schema"] != 1:
+    if type(manifest.get("schema")) is not int or manifest["schema"] not in (1, 2):
         raise ValueError("unsupported schema")
     required = manifest.get("required_metrics")
     if not isinstance(required, list) or not required or not all(isinstance(k, str) and k in METRICS for k in required) or len(set(required)) != len(required):
@@ -169,7 +169,8 @@ def compare(manifest):
                           "adverse_pairs": adverse, "pair_ratios": values}
     # No statistical significance or whole-driver claim from a small manifest.
     any_improvement = any(s["median_ratio"] > 1 and s["improved_pairs"] > len(s["pair_ratios"]) / 2 for s in summaries.values())
-    return {"schema": 1, "environment": metadata, "driver_versions": versions,
+    return {"schema": manifest["schema"], "capture_contents_checked": False,
+            "environment": metadata, "driver_versions": versions,
             "pair_count": len(pairs), "tolerance_pct": tolerance,
             "metrics": summaries, "pairs": raw_pairs, "blockers": sorted(set(blockers)),
             "passes_declared_checks": not blockers, "observed_median_improvement": any_improvement,
@@ -188,12 +189,30 @@ def verify_artifacts(manifest, directory):
             path = (root / name).resolve(strict=True)
             if not path.is_relative_to(root) or not path.is_file():
                 raise ValueError(f"{name}: expected an artifact file inside {root}")
-            with path.open("rb") as stream:
-                digest = hashlib.sha256()
-                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                    digest.update(chunk)
+            # For structured evidence, verify and parse the SAME bytes.
+            # Legacy raw logs retain streaming hashes and no content claim.
+            if manifest["schema"] == 2:
+                raw = path.read_bytes()
+                digest = hashlib.sha256(raw)
+            else:
+                with path.open("rb") as stream:
+                    digest = hashlib.sha256()
+                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                        digest.update(chunk)
             if digest.hexdigest() != capture["artifact_sha256"]:
                 raise ValueError(f"{name}: artifact digest differs from the manifest")
+            if manifest["schema"] == 2:
+                actual = load_evidence(raw)
+                expected = {"schema": 1, "pair_id": pair["id"], "order": pair["order"],
+                            "role": role, "capture": {k:v for k,v in capture.items()
+                                if k not in ("artifact_path", "artifact_sha256")}}
+                # Type-sensitive canonical comparison avoids bool/int equality
+                # and does not depend on JSON key order or whitespace.
+                def canonical(value):
+                    return json.dumps(value, sort_keys=True, separators=(",", ":"),
+                                      allow_nan=False)
+                if canonical(actual) != canonical(expected):
+                    raise ValueError(f"{name}: capture contents differ from manifest")
             verified += 1
     return verified
 
@@ -206,8 +225,11 @@ def main():
     try:
         manifest = load_evidence(args.manifest.read_text())
         result = compare(manifest)
+        if manifest["schema"] == 2 and args.artifact_dir is None:
+            raise ValueError("schema 2 requires --artifact-dir")
         if args.artifact_dir is not None:
             result["verified_artifact_count"] = verify_artifacts(manifest, args.artifact_dir)
+            result["capture_contents_checked"] = manifest["schema"] == 2
         serialized = json.dumps(result, indent=2, allow_nan=False)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         parser.error(str(exc))

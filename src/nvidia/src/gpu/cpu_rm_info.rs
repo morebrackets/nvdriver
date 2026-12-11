@@ -21,7 +21,7 @@
 //!
 //! `NV2080_CTRL_CMD_GPU_GET_INFO_V2` (subdevice_ctrl_gpu_kernel.c `getGpuInfos`): `DMABUF_CAPABILITY` (0x3d) is YES
 //! when `osDmabufIsSupported()` (`CONFIG_DMA_SHARED_BUFFER`; nvidia_rs always builds its dma-buf exporter, so the
-//! kernel has it) and the CPU is not ppc64le.
+//! kernel has it) and the CPU is not ppc64le; `GPU_CXL_DEVICE` (0x48, added in 620) is NO (0) on PCIe GPUs.
 
 use super::chip_arch::{ArchFamily, MmuFormat};
 
@@ -44,6 +44,7 @@ pub const BUS_INFO_INDEX_GPU_GART_SIZE: u32 = 0x0d;
 pub const BUS_INFO_INDEX_GPU_GART_SIZE_HI: u32 = 0x32;
 pub const BUS_INFO_INDEX_PCIE_BOARD_LINK_CAPS: u32 = 0x16;
 pub const GPU_INFO_INDEX_DMABUF_CAPABILITY: u32 = 0x3d;
+pub const GPU_INFO_INDEX_GPU_CXL_DEVICE: u32 = 0x48;
 
 /// CTXDMA (0:0) | GPUGART (2:2)
 const DMA_FLAGS_CTXDMA_GPUGART: u32 = 0x5;
@@ -98,6 +99,7 @@ pub const fn bus_gart_info(index: u32, family: Option<ArchFamily>) -> Option<u32
 pub const fn gpu_info(index: u32) -> Option<u32> {
     match index {
         GPU_INFO_INDEX_DMABUF_CAPABILITY => Some(1),
+        GPU_INFO_INDEX_GPU_CXL_DEVICE => Some(0),
         _ => None,
     }
 }

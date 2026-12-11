@@ -10257,6 +10257,21 @@ fn gp100_pcie_16gb_short_name_matches_stock() {
     assert_eq!(short(0x1400_00a1, 0x1db5_10de), "GV100GL-A");
 }
 
+/// `0x20800111` on the GTX 850M (10de:1391): stock 580.196.11 answers "GM107-A" [O]. Another
+/// GM107 device id keeps "GM10x".
+#[test]
+fn gtx_850m_short_name_matches_stock() {
+    let short = |pci: u32| {
+        let mut params = [0xaau8; 64];
+        let facts = GpuFacts::new(0x1170_00a2, pci, 0x178d_1043, 0xa2);
+        assert_eq!(gpu_short_name_string(&facts, &mut params), status::OK);
+        let end = params.iter().position(|&b| b == 0).unwrap();
+        String::from_utf8(params[..end].to_vec()).unwrap()
+    };
+    assert_eq!(short(0x1391_10de), "GM107-A");
+    assert_eq!(short(0x1380_10de), "GM10x");
+}
+
 /// Product-table name resolution covers Ada (RTX 4070 Ti SUPER 0x2705, #533),
 /// CMP unlock SKUs (CMP 100-210 0x1df4, #399), subsystem-specific SKUs,
 /// UTF-16LE output (`flags == 1`), and architecture fallback for unlisted IDs.
@@ -17734,6 +17749,84 @@ mod pr10_tests {
     }
 
     #[test]
+    fn sysmem_depth_surface_maps_under_the_kind_its_allocation_chose() {
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x1088u32;
+        node.gpus.add(ga106(0, gpu_id)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(88, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+
+        let cl = root(&mut node, &who);
+        let mut dev_p = device_block(cl);
+        dev_p[48] = 0;
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_p);
+        assert_eq!(st, 0);
+
+        let mut dyn_p = [0u8; 24];
+        dyn_p[8..16].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, 0x70f2, 0x70, &mut dyn_p),
+            0
+        );
+
+        // LOCATION_PCI (type, attr) and the kind `memmgrChooseKindZ_TU102` picks: D16, S8, D24S8,
+        // D32F_S8, D32F, Z24S8, Z24X8 as DEPTH (1), then S8 as STENCIL (16)
+        let surfaces = [
+            (1u32, 0x423a_0002u32, 0x01u8),
+            (1, 0x4202_0001, 0x02),
+            (1, 0x420a_0004, 0x03),
+            (1, 0x422e_0005, 0x04),
+            (1, 0x4216_0004, 0x06),
+            (1, 0x4202_0004, 0x05),
+            (1, 0x421a_0004, 0x05),
+            (16, 0x4202_0001, 0x02),
+        ];
+        for (handle, (ty, attr, kind)) in (0x3e60u32..).zip(surfaces) {
+            let mut sp = [0u8; memory::PARAMS];
+            sp[0..4].copy_from_slice(&1u32.to_le_bytes());
+            sp[4..8].copy_from_slice(&ty.to_le_bytes());
+            sp[24..28].copy_from_slice(&attr.to_le_bytes());
+            sp[64..72].copy_from_slice(&0x2000u64.to_le_bytes());
+            assert_eq!(
+                alloc_with(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    cl,
+                    dev,
+                    handle,
+                    memory::CLASS_SYSTEM,
+                    &mut sp
+                ),
+                0
+            );
+            // a default mapping (flags name no page kind) takes the memory's own kind
+            let mut map_top = [0u8; 0x40];
+            map_top[0..4].copy_from_slice(&cl.to_le_bytes());
+            map_top[4..8].copy_from_slice(&dev.to_le_bytes());
+            map_top[8..12].copy_from_slice(&0x70f2u32.to_le_bytes());
+            map_top[12..16].copy_from_slice(&handle.to_le_bytes());
+            map_top[0x18..0x20].copy_from_slice(&0x2000u64.to_le_bytes());
+            assert_eq!(
+                run_escape(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    0x57,
+                    &mut map_top,
+                    &mut []
+                ),
+                0
+            );
+            assert_eq!(eng.sysmem_maps.last().unwrap().4, kind, "{ty} {attr:#x}");
+        }
+    }
+
+    #[test]
     fn r8_exact_remap_failure_before_any_pte_write_preserves_old_live_mapping() {
         let mut node = Box::new(Node::new());
         let gpu_id = 0x1087u32;
@@ -19475,4 +19568,153 @@ mod pr10_tests {
         node.gpus.facts_mut(gpu_id).unwrap().live_pstate_low_power = true;
         assert_eq!(read_pstate(&mut node, &mut os, &mut eng), 0x100);
     }
+}
+
+/// GPC and MCLK answers of `0x2080a026` for the virtual P-states in `vps`, on a board with
+/// the given `PMC_BOOT_0`, PCI device and parsed VBIOS clocks, before any live reading.
+fn maxwell_vp_clocks(
+    boot0: u32,
+    device_id: u16,
+    clocks: super::nvml_ctrl::VbiosP0Clocks,
+    vps: &[u32],
+) -> Vec<(u32, u32)> {
+    let mut node = Box::new(Node::new());
+    let mut g = v100(0);
+    g.card.pci_info.device_id = device_id;
+    let mut facts = GpuFacts::new(boot0, (u32::from(device_id) << 16) | 0x10de, 0, 0xa2);
+    facts.vbios_clocks = Some(clocks);
+    g.facts = Some(facts);
+    let gpu_id = g.card.gpu_id;
+    node.gpus.add(g).unwrap();
+    node.gpu_open(0).unwrap();
+    assert!(!node.gpus.facts(gpu_id).unwrap().live_mclk_observed);
+
+    let who = caller(0, true, 1);
+    let client = root(&mut node, &who);
+    let block = device_block(client);
+    let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
+    assert_eq!(st, 0);
+    let (st, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(st, 0);
+
+    let run_ctrl = |node: &mut Node, cmd: u32, params: &mut Vec<u8>| -> u32 {
+        let mut req = [0u8; 32];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&subdevice.to_le_bytes());
+        req[8..12].copy_from_slice(&cmd.to_le_bytes());
+        req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+        req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let (rc, top) = escape_call(node, &call, &req, params);
+        assert_eq!(rc, 0);
+        word(&top, 28)
+    };
+    let mut query_vp = |vp_id: u32| -> (u32, u32) {
+        let node = &mut *node;
+        let mut buf = std::vec![0u8; 532];
+        buf[0..4].copy_from_slice(&vp_id.to_le_bytes());
+        buf[16..20].copy_from_slice(&2u32.to_le_bytes());
+        buf[20..24].copy_from_slice(&0x0000_0001u32.to_le_bytes()); // GPCCLK
+        buf[36..40].copy_from_slice(&0x0000_0010u32.to_le_bytes()); // MCLK
+        assert_eq!(
+            run_ctrl(node, CMD_PERF_GET_VIRTUAL_PSTATE_INFO, &mut buf),
+            status::OK.0
+        );
+        (
+            u32::from_le_bytes(buf[28..32].try_into().unwrap()),
+            u32::from_le_bytes(buf[44..48].try_into().unwrap()),
+        )
+    };
+
+    vps.iter().map(|&vp| query_vp(vp)).collect()
+}
+
+/// A Maxwell P-state 4.0 P0 memory clock is the MCLK answer on GM10x for every virtual
+/// P-state, before any live reading, as stock reports it (`MEMORY_CLOCK_RATE`; #1251, #1279):
+/// Tesla M10 2600000 kHz (was 1752000), GTX 750 Ti 2700000 kHz, GTX 850M 900000 kHz. The
+/// graphics clocks that the table does not give keep the GM10x defaults.
+#[test]
+fn maxwell_pstate40_p0_mclk_is_reported_on_gm10x() {
+    let vps = [0x0000_0400, 0x0000_0800, 0x0001_0000];
+    for (device_id, p0_mclk_khz) in [
+        (0x13bdu16, 2_600_000u32),
+        (0x1380, 2_700_000),
+        (0x1391, 900_000),
+    ] {
+        let clocks = super::nvml_ctrl::VbiosP0Clocks {
+            base_gpc_khz: 0,
+            boost_gpc_khz: 0,
+            cuda_max_gpc_khz: 0,
+            p0_mclk_khz,
+        };
+        assert_eq!(
+            maxwell_vp_clocks(0x1170_00a1, device_id, clocks, &vps),
+            [
+                (1_215_000, p0_mclk_khz),
+                (1_126_500, p0_mclk_khz),
+                (1_215_000, p0_mclk_khz)
+            ]
+        );
+    }
+}
+
+/// GM20x, which the evidence does not cover, keeps its architecture default memory clock even
+/// if a P-state 4.0 value was parsed.
+#[test]
+fn maxwell_pstate40_p0_mclk_is_not_reported_on_gm20x() {
+    let clocks = super::nvml_ctrl::VbiosP0Clocks {
+        base_gpc_khz: 0,
+        boost_gpc_khz: 0,
+        cuda_max_gpc_khz: 0,
+        p0_mclk_khz: 900_000,
+    };
+    let got = maxwell_vp_clocks(0x1240_00a1, 0x13c2, clocks, &[0x0000_0400, 0x0001_0000]);
+    assert!(got.iter().all(|&(_, mclk)| mclk == 1_752_000), "{got:?}");
+}
+
+/// `0x20801227` on a GM107 returns the table stock 580.196.11 answers on a GTX 850M [O], not the
+/// GV100 one.
+#[test]
+fn gm107_graphics_caps_match_stock() {
+    let mut node = Box::new(Node::new());
+    let mut g = v100(0);
+    g.card.pci_info.device_id = 0x1391;
+    let mut facts = GpuFacts::new(0x1170_00a2, 0x1391_10de, 0x178d_1043, 0xa2);
+    facts.gr_fs = Some(GrFloorsweeping {
+        gpc_mask: 0b1,
+        tpc_masks: [0b11111, 0, 0, 0, 0, 0, 0, 0],
+    });
+    g.facts = Some(facts);
+    node.gpus.add(g).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let owner = root(&mut node, &who);
+    let (rc, device) = alloc(&mut node, &who, owner, CLASS_DEVICE, &device_block(owner));
+    assert_eq!(rc, 0);
+    let (rc, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(rc, 0);
+
+    let mut req = [0u8; 32];
+    req[0..4].copy_from_slice(&owner.to_le_bytes());
+    req[4..8].copy_from_slice(&subdevice.to_le_bytes());
+    req[8..12].copy_from_slice(&CMD_GR_CAPS_V2.to_le_bytes());
+    req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+    req[24..28].copy_from_slice(&48u32.to_le_bytes());
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let mut params = std::vec![0u8; 48];
+    let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
+    assert_eq!((rc, word(&top, 28)), (0, 0));
+    assert_eq!(
+        &params[..23],
+        &hex("b0620000000000010000001000080010100000001c8000")[..]
+    );
+    assert_eq!(params[0x28], 1);
 }

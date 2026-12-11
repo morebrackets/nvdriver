@@ -94,6 +94,11 @@ stock_nvidia_loaded() {
     [ -d /sys/module/nvidia ] && [ ! -L /sys/module/nvidia ]
 }
 
+# Stock nvidia-modeset.ko is loaded (not nvidia_rs_modeset's /sys/module/nvidia_modeset compat symlink).
+stock_nvidia_modeset_loaded() {
+    [ -d /sys/module/nvidia_modeset ] && [ ! /sys/module/nvidia_modeset -ef /sys/module/nvidia_rs_modeset ]
+}
+
 unbind_one() {
     local dst="$1"
     if mountpoint -q "$dst" 2>/dev/null; then
@@ -134,7 +139,7 @@ case "$MODE" in
         if [ "$SELECTIVE" -eq 1 ]; then
             for alias in "${!SELECTED[@]}"; do
                 src=$(alias_source "$alias")
-                if [ ! -c "$src" ] || { [ "$alias" = nvidia-modeset ] && [ -d /sys/module/nvidia_modeset ]; }; then
+                if [ ! -c "$src" ] || { [ "$alias" = nvidia-modeset ] && stock_nvidia_modeset_loaded; }; then
                     echo "cannot restore selected alias $alias from $src" >&2
                     ALIAS_FAILED=1
                     unset "SELECTED[$alias]"
@@ -201,7 +206,7 @@ case "$MODE" in
             bind_one /dev/nvidia-rs-uvm /dev/nvidia-uvm || record_alias_failure
         fi
         if selected nvidia-modeset; then
-            if [ -c /dev/nvidia-rs-modeset ] && [ ! -d /sys/module/nvidia_modeset ]; then
+            if [ -c /dev/nvidia-rs-modeset ] && ! stock_nvidia_modeset_loaded; then
                 bind_one /dev/nvidia-rs-modeset /dev/nvidia-modeset || record_alias_failure
             elif [ "$SELECTIVE" -eq 1 ]; then
                 record_alias_failure

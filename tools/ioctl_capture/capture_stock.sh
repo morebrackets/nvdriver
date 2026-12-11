@@ -121,17 +121,22 @@ restore)
         *) echo "refusing: invalid NV_RS_CAPTURE_BDF=$NV_RS_CAPTURE_BDF"; exit 2 ;;
         esac
     fi
+    # Prepare memory on every restore, including retries with a loaded core.
     sync; sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory'
-    for m in nvidia_uvm nvidia; do
-        [ -e "/sys/module/$m" ] || continue
-        bounded 120 sudo rmmod "$m" || exit 1
-    done
-    # nvidia-modprobe made real nodes (major != nvidia_rs's misc 10) that would shadow our symlinks.
-    sudo rm -f /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidiactl
-    for n in /dev/nvidia[0-9]*; do
-        [ -e "$n" ] || [ -L "$n" ] || continue
-        sudo rm -f "$n"
-    done
+    # On a restore retry the replacement may already own the device aliases
+    # and compatibility modules. Leave them intact if dev_reload refuses.
+    if [ ! -e /sys/module/nvidia_rs ]; then
+        for m in nvidia_uvm nvidia; do
+            [ -e "/sys/module/$m" ] || continue
+            bounded 120 sudo rmmod "$m" || exit 1
+        done
+        # nvidia-modprobe made real nodes (major != nvidia_rs's misc 10) that would shadow our symlinks.
+        sudo rm -f /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidiactl
+        for n in /dev/nvidia[0-9]*; do
+            [ -e "$n" ] || [ -L "$n" ] || continue
+            sudo rm -f "$n"
+        done
+    fi
     reload_rc=0
     # Reloading nvidia_rs needs tools/dev_reload.sh (development-mode tooling, separate PR).
     if [ -f tools/dev_reload.sh ]; then

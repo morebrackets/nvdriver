@@ -81,10 +81,7 @@ pub const fn dram_counter_hi(j: usize) -> u32 {
     DRAM_COUNTER_BASE + (j as u32) * DRAM_COUNTER_STRIDE + 0x38
 }
 
-#[inline]
-pub const fn is_bus_error(val: u32) -> bool {
-    val == u32::MAX || (val & 0xfff0_0000) == 0xbad0_0000
-}
+pub use super::bar0_poll::is_pri_fault_word as is_bus_error;
 
 #[inline]
 pub const fn is_forbidden_read(off: u32) -> bool {

@@ -30,8 +30,13 @@ differences; differences return 1. Add
 set of accepted differences. In that mode, 0 means no new differences under
 the comparator's matching rules, and resolved differences are counted without
 changing the baseline file. Accepted extra or missing steps match by kind,
-the command/class or node/request fields present in the step, and status;
-their parameter size is not part of the baseline signature.
+the command/class or node/request fields present in the step, and status.
+RM control and allocation signatures also include parameter size, regardless
+of other calls in the trace. Legacy size-free RM entries cannot identify the
+accepted size; review these newly reported divergences before explicitly
+updating the baseline. For extra or missing UVM calls with a successful ioctl,
+the signature includes `rm_status` when the trace recorded it. A baseline
+entry without that field matches only another call without it.
 
 Baseline matching ignores occurrence counts. One accepted extra control
 can suppress multiple identical extras, so a passing comparison may miss
@@ -58,9 +63,11 @@ python3 tools/ioctl_capture/replay_diff.py diff \
 
 Updating a baseline accepts the current differences and leaves the golden
 unchanged. The comparator checks the normalized ioctl sequence and statuses.
-Parameter sizes are compared for aligned `RM_CONTROL` and `RM_ALLOC` steps;
-extra or missing steps use the size-free signatures described above. Generic
-ioctl steps compare their normalized node kind, request number, and status only.
+Parameter size is part of alignment and the extra or missing step signatures
+for `RM_CONTROL` and `RM_ALLOC`. Generic
+ioctl steps compare their normalized node kind, request number, and status.
+For aligned UVM calls that succeeded, the comparator also checks the embedded
+RM status when the stock trace recorded it.
 An `RM_CONTROL` or `RM_ALLOC` call with a negative `rc` becomes a generic
 ioctl step: its command or class and parameter size are omitted. Such calls
 can compare equal when their node kind, request number, and errno match,

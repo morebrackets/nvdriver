@@ -319,6 +319,19 @@ pub(crate) struct Ga10xGpu {
     nvenc_overflow: [NvencOverflowSlot; 64],
     /// Boot-time `gpc_clk_offset_mhz` / `mem_clk_offset_mhz` already applied to this GSP-RM session.
     boot_clk_offsets_applied: bool,
+    /// Cached `NV2080_CTRL_CMD_CE_GET_FAULT_METHOD_BUFFER_SIZE` (`0x2080_2a08`), constant per GPU.
+    ce_mthd_buf_size: u32,
+    /// Host-tracked compute-mode rules (`0..=3`) and reservation owner client (`subdevice_ctrl_gpu_kernel.c`).
+    pub compute_mode_rules: u32,
+    pub compute_mode_res_client: u32,
+    /// Cached default `NV2080_CTRL_CMD_GR_GET_GLOBAL_SM_ORDER` (`0x2080_121b`) reply.
+    pub gr_sm_order_cached: bool,
+    pub gr_sm_order_len: u16,
+    pub gr_sm_order_buf: [u8; 10_264],
+    /// True once any ZBC table write (`0x9096_0101/0102/0104/0105`) ran on this GPU session.
+    pub zbc_mutated: bool,
+    /// Per-GPU cache of immutable RM controls and `GET_INFO` indices (`rmapi_cache.c`).
+    pub rm_ctrl_cache: nv_rs_core::gpu::rm_ctrl_cache::RmCtrlCache,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -333,6 +346,26 @@ enum SubdevCtrlErr {
 pub(crate) const SCRATCH_BYTES: usize = 2 * fw::MAX_ELEMENT_BYTES;
 
 impl Ga10xGpu {
+    /// Returns the cached CE fault method buffer size (`0x2080_2a08`), querying GSP-RM at most once.
+    #[inline(never)]
+    pub(crate) fn ce_mthd_buf_size_status(&mut self) -> Result<Result<u32, u32>, i32> {
+        if self.ce_mthd_buf_size != 0 {
+            return Ok(Ok(self.ce_mthd_buf_size));
+        }
+        let mut size = [0u8; 4];
+        let (ic, is) = (self.mem.info.client, self.mem.info.subdevice);
+        let st = self.rm_control(ic, is, 0x2080_2a08, &mut size)?;
+        let sz = fw::rd32(&size, 0).unwrap_or(0);
+        if st != 0 {
+            return Ok(Err(st));
+        }
+        if sz == 0 || sz > 0x4_0000 {
+            return Ok(Err(0x40)); // NV_ERR_INVALID_STATE
+        }
+        self.ce_mthd_buf_size = sz;
+        Ok(Ok(sz))
+    }
+
     pub(crate) fn acquire_nvenc_overflow(&mut self, client: u32, object: u32) -> bool {
         let mut free_idx: Option<usize> = None;
         for (i, slot) in self.nvenc_overflow.iter_mut().enumerate() {
@@ -503,6 +536,12 @@ impl Ga10xGpu {
         !self.gsp.is_null() && unsafe { (*self.gsp).has_pending_msgq() }
     }
 
+    pub fn engine_topology(&self) -> nv_rs_core::gpu::gsp_engine_topology::EngineTopology<'_> {
+        nv_rs_core::gpu::gsp_engine_topology::EngineTopology::new(
+            &self.runlist, &self.runlist_valid, &self.mem.info.engine_caps,
+        )
+    }
+
     pub fn boot_id(&self) -> nv_rs_core::gpu::chip_arch::BootId {
         if self.gsp.is_null() {
             return nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(0, 0);
@@ -583,10 +622,14 @@ impl Ga10xGpu {
     }
 
     /// The GPU's and its root port's PCIe Link Capabilities registers, read now (`cpu_rm_info`).
-    pub(crate) fn link_caps(&self) -> nv_rs_core::gpu::cpu_rm_info::LinkCaps {
+    pub(crate) fn link_caps_for_pci(pci: *mut c_void) -> nv_rs_core::gpu::cpu_rm_info::LinkCaps {
         let (mut gpu, mut root) = (0u32, 0u32);
-        unsafe { nv_rs_ga10x_link_caps(self.pci, &mut gpu, &mut root) };
+        unsafe { nv_rs_ga10x_link_caps(pci, &mut gpu, &mut root) };
         nv_rs_core::gpu::cpu_rm_info::LinkCaps { gpu, root }
+    }
+
+    pub(crate) fn link_caps(&self) -> nv_rs_core::gpu::cpu_rm_info::LinkCaps {
+        Self::link_caps_for_pci(self.pci)
     }
 
     fn scratch(&mut self, len: usize) -> Result<&mut [u8], i32> {

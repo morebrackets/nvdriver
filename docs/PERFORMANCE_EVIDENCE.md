@@ -16,3 +16,25 @@ Repeat the same set of exercised features in every capture for a given driver. T
 - For other workloads, provide positive numeric `metrics` for the required keys, with identical units and workload sizes (for example `throughput` in tokens/s, `energy_j` for a fixed workload, `transfer_GBps` in decimal GB/s). Failed runs remain in the manifest even if no timings are available.
 
 The tool reports each pair and median/min/max ratios (higher always better), adverse-pair counts, and blockers for mismatches, failures, lost features, unverified quality, nonphysical data or material regressions. It is an initial consistency gate, not a significance test. Examine variance, every adverse pair, stress and lifecycle tests, and architecture-specific limitations before accepting a change. Do not use a successful comparison as evidence for unrelated workloads or other chips.
+
+## Structured capture content (schema 2)
+
+Schema 1 checks opaque capture file digests, not whether the reported
+measurements agree with their contents. For new structured captures, select
+performance manifest schema 2. Each artifact is the normalized JSON capture
+record from the capture producer, with exactly these fields:
+
+    {"schema": 1, "pair_id": "...", "order": "stock-first",
+     "role": "stock", "capture": { ... }}
+
+The capture object contains the manifest capture's fields except
+artifact_path and artifact_sha256 (including frame_ms or metrics, driver,
+environment, features and attestations). Keep original benchmark output
+separately for independent review. JSON ordering/whitespace is immaterial;
+field types and values must match. The verifier hashes and parses the same
+bytes and rejects duplicate keys, nonfinite values, wrong run identity or
+changed measurements. CLI schema 2 requires --artifact-dir. The result
+reports capture_contents_checked; an in-memory comparison alone is not
+content verification. Schema 1 remains supported and reports false.
+This checks normalized capture consistency, not independent measurement
+authenticity, and does not prove that the producer ran the stated workload.

@@ -609,11 +609,29 @@ const fn is_bad_read(val: u32) -> bool {
     val == u32::MAX || (val & 0xfff0_0000) == 0xbad0_0000
 }
 
-/// Samples GV100 hardware PMU idle counters and resets them for the next interval.
-///
-/// Returns `Some((gpu_util_pct, mem_util_pct))` in `0..=100` when the total reference counter
-/// has advanced (`>= 100` cycles), or `None` if counters are uninitialized/inaccessible.
-pub fn sample_hw_idle_utilization<R: RegisterIo>(regs: &mut R) -> Option<(u32, u32)> {
+/// Raw + percentage sample of GV100 hardware PMU idle counters 0 (total), 1 (GR), and 2 (FB).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HwIdleSample {
+    pub gpu_pct: u32,
+    pub mem_pct: u32,
+    pub raw_gr_busy: u32,
+    pub raw_fb_busy: u32,
+}
+
+impl HwIdleSample {
+    /// True only when both raw hardware busy cycle counters were strictly zero across the
+    /// entire sampling window (never relying on `< 1%` integer truncation).
+    #[inline]
+    pub const fn is_strictly_idle(self) -> bool {
+        self.raw_gr_busy == 0 && self.raw_fb_busy == 0
+    }
+}
+
+/// Reads GV100 hardware PMU idle counters (raw busy counts and rounded percentages)
+/// **without** resetting them. Callers performing a quiescence-gated operation can defer
+/// [`reset_hw_idle_counters`] until after the gated write so no busy cycles are lost in
+/// a read-to-reset blind window.
+pub fn peek_hw_idle_counters<R: RegisterIo>(regs: &mut R) -> Option<HwIdleSample> {
     let raw_total = regs.read32(PMU_IDLE_COUNT_BASE).ok()?;
     let raw_gr = regs.read32(PMU_IDLE_COUNT_BASE + PMU_IDLE_STRIDE).ok()?;
     let raw_fb = regs
@@ -622,23 +640,64 @@ pub fn sample_hw_idle_utilization<R: RegisterIo>(regs: &mut R) -> Option<(u32, u
     if is_bad_read(raw_total) || is_bad_read(raw_gr) || is_bad_read(raw_fb) {
         return None;
     }
+    let total = raw_total & PMU_IDLE_COUNT_MASK;
+    let denom = total / 100;
+    if denom == 0 {
+        return None;
+    }
+    let raw_gr_busy = raw_gr & PMU_IDLE_COUNT_MASK;
+    let raw_fb_busy = raw_fb & PMU_IDLE_COUNT_MASK;
+    let gpu_pct = (raw_gr_busy / denom).min(100);
+    let mem_pct = (raw_fb_busy / denom).min(100);
+    Some(HwIdleSample {
+        gpu_pct,
+        mem_pct,
+        raw_gr_busy,
+        raw_fb_busy,
+    })
+}
 
-    // Reset all three counters for the next 1 Hz window (`_nv050960rm`).
+/// Resets GV100 hardware PMU idle counters 0 (total), 1 (GR), and 2 (FB) for the next 1 Hz window.
+pub fn reset_hw_idle_counters<R: RegisterIo>(regs: &mut R) {
     let _ = regs.write32(PMU_IDLE_COUNT_BASE, PMU_IDLE_COUNT_RESET);
     let _ = regs.write32(PMU_IDLE_COUNT_BASE + PMU_IDLE_STRIDE, PMU_IDLE_COUNT_RESET);
     let _ = regs.write32(
         PMU_IDLE_COUNT_BASE + 2 * PMU_IDLE_STRIDE,
         PMU_IDLE_COUNT_RESET,
     );
+}
 
-    let total = raw_total & PMU_IDLE_COUNT_MASK;
-    let denom = total / 100;
-    if denom == 0 {
-        return None;
+/// Samples GV100 hardware PMU idle counters (both raw busy counts and rounded percentages)
+/// and resets them for the next interval.
+///
+/// Returns `None` if counters are uninitialized/inaccessible or total cycles `< 100`.
+pub fn sample_hw_idle_counters<R: RegisterIo>(regs: &mut R) -> Option<HwIdleSample> {
+    let sample = peek_hw_idle_counters(regs)?;
+    reset_hw_idle_counters(regs);
+    Some(sample)
+}
+
+/// Non-destructive check that both live GR and FB/LTC hardware busy counters have recorded
+/// zero busy cycles since the last counter reset.
+pub fn hw_idle_counters_zero<R: RegisterIo>(regs: &mut R) -> bool {
+    let Ok(raw_gr) = regs.read32(PMU_IDLE_COUNT_BASE + PMU_IDLE_STRIDE) else {
+        return false;
+    };
+    let Ok(raw_fb) = regs.read32(PMU_IDLE_COUNT_BASE + 2 * PMU_IDLE_STRIDE) else {
+        return false;
+    };
+    if is_bad_read(raw_gr) || is_bad_read(raw_fb) {
+        return false;
     }
-    let gr_pct = ((raw_gr & PMU_IDLE_COUNT_MASK) / denom).min(100);
-    let fb_pct = ((raw_fb & PMU_IDLE_COUNT_MASK) / denom).min(100);
-    Some((gr_pct, fb_pct))
+    (raw_gr & PMU_IDLE_COUNT_MASK) == 0 && (raw_fb & PMU_IDLE_COUNT_MASK) == 0
+}
+
+/// Samples GV100 hardware PMU idle counters and resets them for the next interval.
+///
+/// Returns `Some((gpu_util_pct, mem_util_pct))` in `0..=100` when the total reference counter
+/// has advanced (`>= 100` cycles), or `None` if counters are uninitialized/inaccessible.
+pub fn sample_hw_idle_utilization<R: RegisterIo>(regs: &mut R) -> Option<(u32, u32)> {
+    sample_hw_idle_counters(regs).map(|s| (s.gpu_pct, s.mem_pct))
 }
 
 #[cfg(test)]

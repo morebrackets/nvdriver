@@ -820,10 +820,24 @@ pub trait ScrubCeHw {
     fn pending_sched_restore_masks_mut(&mut self) -> Option<(&mut u32, &mut u32)> {
         None
     }
-    /// Returns `true` when external topology recovery owns keeping `runlist` disabled in
-    /// `NV_PFIFO_SCHED_DISABLE` (e.g., dirty CE topology on async CE runlists 6..=12), so
-    /// RC recovery must release its hold without re-enabling the runlist in hardware.
+    /// Returns `true` when another subsystem (e.g., dirty CE topology on async CE runlists
+    /// 6..=12, or HBM reclocking that itself added `runlist` to `NV_PFIFO_SCHED_DISABLE`)
+    /// already owns restoring `runlist`, so RC recovery may hand off its hold without
+    /// re-enabling the runlist in hardware.
     fn keep_sched_disabled(&self, _runlist: u32) -> bool {
+        false
+    }
+    /// Returns `true` when `runlist` must stay disabled for now (e.g., HBM clock is still
+    /// unverified) even though the other subsystem does NOT own restoring `runlist`, so RC
+    /// recovery must defer clearing the bit in hardware while RETAINING its pending restore
+    /// obligation until the guard clears.
+    fn defer_sched_enable(&self, _runlist: u32) -> bool {
+        false
+    }
+    /// Returns `true` when `runlist`'s current hardware `NV_PFIFO_SCHED_DISABLE` bit is a
+    /// temporary HBM-owned pause (rather than a genuinely pre-disabled runlist), so RC
+    /// captures `orig_disabled = false` instead of treating HBM's pause as the original state.
+    fn hbm_owns_sched_disable(&self, _runlist: u32) -> bool {
         false
     }
 }
@@ -845,6 +859,8 @@ fn restore_or_release_sched_bit<H: ScrubCeHw>(
     }
     let restored = if hw.keep_sched_disabled(runlist) {
         (cur_sched & rl_bit) != 0
+    } else if !orig_disabled && hw.defer_sched_enable(runlist) {
+        return false;
     } else {
         let want_sched = if orig_disabled {
             cur_sched | rl_bit
@@ -955,12 +971,13 @@ pub fn reset_ce_and_clear_faults<H: ScrubCeHw>(
     if is_invalid_pri_word(sched) {
         return false;
     }
+    let hbm_owned = hw.hbm_owns_sched_disable(runlist);
     let orig_disabled =
         if let Some((pending_mask, orig_mask)) = hw.pending_sched_restore_masks_mut() {
             if (*pending_mask & rl_bit) != 0 {
                 (*orig_mask & rl_bit) != 0
             } else {
-                let disabled = (sched & rl_bit) != 0;
+                let disabled = (sched & rl_bit) != 0 && !hbm_owned;
                 *pending_mask |= rl_bit;
                 if disabled {
                     *orig_mask |= rl_bit;
@@ -970,7 +987,7 @@ pub fn reset_ce_and_clear_faults<H: ScrubCeHw>(
                 disabled
             }
         } else {
-            (sched & rl_bit) != 0
+            (sched & rl_bit) != 0 && !hbm_owned
         };
     if !hw.wr32_checked(REG_PFIFO_SCHED_DISABLE, sched | rl_bit) {
         return false;

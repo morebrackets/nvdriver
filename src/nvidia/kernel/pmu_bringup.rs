@@ -3461,26 +3461,33 @@ fn run_runtime_engines(
                                         crate::rmapi_node::hbm_instability_epoch(this_gpu_id);
                                     let cur_hbm_snap = effective_v100_hbm_ndiv(regs.pci_token());
                                     let user_wrote_hbm = hbm_write_tracker.observe(cur_hbm_snap);
+                                    let mut user_superseded_instability = false;
                                     if user_wrote_hbm {
-                                        tick_aux.hbm_deferred.record_user_write(cur_hbm_snap.ndiv);
-                                        tick_aux.seen_instability_epoch = cur_epoch;
-                                        let _ = crate::rmapi_node::take_hbm_instability_reasons(
-                                            this_gpu_id,
-                                        );
+                                        user_superseded_instability = tick_aux
+                                            .hbm_deferred
+                                            .record_user_write(cur_hbm_snap.ndiv, &hbm_session);
+                                        if user_superseded_instability {
+                                            tick_aux.seen_instability_epoch = cur_epoch;
+                                            let _ = crate::rmapi_node::take_hbm_instability_reasons(
+                                                this_gpu_id,
+                                            );
+                                        }
                                     } else {
                                         tick_aux
                                             .hbm_deferred
                                             .record_user_request(cur_hbm_snap.ndiv, &hbm_session);
-                                        if cur_epoch != tick_aux.seen_instability_epoch {
-                                            tick_aux.seen_instability_epoch = cur_epoch;
-                                            let reasons =
-                                                crate::rmapi_node::take_hbm_instability_reasons(
-                                                    this_gpu_id,
-                                                );
-                                            tick_aux
-                                                .hbm_deferred
-                                                .record_instability(&hbm_session, reasons);
-                                        }
+                                    }
+                                    if !user_superseded_instability
+                                        && cur_epoch != tick_aux.seen_instability_epoch
+                                    {
+                                        tick_aux.seen_instability_epoch = cur_epoch;
+                                        let reasons =
+                                            crate::rmapi_node::take_hbm_instability_reasons(
+                                                this_gpu_id,
+                                            );
+                                        tick_aux
+                                            .hbm_deferred
+                                            .record_instability(&hbm_session, reasons);
                                     }
                                     let hbm_quiescent =
                                         nv_rs_core::gpu::hbm_clock::is_gv100_engines_idle(

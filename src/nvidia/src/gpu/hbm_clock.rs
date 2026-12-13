@@ -1204,8 +1204,27 @@ pub struct HbmDeferredOutcome {
 pub struct HbmDeferredStep {
     pub pending_user_ndiv: Option<u8>,
     pub pending_user_explicit: bool,
+    /// Upward sysfs request cancelled by fresh ECC instability; suppressed from passive
+    /// re-queuing until a new explicit write or effective target change occurs.
+    pub suppressed_user_ndiv: Option<u8>,
     pub pending_backoff: bool,
     pub pending_backoff_reasons: u32,
+}
+
+#[inline]
+const fn effective_user_target_ndiv(requested_ndiv: u8, session: &HbmSession) -> u8 {
+    if requested_ndiv == 0 {
+        match session.baseline {
+            Some(base) => base.ndiv(),
+            None => STOCK_V100_NDIV,
+        }
+    } else if requested_ndiv < MIN_STOCK_NDIV {
+        MIN_STOCK_NDIV
+    } else if requested_ndiv > MAX_SAFE_NDIV {
+        MAX_SAFE_NDIV
+    } else {
+        requested_ndiv
+    }
 }
 
 impl HbmDeferredStep {
@@ -1213,24 +1232,71 @@ impl HbmDeferredStep {
         Self {
             pending_user_ndiv: None,
             pending_user_explicit: false,
+            suppressed_user_ndiv: None,
             pending_backoff: false,
             pending_backoff_reasons: 0,
         }
     }
 
-    /// Queues an explicit sysfs write to `v100_hbm_ndiv` / `v100_hbm_ndiv_map`, superseding
-    /// any earlier pending instability backoff or older queued sysfs target.
-    pub fn record_user_write(&mut self, requested_ndiv: u8) {
+    /// Queues an explicit sysfs write to `v100_hbm_ndiv` / `v100_hbm_ndiv_map`.
+    ///
+    /// Returns `true` when the write schedules an actual clock change (superseding any
+    /// prior instability backoff), and `false` for a same-target no-op or write-inhibited
+    /// session so same-tick ECC instability is not dropped.
+    pub fn record_user_write(&mut self, requested_ndiv: u8, session: &HbmSession) -> bool {
+        self.suppressed_user_ndiv = None;
+        if session.write_inhibited() {
+            self.pending_user_ndiv = Some(requested_ndiv);
+            self.pending_user_explicit = true;
+            return false;
+        }
+        if effective_user_target_ndiv(requested_ndiv, session) == session.backoff.active_ndiv {
+            // Same-target rewrite is a no-op: clear any obsolete queued override, but preserve
+            // any pending/same-tick instability backoff.
+            self.pending_user_ndiv = None;
+            self.pending_user_explicit = false;
+            return false;
+        }
         self.pending_user_ndiv = Some(requested_ndiv);
         self.pending_user_explicit = true;
         self.pending_backoff = false;
         self.pending_backoff_reasons = 0;
+        true
     }
 
-    /// Queues a passive value change observed on `v100_hbm_ndiv` when no explicit write is
-    /// already queued.
+    /// Reconciles passive polling of the effective `v100_hbm_ndiv` target (including per-BDF
+    /// map additions or removals) with any queued or instability-suppressed target.
     pub fn record_user_request(&mut self, requested_ndiv: u8, session: &HbmSession) {
-        if self.pending_user_ndiv.is_none() && requested_ndiv != session.backoff.user_ndiv {
+        if self
+            .suppressed_user_ndiv
+            .is_some_and(|sup| sup != requested_ndiv)
+        {
+            self.suppressed_user_ndiv = None;
+        }
+        if self.suppressed_user_ndiv == Some(requested_ndiv) {
+            return;
+        }
+        if let Some(pending) = self.pending_user_ndiv {
+            if requested_ndiv == pending {
+                return;
+            }
+            if requested_ndiv == session.backoff.user_ndiv
+                || effective_user_target_ndiv(requested_ndiv, session)
+                    == session.backoff.active_ndiv
+            {
+                self.pending_user_ndiv = None;
+                self.pending_user_explicit = false;
+            } else {
+                self.pending_user_ndiv = Some(requested_ndiv);
+                self.pending_user_explicit = false;
+                self.pending_backoff = false;
+                self.pending_backoff_reasons = 0;
+            }
+            return;
+        }
+        if requested_ndiv != session.backoff.user_ndiv
+            && effective_user_target_ndiv(requested_ndiv, session) != session.backoff.active_ndiv
+        {
             self.pending_user_ndiv = Some(requested_ndiv);
             self.pending_user_explicit = false;
             self.pending_backoff = false;
@@ -1242,20 +1308,16 @@ impl HbmDeferredStep {
     ///
     /// Multiple events arriving before the GPU becomes quiescent coalesce into a single
     /// one-rung step-down so a burst under load does not collapse every rung at once.
-    /// If a queued upward user sysfs request has not yet been applied, cancels that upward
-    /// request so fresh ECC instability never raises HBM clocks; a queued downward/baseline
-    /// user request is preserved.
+    /// If a queued upward user sysfs request has not yet been applied, cancels and suppresses
+    /// that upward request until a new explicit write or effective target change occurs; a
+    /// queued downward/baseline user request is preserved.
     pub fn record_instability(&mut self, session: &HbmSession, reason_mask: u32) {
         if let Some(pending) = self.pending_user_ndiv {
-            let effective = if pending == 0 {
-                session.baseline.map_or(STOCK_V100_NDIV, |b| b.ndiv())
-            } else {
-                pending.clamp(MIN_STOCK_NDIV, MAX_SAFE_NDIV)
-            };
-            if effective < session.backoff.active_ndiv {
+            if effective_user_target_ndiv(pending, session) < session.backoff.active_ndiv {
                 // Keep the already-queued downward/baseline user request.
                 return;
             }
+            self.suppressed_user_ndiv = Some(pending);
             self.pending_user_ndiv = None;
             self.pending_user_explicit = false;
         }
@@ -3708,12 +3770,18 @@ mod tests {
 
         let mut deferred = HbmDeferredStep::new();
         // User queues upward raise (82) while busy, then fresh DBE occurs before idle:
-        // upward raise is cancelled and converted into a one-rung backoff (78 -> 74) on idle.
-        deferred.record_user_write(82);
+        // upward raise is cancelled and suppressed across subsequent passive polls until a
+        // new explicit write or effective target change occurs, and converted into a one-rung
+        // backoff (78 -> 74) on idle.
+        assert!(deferred.record_user_write(82, &sess));
         assert!(deferred
             .poll_and_apply(&mut sess, &mut mock, false, |_| {})
             .is_none());
         deferred.record_instability(&sess, HbmBackoffReason::EccDbe.bit());
+        // Subsequent passive poll still sees unchanged 82; must NOT recreate the cancelled raise.
+        deferred.record_user_request(82, &sess);
+        assert!(deferred.pending_user_ndiv.is_none());
+        assert!(deferred.pending_backoff);
         let out = deferred
             .poll_and_apply(&mut sess, &mut mock, true, |_| {})
             .expect("backoff should supersede queued upward user write after fresh DBE");
@@ -3724,9 +3792,25 @@ mod tests {
         assert_eq!(out.backoff_reason_mask, HbmBackoffReason::EccDbe.bit());
         assert_eq!(sess.backoff.active_ndiv, 74);
 
+        // Removing a queued per-BDF override (82 -> global 74) invalidates the pending target
+        // even when HbmWriteTracker reports no explicit global write.
+        assert!(deferred.record_user_write(82, &sess));
+        assert_eq!(deferred.pending_user_ndiv, Some(82));
+        deferred.record_user_request(74, &sess);
+        assert_eq!(deferred.pending_user_ndiv, None);
+        assert!(deferred
+            .poll_and_apply(&mut sess, &mut mock, true, |_| {})
+            .is_none());
+
+        // Same-target explicit rewrite (74 while active == 74) returns false so same-tick ECC
+        // instability is NOT dropped.
+        assert!(!deferred.record_user_write(74, &sess));
+        deferred.record_instability(&sess, HbmBackoffReason::EccSbe.bit());
+        assert!(deferred.pending_backoff);
+
         // User queues baseline restore (0 -> 65) while busy, then SBE occurs before idle:
         // downward/baseline user request is preserved and applied on idle.
-        deferred.record_user_write(0);
+        assert!(deferred.record_user_write(0, &sess));
         deferred.record_instability(&sess, HbmBackoffReason::EccSbe.bit());
         assert!(deferred
             .poll_and_apply(&mut sess, &mut mock, false, |_| {})

@@ -3125,6 +3125,7 @@ fn run_runtime_engines(
                                     prev_ecc_sbe: u64,
                                     prev_ecc_dbe: u64,
                                     last_hw_util: Option<(u32, u32)>,
+                                    hbm_deferred: nv_rs_core::gpu::hbm_clock::HbmDeferredStep,
                                     saved_idle_pcie_gen: Option<
                                         nv_rs_core::gpu::pcie_bif::PcieSpeed,
                                     >,
@@ -3153,6 +3154,8 @@ fn run_runtime_engines(
                                     prev_ecc_sbe: init_ecc_sbe,
                                     prev_ecc_dbe: init_ecc_dbe,
                                     last_hw_util: None,
+                                    hbm_deferred: nv_rs_core::gpu::hbm_clock::HbmDeferredStep::new(
+                                    ),
                                     saved_idle_pcie_gen: io
                                         .registers
                                         .retained_gv100_idle_pcie_gen(),
@@ -3416,9 +3419,21 @@ fn run_runtime_engines(
                                         tick_aux.last_target_gpc
                                     };
                                     tick_aux.last_target_gpc = new_gpc;
+                                    let hw_util = if is_1hz_tick {
+                                        let u = pmu_pmgr::sample_hw_idle_utilization(regs);
+                                        tick_aux.last_hw_util = u;
+                                        u
+                                    } else {
+                                        tick_aux.last_hw_util
+                                    };
+                                    let cur_activity_epoch =
+                                        crate::rmapi_node::gpu_activity_epoch(this_gpu_id);
+                                    let activity_seen =
+                                        cur_activity_epoch != tick_aux.last_activity_epoch;
+                                    tick_aux.last_activity_epoch = cur_activity_epoch;
                                     if is_1hz_tick {
                                     // Poll live BAR0 GV100 FBPA DRAM ECC counters; any new DRAM
-                                    // SBE/DBE triggers adaptive HBM2 stability backoff.
+                                    // SBE/DBE queues adaptive HBM2 stability backoff.
                                     let (ecc_sbe, ecc_dbe) = poll_and_publish_ecc(regs);
                                     if ecc_dbe > tick_aux.prev_ecc_dbe {
                                         tick_aux.prev_ecc_dbe = ecc_dbe;
@@ -3438,104 +3453,93 @@ fn run_runtime_engines(
                                     // (FBPA DRAM ECC SBE/DBE, ECC poison Xid, CE scrub timeout) plus
                                     // bidirectional live sysfs tuning — including explicit re-application
                                     // of the same NDIV value after a backoff (#260).
+                                    //
+                                    // Never write `HBMPLL_COEFF_MC` (`0x98BC98`) while GR or FB/HBM
+                                    // is active: queue changes and apply them on the first quiescent
+                                    // 1 Hz tick so live reclocking cannot glitch active VRAM traffic.
                                     let cur_epoch =
                                         crate::rmapi_node::hbm_instability_epoch(this_gpu_id);
                                     let cur_hbm_snap = effective_v100_hbm_ndiv(regs.pci_token());
                                     let user_wrote_hbm = hbm_write_tracker.observe(cur_hbm_snap);
-                                    let mut backoff_reason_mask = 0u32;
-                                    let user_step = if user_wrote_hbm {
-                                        hbm_session.on_user_write(regs, cur_hbm_snap.ndiv, |us| unsafe {
-                                            nv_rs_os_busy_us(us)
-                                        })
-                                    } else {
-                                        hbm_session.on_user_request(regs, cur_hbm_snap.ndiv, |us| unsafe {
-                                            nv_rs_os_busy_us(us)
-                                        })
-                                    };
-                                    let step_status = if let Some(st) = user_step {
+                                    if user_wrote_hbm {
+                                        tick_aux.hbm_deferred.record_user_write(cur_hbm_snap.ndiv);
                                         tick_aux.seen_instability_epoch = cur_epoch;
                                         let _ = crate::rmapi_node::take_hbm_instability_reasons(
                                             this_gpu_id,
                                         );
-                                        Some(st)
-                                    } else if cur_epoch != tick_aux.seen_instability_epoch {
-                                        tick_aux.seen_instability_epoch = cur_epoch;
-                                        backoff_reason_mask =
-                                            crate::rmapi_node::take_hbm_instability_reasons(
-                                                this_gpu_id,
-                                            );
-                                        hbm_session.on_instability(regs, |us| unsafe {
-                                            nv_rs_os_busy_us(us)
-                                        })
                                     } else {
-                                        None
-                                    };
+                                        tick_aux
+                                            .hbm_deferred
+                                            .record_user_request(cur_hbm_snap.ndiv, &hbm_session);
+                                        if cur_epoch != tick_aux.seen_instability_epoch {
+                                            tick_aux.seen_instability_epoch = cur_epoch;
+                                            let reasons =
+                                                crate::rmapi_node::take_hbm_instability_reasons(
+                                                    this_gpu_id,
+                                                );
+                                            tick_aux
+                                                .hbm_deferred
+                                                .record_instability(&hbm_session, reasons);
+                                        }
+                                    }
+                                    let hbm_quiescent =
+                                        nv_rs_core::gpu::hbm_clock::is_gv100_engines_idle(
+                                            regs,
+                                            hw_util,
+                                            activity_seen,
+                                        );
+                                    let deferred_out = tick_aux.hbm_deferred.poll_and_apply(
+                                        &mut hbm_session,
+                                        regs,
+                                        hbm_quiescent,
+                                        |us| unsafe { nv_rs_os_busy_us(us) },
+                                    );
                                     tick_aux.live_mclk_khz = hbm_session.current_khz;
                                     // A live step that did not end in a verified new clock, and a
                                     // sysfs write dropped by a write-inhibited session, are logged
                                     // instead of vanishing (#399).
-                                    match step_status {
-                                        Some(
-                                            nv_rs_core::gpu::hbm_clock::HbmUnlockStatus::Unlocked {
-                                                ..
-                                            },
-                                        ) => {}
-                                        Some(st) => log_hbm_outcome(
-                                            &hbm_session,
-                                            hbm_session.outcome(st),
-                                            cur_hbm_snap.ndiv,
-                                        ),
-                                        None if user_wrote_hbm && hbm_session.write_inhibited() => {
+                                    if let Some(out) = deferred_out {
+                                        if out.write_inhibited_user_write {
                                             log_hbm_outcome(
                                                 &hbm_session,
                                                 nv_rs_core::gpu::hbm_clock::HbmOutcome::WriteInhibited,
-                                                cur_hbm_snap.ndiv,
-                                            )
-                                        }
-                                        None => {}
-                                    }
-                                    if let Some(
-                                        nv_rs_core::gpu::hbm_clock::HbmUnlockStatus::Unlocked {
+                                                out.requested_ndiv,
+                                            );
+                                        } else if let nv_rs_core::gpu::hbm_clock::HbmUnlockStatus::Unlocked {
                                             from,
                                             to,
                                             lock_us,
-                                        },
-                                    ) = step_status
-                                    {
-                                        unsafe {
-                                            if backoff_reason_mask != 0 {
-                                                nv_rs_hbm_clock_backoff_log(
-                                                    from.khz(),
-                                                    to.khz(),
-                                                    u32::from(from.ndiv()),
-                                                    u32::from(to.ndiv()),
-                                                    lock_us,
-                                                    backoff_reason_mask,
-                                                );
-                                            } else {
-                                                nv_rs_hbm_clock_log(
-                                                    from.khz(),
-                                                    to.khz(),
-                                                    u32::from(from.ndiv()),
-                                                    u32::from(to.ndiv()),
-                                                    lock_us,
-                                                );
+                                        } = out.status
+                                        {
+                                            unsafe {
+                                                if out.backoff_reason_mask != 0 {
+                                                    nv_rs_hbm_clock_backoff_log(
+                                                        from.khz(),
+                                                        to.khz(),
+                                                        u32::from(from.ndiv()),
+                                                        u32::from(to.ndiv()),
+                                                        lock_us,
+                                                        out.backoff_reason_mask,
+                                                    );
+                                                } else {
+                                                    nv_rs_hbm_clock_log(
+                                                        from.khz(),
+                                                        to.khz(),
+                                                        u32::from(from.ndiv()),
+                                                        u32::from(to.ndiv()),
+                                                        lock_us,
+                                                    );
+                                                }
                                             }
+                                        } else {
+                                            log_hbm_outcome(
+                                                &hbm_session,
+                                                hbm_session.outcome(out.status),
+                                                out.requested_ndiv,
+                                            );
                                         }
                                     }
                                     }
-                                    let hw_util = if is_1hz_tick {
-                                        let u = pmu_pmgr::sample_hw_idle_utilization(regs);
-                                        tick_aux.last_hw_util = u;
-                                        u
-                                    } else {
-                                        tick_aux.last_hw_util
-                                    };
-                                    let cur_activity_epoch =
-                                        crate::rmapi_node::gpu_activity_epoch(this_gpu_id);
-                                    let activity_seen =
-                                        cur_activity_epoch != tick_aux.last_activity_epoch;
-                                    tick_aux.last_activity_epoch = cur_activity_epoch;
                                     // Built-in headless idle P-state governor (#169/#397): step
                                     // GPC (and LOGIC rail when PMU VOLT is active) down to P8
                                     // low-power idle (`300 MHz / 650 mV` w/ V/F, or `555 MHz`

@@ -1591,8 +1591,11 @@ impl Gv100 {
         let (mut got, mut stuck) = (0u32, 0u32);
         if self.gr_bit < 32 && p & (1 << self.gr_bit) != 0 {
             let s = rd(pci, 0x40_0120);
-            if s != u32::MAX && s & 2 != 0 {
-                wr(pci, 0x40_0120, 2);
+            // Acknowledge every pending W1C bit in `NV_PGRAPH_INTR_NONSTALL` (`NOTIFY` bit 0,
+            // `SEMAPHORE` bit 1, etc.) so a non-semaphore GR non-stall interrupt does not leave
+            // a residual bit that permanently quarantines `gr_bit`.
+            if s != 0 && s != u32::MAX {
+                wr(pci, 0x40_0120, s);
                 got |= 1;
             } else {
                 stuck |= 1 << self.gr_bit;

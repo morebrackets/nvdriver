@@ -6143,6 +6143,21 @@ void nv_rs_rmapi_os_mem_unpin_atomic(u64 token)
  * bounce paths, and direct-DMA pages outside the device's direct DMA limit, and holds an
  * `atomic_pin_count` for the allocation's lifetime so no future GPU mapping can introduce
  * a bounced or non-coherent streaming DMA view that would diverge from GEM CPU mmap writes. */
+static bool nv_rs_dev_has_translating_iommu(struct device *dev)
+{
+#ifdef CONFIG_IOMMU_API
+    if (dev) {
+        struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
+
+        if (domain && domain->type != IOMMU_DOMAIN_IDENTITY)
+            return true;
+    }
+#else
+    (void)dev;
+#endif
+    return false;
+}
+
 int nv_rs_rmapi_register_kms_pages(u32 client, u32 device, u32 handle,
                                    u32 gpu_id, struct page *const *pages,
                                    u32 page_count);
@@ -6171,13 +6186,7 @@ int nv_rs_rmapi_register_kms_pages(u32 client, u32 device, u32 handle,
         return -EOPNOTSUPP;
     }
     {
-        bool has_translating_iommu = false;
-#ifdef CONFIG_IOMMU_API
-        struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
-
-        if (domain && domain->type != IOMMU_DOMAIN_IDENTITY)
-            has_translating_iommu = true;
-#endif
+        bool has_translating_iommu = nv_rs_dev_has_translating_iommu(dev);
         if (!has_translating_iommu) {
             u64 mask = dma_get_mask(dev);
             u64 limit = dev->bus_dma_limit ? min(mask, dev->bus_dma_limit) : mask;
@@ -10372,7 +10381,8 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
     gpu = (struct nv_rs_rmapi_gpu){
         .domain = desc->domain, .bus = desc->bus,
         .slot = desc->slot, .function = desc->function,
-        .reserved = desc->primary,
+        .reserved = (desc->primary & 0x1)
+            | (nv_rs_dev_has_translating_iommu(desc->dev) ? 0x2 : 0),
         .vendor = desc->vendor, .device = desc->device, .irq = desc->irq,
         .bar0 = desc->bar0, .bar0_size = desc->bar0_size,
         .bar1 = desc->bar1, .bar1_size = desc->bar1_size,

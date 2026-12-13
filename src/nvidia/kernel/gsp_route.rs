@@ -8303,6 +8303,9 @@ pub(crate) fn ga10x_peer_bar1(local: u32, owner: u32, vram_off: u64, len: u64) -
     if !ga10x_gpu(local) && !ga10x_gpu(owner) {
         return None;
     }
+    if !unsafe { crate::rmapi_node::pcie_p2p_allowed(local, owner) } {
+        return None;
+    }
     let end = vram_off.checked_add(len)?;
     if let Some(g) = ga10x::get(owner) {
         if end > g.mem.bar1_mapped {

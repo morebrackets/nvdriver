@@ -623,6 +623,28 @@ pub(crate) unsafe fn bar1_p2p_bus_base(gpu_id: u32) -> Option<u64> {
     }
 }
 
+/// Returns `true` when raw physical BAR0/BAR1 PCIe P2P is allowed between `gpu_a` and `gpu_b`
+/// (`force_p2p` enabled and neither GPU sits behind a translating IOMMU).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn pcie_p2p_allowed(gpu_a: u32, gpu_b: u32) -> bool {
+    unsafe {
+        if gpu_a == 0 || gpu_b == 0 || gpu_a == gpu_b {
+            return false;
+        }
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return false;
+        }
+        (&*ptr).gpus.pcie_p2p_allowed_pair(gpu_a, gpu_b)
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[allow(dead_code)]
+pub(crate) unsafe fn pcie_p2p_allowed(_gpu_a: u32, _gpu_b: u32) -> bool {
+    false
+}
+
 /// Ensures the GV100 hardware PCIe P2P Mailbox is programmed between `local_gpu` and
 /// `remote_gpu`, returning `local_gpu`'s 3-bit `peer_id` (0..7) for
 /// `NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY` PTEs.
@@ -630,6 +652,9 @@ pub(crate) unsafe fn bar1_p2p_bus_base(gpu_id: u32) -> Option<u64> {
 pub(crate) unsafe fn ensure_p2p_peer_id(local_gpu: u32, remote_gpu: u32) -> Option<u8> {
     unsafe {
         if local_gpu == 0 || remote_gpu == 0 || local_gpu == remote_gpu {
+            return None;
+        }
+        if !pcie_p2p_allowed(local_gpu, remote_gpu) {
             return None;
         }
         let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
@@ -695,6 +720,9 @@ pub(crate) unsafe fn nvlink_link_count(_gpu_a: u32, _gpu_b: u32) -> u32 {
 pub(crate) unsafe fn setup_p2p_mailbox_pair(gpu_a: u32, gpu_b: u32) -> Option<(u8, u8)> {
     unsafe {
         if gpu_a == 0 || gpu_b == 0 || gpu_a == gpu_b {
+            return None;
+        }
+        if !pcie_p2p_allowed(gpu_a, gpu_b) {
             return None;
         }
         let ptr = RMAPI_NODE_PTR;
@@ -3993,6 +4021,7 @@ pub struct RmapiGpu {
     pub slot: u8,
     pub function: u8,
     /// Bit 0: the primary device (boot VGA or firmware console on the GPU; `nv_rs_rmapi_gpu_desc.primary`).
+    /// Bit 1: the device sits behind a translating IOMMU (non-identity domain).
     pub reserved: u8,
     pub vendor: u16,
     pub device: u16,
@@ -4504,6 +4533,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_add(node: *mut Node, gpu: *const RmapiG
             minor_number: minor,
             dev_name: [0; 10],
         };
+        let gpu_id = card.gpu_id;
         match node.gpus.add(Gpu {
             card,
             extra: 0,
@@ -4536,6 +4566,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_add(node: *mut Node, gpu: *const RmapiG
             opens: 0,
         }) {
             Ok(_) => {
+                node.gpus
+                    .set_translating_iommu(gpu_id, (gpu.reserved & 2) != 0);
                 // #489: `driver_version=auto` follows `gsp_abi` (620 by default), but a
                 // pre-GSP GPU only ever has R580 userspace (R590+ dropped it), whose cuInit
                 // reads the build version (0x101) before any 0xd2 negotiation and fails

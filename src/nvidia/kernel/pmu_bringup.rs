@@ -4794,9 +4794,17 @@ fn wake_pwm_fallback_cap(regs: &mut LockedGpuRegisters, boot_volt_cap: u16) -> O
     let pwm1 = regs
         .read32(nv_rs_core::gpu::gv100_p0_boost::VID0_PWM_1)
         .unwrap_or(u32::MAX);
+    let rail_uv = nv_rs_core::gpu::gv100_p0_boost::vid_pwm_to_rail_uv(pwm0, pwm1)?;
     let hw_cap = match nv_rs_core::gpu::gv100_p0_boost::classify_boot_rail_cap(pwm0, pwm1) {
         nv_rs_core::gpu::gv100_p0_boost::RailCap::Nominal => {
             nv_rs_core::gpu::gv100_p0_boost::BOOT_VOLT_MAX_GPC_NDIV.min(boot_volt_cap)
+        }
+        // If PMU FBQ failed while parked on the `650 mV` P8 idle rail, cap strictly at
+        // `MIN_SAFE_GPC_NDIV` (555 MHz) instead of allowing `795 MHz` at `650 mV`.
+        nv_rs_core::gpu::gv100_p0_boost::RailCap::Derated(_)
+            if rail_uv <= pmu_volt::MIN_SAFE_VOLT_UV =>
+        {
+            nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV.min(boot_volt_cap)
         }
         nv_rs_core::gpu::gv100_p0_boost::RailCap::Derated(cap) => cap.min(boot_volt_cap),
         nv_rs_core::gpu::gv100_p0_boost::RailCap::Unknown => return None,

@@ -58,6 +58,9 @@ pub struct GpuTable {
     /// Per-GPU dirty bit set when a RUSD poll-mask update fails so a later request retries
     /// the surviving handles' union mask without needing heap/slab allocation.
     rusd_poll_dirty: [bool; MAX_GPUS],
+    /// Per-GPU flag set when the device sits behind a translating IOMMU (non-identity domain),
+    /// where raw physical BAR0/BAR1 PCIe P2P DMA would trigger IOMMU faults.
+    translating_iommu: [bool; MAX_GPUS],
     /// `NVreg_ImexChannelCount` where IMEX channels exist; 0 otherwise.
     pub imex_channels: u32,
     /// Configurable PCIe P2P override (`force_p2p`, default `0x11`; `0x211` opts into Atomics).
@@ -79,6 +82,7 @@ impl GpuTable {
             order: [NO_SLOT; MAX_GPUS],
             short_names: [[0; 64]; MAX_GPUS],
             rusd_poll_dirty: [false; MAX_GPUS],
+            translating_iommu: [false; MAX_GPUS],
             imex_channels: 0,
             force_p2p: crate::rmapi::client::FORCE_P2P_DEFAULT,
             props: SystemProps::new(),
@@ -101,6 +105,7 @@ impl GpuTable {
             i += 1;
         }
         self.rusd_poll_dirty[slot] = false;
+        self.translating_iommu[slot] = false;
         Ok(position)
     }
     /// The GPU at `index` in probe order.
@@ -122,6 +127,7 @@ impl GpuTable {
             i += 1;
         }
         self.rusd_poll_dirty[slot] = false;
+        self.translating_iommu[slot] = false;
         let position = self
             .order
             .iter()
@@ -148,6 +154,28 @@ impl GpuTable {
             .ok_or(ENOENT)?;
         gpu.attached = attached;
         Ok(())
+    }
+    pub fn set_translating_iommu(&mut self, gpu_id: u32, flag: bool) {
+        if let Some(slot) = self
+            .gpus
+            .iter()
+            .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
+        {
+            self.translating_iommu[slot] = flag;
+        }
+    }
+    pub fn has_translating_iommu(&self, gpu_id: u32) -> bool {
+        self.gpus
+            .iter()
+            .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
+            .is_some_and(|slot| self.translating_iommu[slot])
+    }
+    /// Returns `true` when raw physical BAR0/BAR1 PCIe P2P is permitted between `gpu_a` and
+    /// `gpu_b` (`force_p2p` enabled and neither GPU sits behind a translating IOMMU).
+    pub fn pcie_p2p_allowed_pair(&self, gpu_a: u32, gpu_b: u32) -> bool {
+        (self.force_p2p & crate::rmapi::client::FORCE_P2P_DEFAULT) != 0
+            && !self.has_translating_iommu(gpu_a)
+            && !self.has_translating_iommu(gpu_b)
     }
 }
 
@@ -544,6 +572,9 @@ impl SystemView for GpuTable {
     }
     fn force_p2p(&self) -> u32 {
         self.force_p2p
+    }
+    fn pcie_p2p_allowed(&self, gpu_a: u32, gpu_b: u32) -> bool {
+        self.pcie_p2p_allowed_pair(gpu_a, gpu_b)
     }
     fn nvlink_link_mask(&self, local_gpu: u32, remote_gpu: u32) -> u8 {
         let Some(gpu) = self

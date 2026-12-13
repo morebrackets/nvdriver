@@ -11086,7 +11086,7 @@ static bool nv_rs_pgraph_rc_gpu_inflight(u32 gpu_id)
     return busy;
 }
 
-static void nv_rs_pgraph_rc_requeue_retry(const struct nv_rs_pgraph_rc_req *req)
+static bool nv_rs_pgraph_rc_requeue_retry(const struct nv_rs_pgraph_rc_req *req)
 {
     unsigned long flags;
     struct nv_rs_pgraph_rc_gpu_queue *q;
@@ -11097,6 +11097,10 @@ static void nv_rs_pgraph_rc_requeue_retry(const struct nv_rs_pgraph_rc_req *req)
     if (!nv_rs_pgraph_rc_stopping) {
         q = nv_rs_pgraph_rc_find_or_alloc_gpu_locked(req->gpu_id);
         if (q) {
+            /* Consume the worker's retained slot reservation before re-inserting so
+             * distinct producers cannot steal retry capacity across msleep(). */
+            if (q->reserved > 0)
+                q->reserved--;
             for (i = 0; i < q->count; i++) {
                 u32 idx = (q->head + i) % NV_RS_PGRAPH_RC_GPU_RING_CAP;
                 struct nv_rs_pgraph_rc_req *slot = &q->ring[idx];
@@ -11117,9 +11121,12 @@ static void nv_rs_pgraph_rc_requeue_retry(const struct nv_rs_pgraph_rc_req *req)
             }
             if (queued)
                 queue_work(system_unbound_wq, &nv_rs_pgraph_rc_work);
+            else if (nv_rs_pgraph_rc_gpu_idle_locked(q))
+                q->gpu_id = 0;
         }
     }
     spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
+    return queued;
 }
 
 static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
@@ -11154,6 +11161,9 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
                         req = q->ring[q->head];
                         q->head = (q->head + 1u) % NV_RS_PGRAPH_RC_GPU_RING_CAP;
                         q->count--;
+                        /* Retain 1 slot reservation while `req` is in-flight so a
+                         * bounded IRQ-quiesce retry can never lose its ring slot. */
+                        q->reserved++;
                         have_req = true;
                     }
                     if (q->diag_valid) {
@@ -11208,6 +11218,7 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
             continue;
         }
         if (have_req) {
+            bool worker_slot_released = false;
             nv_rs_rmapi_handle_rc_fault_ex(req.gpu_id, true, req.runtime_gen, req.inst_ptr,
                                            ((u64)req.ex_mask << 32) | (u64)req.detail,
                                            req.xid_code, req.warp_esr, &retry_needed);
@@ -11215,7 +11226,14 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
                 if (req.retries < NV_RS_PGRAPH_RC_MAX_QUIESCE_RETRIES) {
                     req.retries++;
                     msleep(5);
-                    nv_rs_pgraph_rc_requeue_retry(&req);
+                    worker_slot_released = true;
+                    if (!nv_rs_pgraph_rc_requeue_retry(&req)) {
+                        pr_err("NVRM: Xid (PCI:%04x:%02x:%02x.0): %u, PGRAPH RC retry reinsertion aborted during teardown/saturation (retries=%u inst=0x%llx ex=0x%x detail=0x%x warp_esr=0x%x)\n",
+                               (req.gpu_id >> 16) & 0xffffu, (req.gpu_id >> 8) & 0xffu,
+                               req.gpu_id & 0xffu, req.xid_code, (u32)req.retries,
+                               (unsigned long long)req.inst_ptr, req.ex_mask, req.detail,
+                               req.warp_esr);
+                    }
                 } else {
                     pr_err("NVRM: Xid (PCI:%04x:%02x:%02x.0): %u, PGRAPH RC IRQ quiesce failed after %u retries; channel recovery aborted (inst=0x%llx ex=0x%x detail=0x%x warp_esr=0x%x)\n",
                            (req.gpu_id >> 16) & 0xffffu, (req.gpu_id >> 8) & 0xffu,
@@ -11223,6 +11241,8 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
                            (unsigned long long)req.inst_ptr, req.ex_mask, req.detail, req.warp_esr);
                 }
             }
+            if (!worker_slot_released)
+                nv_rs_rmapi_pgraph_rc_release_slots(req.gpu_id, 1u);
         }
         if (poll_gpu_id != 0 && nv_rs_rmapi_state) {
             mutex_lock(&nv_rs_rmapi_lock);

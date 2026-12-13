@@ -4014,10 +4014,14 @@ impl<A: RmAlloc> Table<A> {
         for ch in self.channels.iter().flatten() {
             if Self::is_live_rc_channel(ch, gpu, instance_address) {
                 return ch.runlist == 0
-                    && !self.has_other_active_group_on_runlist(gpu, 0, ch.client, ch.group);
+                    && !self.has_other_active_group_on_runlist(
+                        gpu,
+                        0,
+                        Some((ch.client, ch.group)),
+                    );
             }
         }
-        !self.has_other_active_group_on_runlist(gpu, 0, 0, 0)
+        !self.has_other_active_group_on_runlist(gpu, 0, None)
     }
 
     /// Returns `Some((fault_chid, group_id, runlist, notified_channels))`.
@@ -4040,7 +4044,7 @@ impl<A: RmAlloc> Table<A> {
         let (client, group_handle, fault_chid, runlist) = found?;
         let group_id = self.group(client, group_handle)?.id;
         let allow_shared_gr_reset = runlist != 0
-            || !self.has_other_active_group_on_runlist(gpu, runlist, client, group_handle);
+            || !self.has_other_active_group_on_runlist(gpu, runlist, Some((client, group_handle)));
 
         // 1. Disable all live channels in the faulting TSG (matching `stop_channel` order:
         //    disable -> confirm TSG preemption -> confirm runlist removal -> unbind).
@@ -4617,14 +4621,13 @@ impl<A: RmAlloc> Table<A> {
         &self,
         gpu: u32,
         runlist: u32,
-        client: u32,
-        group_handle: u32,
+        exclude: Option<(u32, u32)>,
     ) -> bool {
         self.channels.iter().flatten().any(|ch| {
             ch.gpu == gpu
                 && ch.runlist == runlist
                 && (ch.on_runlist || ch.bound || ch.runlist_removal_state != 0)
-                && (ch.client != client || ch.group != group_handle)
+                && exclude != Some((ch.client, ch.group))
         })
     }
 
@@ -4675,7 +4678,7 @@ impl<A: RmAlloc> Table<A> {
         // OBJFIFO+0x600: is the channel loaded?
         engine.channel_status(gpu, id);
         let allow_shared_gr_reset = runlist != 0
-            || !self.has_other_active_group_on_runlist(gpu, runlist, client, group_handle);
+            || !self.has_other_active_group_on_runlist(gpu, runlist, Some((client, group_handle)));
         let mut removal_confirmed = true;
         if !flag_3b0 {
             if several {

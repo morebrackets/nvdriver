@@ -4222,6 +4222,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_pgraph_fault(
 
 /// Services pending PFIFO/PGRAPH interrupts on `gpu_id` (used by the deferred PGRAPH RC
 /// worker to drain a polling-mode exception once ring capacity becomes available).
+/// Quiesces any bound live PCI IRQ handle before borrowing `LIVE_ENGINES` and rearms it
+/// only after dropping the mutable borrow so polling and IRQ threads never alias.
 ///
 /// # Safety
 /// Caller holds `nv_rs_rmapi_lock`.
@@ -4234,8 +4236,30 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
     }
     #[cfg(not(nv_rs_edu_guest))]
     unsafe {
-        if gpu_id != 0 {
-            (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).service_interrupts_for_gpu(gpu_id);
+        if gpu_id == 0 {
+            return;
+        }
+        let irq_handle = crate::rmapi_engine::lookup_live_irq_handle(gpu_id);
+        let irq_quiesced = if !irq_handle.is_null() {
+            if crate::rmapi_engine::quiesce_irq_handle(irq_handle) != 0 {
+                return;
+            }
+            true
+        } else {
+            false
+        };
+        let pci_for_note = {
+            let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+            engines.service_interrupts_for_gpu(gpu_id);
+            engines
+                .by_gpu_mut(gpu_id)
+                .map_or(core::ptr::null_mut(), |e| e.pci)
+        };
+        if irq_quiesced {
+            let rearm_err = crate::rmapi_engine::rearm_irq_handle(irq_handle);
+            if rearm_err != 0 {
+                crate::rmapi_engine::note_irq_rearm_failure(pci_for_note, rearm_err);
+            }
         }
     }
 }

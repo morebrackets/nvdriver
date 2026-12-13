@@ -251,7 +251,11 @@ pub fn clear_pgraph_exceptions_into(
         let gpc_mask = if force_all {
             io.read32(PGRAPH_EXCEPTION1).unwrap_or(0)
         } else {
-            io.read32(PGRAPH_EXCEPTION1)?
+            let v = io.read32(PGRAPH_EXCEPTION1)?;
+            if v == u32::MAX {
+                return Err(NvStatus(0x0000_0065));
+            }
+            v
         };
         if gpc_mask != 0 && gpc_mask != u32::MAX {
             let mut rem = gpc_mask & 0x3f;
@@ -263,7 +267,11 @@ pub fn clear_pgraph_exceptions_into(
                     let tpc_ex = if force_all {
                         io.read32(base + 0x508).unwrap_or(0)
                     } else {
-                        io.read32(base + 0x508)?
+                        let v = io.read32(base + 0x508)?;
+                        if v == u32::MAX {
+                            return Err(NvStatus(0x0000_0065));
+                        }
+                        v
                     };
                     if tpc_ex != 0 && tpc_ex != u32::MAX {
                         let lrf_st = if force_all {
@@ -286,12 +294,20 @@ pub fn clear_pgraph_exceptions_into(
                         let sm0 = if force_all {
                             io.read32(base + 0x730).unwrap_or(0)
                         } else {
-                            io.read32(base + 0x730)?
+                            let v = io.read32(base + 0x730)?;
+                            if v == u32::MAX {
+                                return Err(NvStatus(0x0000_0065));
+                            }
+                            v
                         };
                         let sm1 = if force_all {
                             io.read32(base + 0x7b0).unwrap_or(0)
                         } else {
-                            io.read32(base + 0x7b0)?
+                            let v = io.read32(base + 0x7b0)?;
+                            if v == u32::MAX {
+                                return Err(NvStatus(0x0000_0065));
+                            }
+                            v
                         };
                         let w0 = if sm0 != u32::MAX {
                             sm0 & 0x0000_ffff

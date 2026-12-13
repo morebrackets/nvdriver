@@ -8646,11 +8646,25 @@ impl LiveEngine {
         }
         let mut ok = true;
         let mut capture_refused = false;
-        if follow_up.as_deref_mut().is_none_or(|b| b.can_accept()) {
+        if follow_up.is_none() {
             let mut summary = PgraphExceptionSummary::default();
             ok = clear_pgraph_exceptions_into(self, true, &mut summary).is_ok();
+        } else if follow_up.as_deref_mut().is_some_and(|b| b.can_accept()) {
+            // When follow-up capture is required, read and clear strictly (`force_all = false`)
+            // first so a transient `PGRAPH_EXCEPTION1` / warp-ESR read failure preserves the
+            // pending hardware exception instead of zeroing its evidence. Only issue the
+            // forced sticky-ESR sweep once strict capture confirms no pending exception.
+            let mut summary = PgraphExceptionSummary::default();
+            let strict_res = clear_pgraph_exceptions_into(self, false, &mut summary);
             if let Some(batch) = follow_up.as_deref_mut() {
                 batch.record_distinct(summary, skip_inst_ptr);
+            }
+            if strict_res.is_err() {
+                capture_refused = true;
+                ok = false;
+            } else if summary.exception == 0 {
+                let mut sweep_summary = PgraphExceptionSummary::default();
+                ok = clear_pgraph_exceptions_into(self, true, &mut sweep_summary).is_ok();
             }
         } else {
             capture_refused = true;
@@ -8673,7 +8687,7 @@ impl LiveEngine {
             }
             let mut ack_mask = gr_intr;
             if (gr_intr & 0x0020_0000) != 0 {
-                if !follow_up.as_deref_mut().is_none_or(|b| b.can_accept()) {
+                if capture_refused || !follow_up.as_deref_mut().is_none_or(|b| b.can_accept()) {
                     ack_mask &= !0x0020_0000;
                     capture_refused = true;
                     ok = false;
@@ -8685,6 +8699,7 @@ impl LiveEngine {
                     }
                     if iter_res.is_err() {
                         ack_mask &= !0x0020_0000;
+                        capture_refused = true;
                         ok = false;
                     }
                 }

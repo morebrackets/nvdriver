@@ -2534,6 +2534,7 @@ pub(crate) unsafe fn update_live_telemetry(
         if let Some(khz) = read_nafll_khz(0x13_6658) {
             f.live_nvd_khz = khz;
         }
+        let mut invalidate_hwmon_mem_clk = false;
         if mclk_khz >= 400_000 {
             f.live_mclk_khz = mclk_khz;
             f.live_mclk_observed = true;
@@ -2560,10 +2561,11 @@ pub(crate) unsafe fn update_live_telemetry(
             } else if boot_id.boot0_arch == 0x140 && boot_id.boot0_impl == 0 {
                 // GV100 passes `mclk_khz == 0` when `HbmSession` is in `ClockUnknown` /
                 // `SurveyFailed` (e.g. awaiting deferred rollback): invalidate the stored
-                // frequency so neither `GpuFacts` nor `nv_rs_hwmon_update` re-publishes a
-                // stale unverified memory clock.
+                // frequency and hwmon memory-clock sample so neither `GpuFacts` nor
+                // `mem_clock_mhz` re-publishes a stale unverified memory clock.
                 f.live_mclk_khz = 0;
                 f.live_mclk_observed = false;
+                invalidate_hwmon_mem_clk = true;
             }
         }
         if let Some(uv) = hw_volt_uv {
@@ -2590,6 +2592,8 @@ pub(crate) unsafe fn update_live_telemetry(
         } else {
             f.live_power_mw = 0;
         }
+        #[cfg(test)]
+        let _ = invalidate_hwmon_mem_clk;
         #[cfg(not(test))]
         {
             unsafe extern "C" {
@@ -2603,6 +2607,10 @@ pub(crate) unsafe fn update_live_telemetry(
                     gpu_util_pct: u32,
                     mem_util_pct: u32,
                 );
+                fn nv_rs_hwmon_invalidate_mem_clk(gpu_id: u32);
+            }
+            if invalidate_hwmon_mem_clk {
+                nv_rs_hwmon_invalidate_mem_clk(gpu_id);
             }
             nv_rs_hwmon_update(
                 gpu_id,
@@ -3583,7 +3591,13 @@ struct HbmInstabilitySlot {
     gpu_id: AtomicU32,
     epoch: AtomicU32,
     reason_mask: AtomicU32,
+    /// Bits HBM reclocking itself added to `NV_PFIFO_SCHED_DISABLE` (`0x2630`) and is
+    /// responsible for clearing once the HBM clock is verified.
     sched_pause_mask: AtomicU32,
+    /// Full mask of runlists that must remain disabled while HBM holds an active pause
+    /// or `clock_unknown` is true (including bits originally disabled by RC/CE so RC
+    /// cannot re-enable a runlist before the HBM clock is verified).
+    sched_guard_mask: AtomicU32,
     clock_unknown: core::sync::atomic::AtomicBool,
 }
 
@@ -3594,6 +3608,7 @@ impl HbmInstabilitySlot {
             epoch: AtomicU32::new(0),
             reason_mask: AtomicU32::new(0),
             sched_pause_mask: AtomicU32::new(0),
+            sched_guard_mask: AtomicU32::new(0),
             clock_unknown: core::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -3608,22 +3623,43 @@ fn hbm_instability_slot(gpu_id: u32, allocate: bool) -> Option<&'static HbmInsta
         return None;
     }
     for slot in &HBM_INSTABILITY_EPOCHS {
-        let cur = slot.gpu_id.load(Ordering::Acquire);
-        if cur == gpu_id {
+        if slot.gpu_id.load(Ordering::Acquire) == gpu_id {
             return Some(slot);
         }
-        if cur == 0 && allocate {
-            if slot
-                .gpu_id
-                .compare_exchange(0, gpu_id, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-                || slot.gpu_id.load(Ordering::Acquire) == gpu_id
-            {
-                return Some(slot);
-            }
+    }
+    if !allocate {
+        return None;
+    }
+    for slot in &HBM_INSTABILITY_EPOCHS {
+        if slot
+            .gpu_id
+            .compare_exchange(0, gpu_id, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+            || slot.gpu_id.load(Ordering::Acquire) == gpu_id
+        {
+            return Some(slot);
         }
     }
     None
+}
+
+fn reset_hbm_instability_slot(gpu_id: u32) {
+    if let Some(slot) = hbm_instability_slot(gpu_id, false) {
+        slot.epoch.store(0, Ordering::Relaxed);
+        slot.reason_mask.store(0, Ordering::Relaxed);
+        slot.sched_pause_mask.store(0, Ordering::Relaxed);
+        slot.sched_guard_mask.store(0, Ordering::Relaxed);
+        slot.clock_unknown.store(false, Ordering::Relaxed);
+        slot.gpu_id.store(0, Ordering::Release);
+    }
+}
+
+/// Reserves a retained per-GPU HBM state slot before pausing PFIFO so a GPU beyond
+/// `HBM_INSTABILITY_SLOTS` never writes `NV_PFIFO_SCHED_DISABLE` without restore storage.
+#[inline]
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn reserve_hbm_instability_slot(gpu_id: u32) -> bool {
+    hbm_instability_slot(gpu_id, true).is_some()
 }
 
 #[inline]
@@ -3664,6 +3700,26 @@ pub(crate) fn set_hbm_sched_pause_mask(gpu_id: u32, mask: u32) {
     if let Some(slot) = hbm_instability_slot(gpu_id, mask != 0) {
         slot.sched_pause_mask.store(mask, Ordering::Release);
     }
+}
+
+#[inline]
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn set_hbm_sched_guard_mask(gpu_id: u32, mask: u32) {
+    if let Some(slot) = hbm_instability_slot(gpu_id, mask != 0) {
+        slot.sched_guard_mask.store(mask, Ordering::Release);
+    }
+}
+
+/// Union of bits HBM itself added (`sched_pause_mask`) and the full runlist guard held
+/// while an HBM pause or unknown-clock condition is active (`sched_guard_mask`).
+#[inline]
+pub(crate) fn hbm_sched_held_mask(gpu_id: u32) -> u32 {
+    hbm_instability_slot(gpu_id, false)
+        .map(|slot| {
+            slot.sched_pause_mask.load(Ordering::Acquire)
+                | slot.sched_guard_mask.load(Ordering::Acquire)
+        })
+        .unwrap_or(0)
 }
 
 #[inline]
@@ -4717,6 +4773,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         // and the control files' attachments of it, which a GPU added later at this address would inherit
         (&mut *node).forget_attachments(gpu_id);
         reset_gpu_power_limit_slot(gpu_id);
+        reset_hbm_instability_slot(gpu_id);
         match (&mut *node).gpus.remove(gpu_id) {
             Ok(()) => 0,
             Err(error) => error,

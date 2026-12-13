@@ -1004,7 +1004,13 @@ impl nv_rs_core::gpu::gv100_ce_scrub::ScrubCeHw for LiveScrubCeIo<'_> {
     }
     fn keep_sched_disabled(&self, runlist: u32) -> bool {
         (self.engine.ce_topo_hw_dirty && (6..=12).contains(&runlist))
-            || ((self.engine.hbm_sched_held() >> (runlist & 31)) & 1) != 0
+            || self.hbm_owns_sched_disable(runlist)
+    }
+    fn defer_sched_enable(&self, runlist: u32) -> bool {
+        ((self.engine.hbm_sched_held() >> (runlist & 31)) & 1) != 0
+    }
+    fn hbm_owns_sched_disable(&self, runlist: u32) -> bool {
+        ((self.engine.hbm_sched_pause_owned() >> (runlist & 31)) & 1) != 0
     }
     fn busy_us(&mut self, us: u32) {
         unsafe { nv_rs_os_busy_us(us) };
@@ -1538,9 +1544,24 @@ impl LiveEngine {
         }
     }
 
-    /// Returns `NV_PFIFO_SCHED_DISABLE` (`0x2630`) bits currently held paused by HBM
-    /// reclocking on this GPU. All callers run under `nv_rs_rmapi_lock`.
+    /// Returns `NV_PFIFO_SCHED_DISABLE` (`0x2630`) bits that must not be re-enabled by
+    /// RMAPI/RC/CE while an HBM pause or unknown-clock guard is active on this GPU.
+    /// All callers run under `nv_rs_rmapi_lock`.
     fn hbm_sched_held(&self) -> u32 {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            crate::rmapi_node::hbm_sched_held_mask(self.gpu_id)
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            0
+        }
+    }
+
+    /// Returns only the `NV_PFIFO_SCHED_DISABLE` (`0x2630`) bits HBM itself added and
+    /// owns restoring (excluding pre-existing disables protected only by the unknown-clock
+    /// guard). Used by RC/CE when normalizing captured pre-HBM original state.
+    fn hbm_sched_pause_owned(&self) -> u32 {
         #[cfg(not(nv_rs_edu_guest))]
         {
             crate::rmapi_node::hbm_sched_pause_mask(self.gpu_id)
@@ -1548,6 +1569,21 @@ impl LiveEngine {
         #[cfg(nv_rs_edu_guest)]
         {
             0
+        }
+    }
+
+    /// Clears `mask & !self.hbm_sched_held()` in `NV_PFIFO_SCHED_DISABLE` (`0x2630`),
+    /// returning `true` when no non-HBM bits needed clearing or the checked write succeeded.
+    fn clear_sched_disable_mask(&self, mask: u32) -> bool {
+        let clear_mask = mask & !self.hbm_sched_held();
+        if clear_mask == 0 {
+            return true;
+        }
+        match self.pci_read32_checked(SCHED_DISABLE_REG) {
+            Ok(sched) if sched != u32::MAX && (sched >> 20) != 0xbad => self
+                .pci_write32_checked(SCHED_DISABLE_REG, sched & !clear_mask)
+                .is_ok(),
+            _ => false,
         }
     }
 
@@ -7130,21 +7166,10 @@ impl LiveEngine {
                         } else {
                             runlist_clean = false;
                         }
-                        let hbm_held = self.hbm_sched_held();
-                        let clear_mask = if runlist_clean {
-                            self.used_runlists & !hbm_held
+                        scheduler_clean = if runlist_clean {
+                            self.clear_sched_disable_mask(self.used_runlists)
                         } else {
-                            0
-                        };
-                        scheduler_clean = if clear_mask == 0 {
-                            true
-                        } else {
-                            match self.pci_read32_checked(SCHED_DISABLE_REG) {
-                                Ok(sched) if sched != u32::MAX && (sched >> 20) != 0xbad => self
-                                    .pci_write32_checked(SCHED_DISABLE_REG, sched & !clear_mask)
-                                    .is_ok(),
-                                _ => false,
-                            }
+                            (self.used_runlists & !self.hbm_sched_held()) == 0
                         };
                     }
                     _ => {
@@ -7214,6 +7239,10 @@ impl LiveEngine {
                         Ok(v) if v != u32::MAX && (v >> 20) != 0xbad => {
                             if v & self.used_runlists == 0 {
                                 runlist_clean = true;
+                                if !scheduler_clean {
+                                    scheduler_clean =
+                                        self.clear_sched_disable_mask(self.used_runlists);
+                                }
                                 if scheduler_clean {
                                     channels_clean = self.unbind_tracked_channels();
                                 }
@@ -10978,7 +11007,7 @@ impl LiveEnginePool {
             // Async CE runlists 6..=12 (`GV100_ASYNC_CE_RUNLIST_MASK`).
             mask |= 0x1fc0;
         }
-        if eng.ce_topo_gr0_sched_restore == Some(true) {
+        if eng.ce_topo_gr0_sched_restore.is_some() {
             mask |= 1;
         }
         mask
@@ -11155,11 +11184,14 @@ impl LiveEnginePool {
                             if let Some(sched0) = sched0_opt {
                                 if gr_active_bit != 0 && eng.ce_topo_gr0_sched_restore.is_none() {
                                     // Record the true original GR0 disable bit: when channel RC
-                                    // already holds bit 0, derive from `pending_sched_orig_mask`
-                                    // rather than the temporary RC-disabled hardware bit.
+                                    // already holds bit 0, derive from `pending_sched_orig_mask`;
+                                    // when HBM itself paused an enabled GR0, treat it as enabled
+                                    // rather than recording HBM's temporary pause as original.
                                     let orig_gr0_disabled =
                                         if (eng.scrub_ce.pending_sched_restore_mask & 1) != 0 {
                                             (eng.scrub_ce.pending_sched_orig_mask & 1) != 0
+                                        } else if (eng.hbm_sched_pause_owned() & 1) != 0 {
+                                            false
                                         } else {
                                             (sched0 & 1) != 0
                                         };

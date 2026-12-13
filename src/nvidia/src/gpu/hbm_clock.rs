@@ -600,25 +600,18 @@ fn set_gv100_hbm_ndiv_guarded<R: RegisterIo>(
     ) {
         Ok(lock_us) => Some((HbmUnlockStatus::Unlocked { from, to, lock_us }, None, None)),
         Err(ProgramCoeffErr::PreWriteBusy) => None,
-        // Fresh-mask refusal before the target write: nothing was written to HBMPLL_COEFF_MC,
-        // so skip rollback instead of issuing an unnecessary write that could fail.
-        Err(ProgramCoeffErr::Survey(refused))
-            if matches!(
-                refused.kind,
-                HbmSurveyFaultKind::FbpaCountUnusable | HbmSurveyFaultKind::FbioFuseUnusable
-            ) =>
-        {
+        // Pre-write canary or floorsweep-mask refusal before the target write: nothing was
+        // written to `HBMPLL_COEFF_MC`, so skip the unnecessary rollback and preserve the
+        // existing refusal information without risking an unverified rollback write.
+        Err(ProgramCoeffErr::Survey(refused)) => {
             Some((HbmUnlockStatus::FailedRolledBack, Some(refused), None))
         }
         // Keep the rollback write under the quiescence gate so a lock/readback failure
         // never writes `HBMPLL_COEFF_MC` into live traffic; if activity arrived during the
-        // lock poll, report `FailedUnverified` AND return `Some(from)` so the deferred
-        // controller retries verified rollback on the next strictly quiescent tick.
-        Err(err) => {
-            let refused = match err {
-                ProgramCoeffErr::Survey(f) => Some(f),
-                ProgramCoeffErr::PreWriteBusy | ProgramCoeffErr::WriteOrLock => None,
-            };
+        // lock poll or rollback fails to lock/verify, report `FailedUnverified` AND return
+        // `Some(from)` so the deferred controller retries verified rollback on the next
+        // strictly quiescent tick.
+        Err(ProgramCoeffErr::WriteOrLock) => {
             match program_coeff_guarded(
                 io,
                 from,
@@ -626,21 +619,8 @@ fn set_gv100_hbm_ndiv_guarded<R: RegisterIo>(
                 |io| pre_write_ok(io, HbmWritePhase::Rollback),
                 &mut delay_us,
             ) {
-                Ok(_) => Some((HbmUnlockStatus::FailedRolledBack, refused, None)),
-                // Pre-write canary refusal never wrote the target to `HBMPLL_COEFF_MC`:
-                // if resumed traffic blocks the unnecessary rollback, preserve the known
-                // unchanged clock (`SurveyFailed`) and do not schedule deferred rollback.
-                Err(ProgramCoeffErr::PreWriteBusy) if refused.is_some() => {
-                    Some((HbmUnlockStatus::FailedRolledBack, refused, None))
-                }
-                Err(_) if refused.is_some() => {
-                    Some((HbmUnlockStatus::FailedRolledBack, refused, None))
-                }
-                Err(_) => Some((
-                    HbmUnlockStatus::FailedUnverified { from },
-                    refused,
-                    Some(from),
-                )),
+                Ok(_) => Some((HbmUnlockStatus::FailedRolledBack, None, None)),
+                Err(_) => Some((HbmUnlockStatus::FailedUnverified { from }, None, Some(from))),
             }
         }
     }
@@ -1059,6 +1039,15 @@ impl HbmSession {
         !matches!(self.state, HbmSessionState::Ready)
     }
 
+    /// Returns `true` iff this session has a verified HBM clock (neither currently in
+    /// `ClockUnknown` nor carrying an inherited `ClockUnknown` fault without a fresh
+    /// verified survey/restore).
+    #[inline]
+    pub const fn is_clock_verified(&self, inherited_clock_unknown: bool) -> bool {
+        !matches!(self.state, HbmSessionState::ClockUnknown)
+            && (!inherited_clock_unknown || self.current_khz != 0)
+    }
+
     /// Classifies `status` — as just returned by [`HbmSession::begin`], [`HbmSession::step_to`]
     /// or one of the `on_*` steps of this session — for the kernel log. `Disabled` is
     /// reserved for a start or step whose effective target was zero: a refused baseline
@@ -1422,7 +1411,7 @@ const fn satisfies_pending_backoff(session: &HbmSession, effective_ndiv: u8) -> 
     }
     match next_lower_hbm_ndiv(session.backoff.active_ndiv) {
         Some(rung) => effective_ndiv <= rung,
-        None => false,
+        None => true,
     }
 }
 
@@ -1672,14 +1661,15 @@ impl HbmDeferredStep {
                         self.pending_rollback = Some(rb);
                         self.pending_rollback_retries = 0;
                     }
-                    // If a pending ECC backoff was retained alongside a strong downward
-                    // user decrease (e.g. 0 -> 65), clear it once the hardware step lands
-                    // at or below the required safety rung.
+                    // If a pending ECC backoff was retained alongside a downward user
+                    // decrease that satisfies it (either landing at/below the next safety
+                    // rung, or lowering further when already on the bottom rung), clear it.
                     if self.pending_backoff
                         && matches!(
                             status,
                             HbmUnlockStatus::Unlocked { to, .. }
-                                if required_rung.is_some_and(|r| to.ndiv() <= r)
+                                if to.ndiv() < saved_backoff.active_ndiv
+                                    && required_rung.is_none_or(|r| to.ndiv() <= r)
                         )
                     {
                         self.pending_backoff = false;
@@ -3415,14 +3405,16 @@ mod tests {
         );
 
         // Same for a live step: reads 1-2 start survey, 3-4 step survey, 5 the canary just
-        // before the NDIV 80 write (fails once), then a verified rollback and a good survey.
+        // before the NDIV 80 write (fails once). Live steps skip the unnecessary rollback
+        // on a pre-write canary refusal, leaving the PLL untouched (0 writes) and the
+        // follow-up survey confirming the unchanged baseline clock.
         let mut gpu = MockGlitchGv100::new(PMC_BOOT_0, 5, 6, u32::MAX);
         let (mut sess, _) = HbmSession::begin(&mut gpu, 0, |_| {});
         let st = sess
             .on_user_write(&mut gpu, 80, |_| {})
             .expect("step attempted");
         assert_eq!(st, HbmUnlockStatus::FailedRolledBack);
-        assert_eq!(gpu.gpu.gpu.writes, 1);
+        assert_eq!(gpu.gpu.gpu.writes, 0);
         assert_ne!(sess.outcome(st), HbmOutcome::RolledBack);
         assert_eq!(sess.outcome(st), HbmOutcome::SurveyFailed);
         assert_eq!(sess.survey_fault, canary);
@@ -4552,5 +4544,76 @@ mod tests {
         assert_eq!(out2.status, HbmUnlockStatus::FailedRolledBack);
         assert_eq!(sess.state, HbmSessionState::RolledBack);
         assert_eq!(deferred.pending_rollback, None);
+    }
+
+    #[test]
+    fn hbm_deferred_step_bottom_rung_passive_decrease_and_prewrite_canary_refusal() {
+        // At NDIV 65 (bottom ECC rung), queue ECC on a busy tick, then remove an override
+        // of 65 to expose a lower global target of 60: passive decrease must be queued and applied.
+        let mut mock = MockGv100::new(65);
+        let (mut sess, _) = HbmSession::begin(&mut mock, 65, |_| {});
+        assert_eq!(sess.backoff.active_ndiv, 65);
+        assert_eq!(sess.backoff.user_ndiv, 65);
+        let mut deferred = HbmDeferredStep::new();
+
+        deferred.record_instability(&mut sess, HbmBackoffReason::EccDbe.bit());
+        assert!(deferred.pending_backoff);
+
+        deferred.record_user_request(60, &mut sess);
+        assert_eq!(deferred.pending_user_ndiv, Some(60));
+        let out = deferred
+            .poll_and_apply_quiesced(&mut sess, &mut mock, true, |_, _| true, |_| {})
+            .expect("65 -> 60 passive decrease must run");
+        assert!(matches!(out.status, HbmUnlockStatus::Unlocked { to, .. } if to.ndiv() == 60));
+        assert_eq!(sess.backoff.active_ndiv, 60);
+        assert!(!deferred.pending_backoff);
+
+        // Pre-write canary refusal during live target step skips rollback completely
+        // (zero writes to HBMPLL_COEFF_MC) and keeps SurveyFailed without deferred rollback.
+        struct FailCanaryBeforeTargetWrite {
+            base: MockGv100,
+            boot0_reads: usize,
+            coeff_writes: usize,
+        }
+        impl RegisterIo for FailCanaryBeforeTargetWrite {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == PMC_BOOT_0 {
+                    self.boot0_reads += 1;
+                    // Reads 1..=2 succeed for initial canary + survey; read 3 is the canary
+                    // inside `program_coeff_guarded` right before writing the target.
+                    if self.boot0_reads == 3 {
+                        return Ok(0);
+                    }
+                }
+                self.base.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == HBMPLL_COEFF_MC {
+                    self.coeff_writes += 1;
+                }
+                self.base.write32(offset, value)
+            }
+        }
+        let mut canary_io = FailCanaryBeforeTargetWrite {
+            base: mock,
+            boot0_reads: 0,
+            coeff_writes: 0,
+        };
+        let (st, fault, retry) =
+            set_gv100_hbm_ndiv_guarded(&mut canary_io, 74, None, |_, _| true, |_| {})
+                .expect("pre-write canary refusal returns Some");
+        assert_eq!(canary_io.coeff_writes, 0);
+        assert_eq!(st, HbmUnlockStatus::FailedRolledBack);
+        assert!(fault.is_some());
+        assert_eq!(retry, None);
+
+        // Inherited ClockUnknown must stay unverified when a fresh session hits SurveyFailed.
+        let mut dead_io = MockGv100::new(65);
+        dead_io.boot0 = 0;
+        let (failed_sess, _) = HbmSession::begin(&mut dead_io, 78, |_| {});
+        assert_eq!(failed_sess.state, HbmSessionState::SurveyFailed);
+        assert_eq!(failed_sess.current_khz, 0);
+        assert!(!failed_sess.is_clock_verified(true));
+        assert!(failed_sess.is_clock_verified(false));
     }
 }

@@ -226,6 +226,10 @@ fn restore_hbm_pfifo_sched(
     gpu_id: u32,
     max_attempts: u32,
 ) {
+    // Caller only invokes this once the HBM clock is verified under `nv_rs_rmapi_lock`:
+    // release the unknown-clock guard first so bits owned by RC/CE can resume cleanly,
+    // while keeping any still-unrestored HBM-added bits protected in `sched_pause_mask`.
+    crate::rmapi_node::set_hbm_sched_guard_mask(gpu_id, 0);
     let owned = crate::rmapi_node::hbm_sched_pause_mask(gpu_id);
     if owned == 0 {
         return;
@@ -3574,19 +3578,17 @@ fn run_runtime_engines(
                                         );
                                     let inherited_clock_unknown =
                                         crate::rmapi_node::hbm_clock_unknown(this_gpu_id);
-                                    let clock_verified = hbm_session.state
-                                        != nv_rs_core::gpu::hbm_clock::HbmSessionState::ClockUnknown
-                                        && (!inherited_clock_unknown
-                                            || hbm_session.current_khz != 0);
+                                    let clock_verified =
+                                        hbm_session.is_clock_verified(inherited_clock_unknown);
                                     crate::rmapi_node::set_hbm_clock_unknown(
                                         this_gpu_id,
                                         !clock_verified,
                                     );
                                     // Retry any previously unconfirmed PFIFO scheduler restore
-                                    // (including one inherited from a prior runtime teardown)
-                                    // under `nv_rs_rmapi_node_trylock` once the HBM clock is
-                                    // verified.
-                                    if crate::rmapi_node::hbm_sched_pause_mask(this_gpu_id) != 0
+                                    // or unknown-clock guard (including one inherited from a
+                                    // prior runtime teardown) under `nv_rs_rmapi_node_trylock`
+                                    // once the HBM clock is verified.
+                                    if crate::rmapi_node::hbm_sched_held_mask(this_gpu_id) != 0
                                         && clock_verified
                                         && unsafe { nv_rs_rmapi_node_trylock() } != 0
                                     {
@@ -3598,11 +3600,12 @@ fn run_runtime_engines(
                                     // across the survey + PLL write + lock + readback window so
                                     // neither RMAPI work nor direct userspace doorbells can start
                                     // VRAM traffic while `HBMPLL_COEFF_MC` is being reprogrammed.
-                                    // If a step leaves the PLL in `ClockUnknown`, keep HBM-owned
-                                    // pause bits recorded in retained per-GPU state until a
-                                    // subsequent quiesced rollback verifies the clock.
+                                    // If a step leaves the PLL in `ClockUnknown`, keep both
+                                    // HBM-added bits (`sched_pause_mask`) and the full runlist
+                                    // guard (`sched_guard_mask`) recorded in retained per-GPU
+                                    // state until a subsequent quiesced rollback verifies the clock.
                                     let can_start_hw_step =
-                                        crate::rmapi_node::hbm_sched_pause_mask(this_gpu_id) == 0
+                                        crate::rmapi_node::hbm_sched_held_mask(this_gpu_id) == 0
                                             || hbm_session.state
                                                 == nv_rs_core::gpu::hbm_clock::HbmSessionState::ClockUnknown;
                                     let deferred_out = if tick_aux
@@ -3611,6 +3614,9 @@ fn run_runtime_engines(
                                     {
                                         if can_start_hw_step
                                             && hbm_quiescent
+                                            && crate::rmapi_node::reserve_hbm_instability_slot(
+                                                this_gpu_id,
+                                            )
                                             && unsafe { nv_rs_rmapi_node_trylock() } != 0
                                         {
                                             let existing_owned =
@@ -3634,11 +3640,19 @@ fn run_runtime_engines(
                                                 ) {
                                                     false
                                                 } else if added_bits == 0 {
+                                                    crate::rmapi_node::set_hbm_sched_guard_mask(
+                                                        this_gpu_id,
+                                                        GV100_HBM_PAUSE_SCHED_MASK,
+                                                    );
                                                     true
                                                 } else if regs.write32(0x2630, pause_val).is_ok() {
                                                     crate::rmapi_node::set_hbm_sched_pause_mask(
                                                         this_gpu_id,
                                                         existing_owned | added_bits,
+                                                    );
+                                                    crate::rmapi_node::set_hbm_sched_guard_mask(
+                                                        this_gpu_id,
+                                                        GV100_HBM_PAUSE_SCHED_MASK,
                                                     );
                                                     regs.read32(0x2630) == Ok(pause_val)
                                                 } else {
@@ -3674,8 +3688,8 @@ fn run_runtime_engines(
                                             } else {
                                                 None
                                             };
-                                            let clock_unknown = hbm_session.state
-                                                == nv_rs_core::gpu::hbm_clock::HbmSessionState::ClockUnknown;
+                                            let clock_unknown = !hbm_session
+                                                .is_clock_verified(inherited_clock_unknown);
                                             crate::rmapi_node::set_hbm_clock_unknown(
                                                 this_gpu_id,
                                                 clock_unknown,
@@ -4831,6 +4845,8 @@ fn run_runtime_engines(
                                 }
                                 let teardown_gpu_id =
                                     unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+                                let inherited_clock_unknown =
+                                    crate::rmapi_node::hbm_clock_unknown(teardown_gpu_id);
                                 let hbm_verified = if let Some(base) = hbm_session.baseline {
                                     let restored = hbm_session.restore(io.registers, |us| unsafe {
                                         nv_rs_os_busy_us(us)
@@ -4844,15 +4860,14 @@ fn run_runtime_engines(
                                     }
                                     restored
                                 } else {
-                                    hbm_session.state
-                                        != nv_rs_core::gpu::hbm_clock::HbmSessionState::ClockUnknown
+                                    hbm_session.is_clock_verified(inherited_clock_unknown)
                                 };
                                 crate::rmapi_node::set_hbm_clock_unknown(
                                     teardown_gpu_id,
                                     !hbm_verified,
                                 );
                                 if hbm_verified
-                                    && crate::rmapi_node::hbm_sched_pause_mask(teardown_gpu_id) != 0
+                                    && crate::rmapi_node::hbm_sched_held_mask(teardown_gpu_id) != 0
                                     && unsafe { nv_rs_rmapi_node_trylock() } != 0
                                 {
                                     restore_hbm_pfifo_sched(

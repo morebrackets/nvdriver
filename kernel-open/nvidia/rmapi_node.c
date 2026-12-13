@@ -10882,7 +10882,13 @@ static u32 nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, u64 runtime_gen, u64 inst_
     mutex_unlock(&nv_rs_rmapi_lock);
     if (stale)
         return 0;
-    if (xid_code == 13u) {
+    if (xid_code == 13u && runtime_gen != 0) {
+        /* Deferred recovery runs on system_unbound_wq; omit current->pid/comm so the
+         * worker thread is never misattributed as the faulting userspace client. */
+        pr_err("NVRM: Xid (PCI:%s): %u, Channel %08x, TSG %u, ExDetail 0x%llx warp_esr=0x%x (inst=0x%llx notified=%u gr_st=0x%x ctx=0x%x eng=0x%x)\n",
+               bdf, xid_code, chid, tsg_id, (unsigned long long)fault_info, warp_esr,
+               (unsigned long long)inst_ptr, notified, diag[0], diag[1], diag[2]);
+    } else if (xid_code == 13u) {
         pr_err("NVRM: Xid (PCI:%s): %u, pid=%d, name=%s, Channel %08x, TSG %u, ExDetail 0x%llx warp_esr=0x%x (inst=0x%llx notified=%u gr_st=0x%x ctx=0x%x eng=0x%x)\n",
                bdf, xid_code, task_pid_nr(current), current->comm,
                chid, tsg_id, (unsigned long long)fault_info, warp_esr,
@@ -10921,16 +10927,20 @@ struct nv_rs_pgraph_rc_overflow_node {
 };
 
 static DEFINE_SPINLOCK(nv_rs_pgraph_rc_lock);
+static DECLARE_WAIT_QUEUE_HEAD(nv_rs_pgraph_rc_wq);
 static struct nv_rs_pgraph_rc_req nv_rs_pgraph_rc_ring[NV_RS_PGRAPH_RC_RING_CAP];
 static struct nv_rs_pgraph_rc_req nv_rs_pgraph_rc_scratch[NV_RS_PGRAPH_RC_RING_CAP];
 static u32 nv_rs_pgraph_rc_head;
 static u32 nv_rs_pgraph_rc_count;
 static LIST_HEAD(nv_rs_pgraph_rc_overflow_list);
 static u32 nv_rs_pgraph_rc_overflow_count;
-static struct nv_rs_pgraph_rc_req nv_rs_pgraph_rc_diag_req;
-static bool nv_rs_pgraph_rc_diag_pending;
+static struct nv_rs_pgraph_rc_req nv_rs_pgraph_rc_diag_slots[NV_RS_RMAPI_MAX_GPUS];
+static bool nv_rs_pgraph_rc_diag_valid[NV_RS_RMAPI_MAX_GPUS];
+static u32 nv_rs_pgraph_rc_diag_cursor;
 static u32 nv_rs_pgraph_rc_dropped_count;
 static struct nv_rs_pgraph_rc_req nv_rs_pgraph_rc_dropped_sample;
+static bool nv_rs_pgraph_rc_inflight;
+static u32 nv_rs_pgraph_rc_inflight_gpu_id;
 static bool nv_rs_pgraph_rc_stopping;
 
 static void nv_rs_pgraph_rc_work_fn(struct work_struct *work);
@@ -10946,6 +10956,28 @@ static void nv_rs_pgraph_rc_merge_slot(struct nv_rs_pgraph_rc_req *slot,
         slot->warp_esr = warp_esr;
 }
 
+static void nv_rs_pgraph_rc_fill_req(struct nv_rs_pgraph_rc_req *dst,
+                                     u32 gpu_id, u64 runtime_gen, u64 inst_ptr,
+                                     u32 xid_code, u32 ex_mask, u32 detail, u32 warp_esr)
+{
+    dst->gpu_id = gpu_id;
+    dst->runtime_gen = runtime_gen;
+    dst->inst_ptr = inst_ptr;
+    dst->xid_code = xid_code;
+    dst->ex_mask = ex_mask;
+    dst->detail = detail;
+    dst->warp_esr = warp_esr;
+}
+
+static void nv_rs_pgraph_rc_clear_diag_all_locked(void)
+{
+    u32 i;
+
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++)
+        nv_rs_pgraph_rc_diag_valid[i] = false;
+    nv_rs_pgraph_rc_diag_cursor = 0;
+}
+
 static void nv_rs_pgraph_rc_free_all_overflow_locked(void)
 {
     struct nv_rs_pgraph_rc_overflow_node *node, *tmp;
@@ -10955,6 +10987,17 @@ static void nv_rs_pgraph_rc_free_all_overflow_locked(void)
         kfree(node);
     }
     nv_rs_pgraph_rc_overflow_count = 0;
+}
+
+static bool nv_rs_pgraph_rc_gpu_inflight(u32 gpu_id)
+{
+    unsigned long flags;
+    bool busy;
+
+    spin_lock_irqsave(&nv_rs_pgraph_rc_lock, flags);
+    busy = nv_rs_pgraph_rc_inflight && nv_rs_pgraph_rc_inflight_gpu_id == gpu_id;
+    spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
+    return busy;
 }
 
 static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
@@ -10968,9 +11011,13 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
         bool have_req = false;
         bool have_diag = false;
         u32 dropped = 0;
+        u32 i;
 
         spin_lock_irqsave(&nv_rs_pgraph_rc_lock, flags);
         if (!nv_rs_pgraph_rc_stopping) {
+            /* Strict FIFO order across ring -> overflow: enqueue only places new items
+             * into the ring when overflow is empty, so ring items are always older than
+             * overflow items and overflow drains completely before new ring writes occur. */
             if (nv_rs_pgraph_rc_count > 0) {
                 req = nv_rs_pgraph_rc_ring[nv_rs_pgraph_rc_head];
                 nv_rs_pgraph_rc_head = (nv_rs_pgraph_rc_head + 1u) % NV_RS_PGRAPH_RC_RING_CAP;
@@ -10986,10 +11033,19 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
                 kfree(node);
                 have_req = true;
             }
-            if (nv_rs_pgraph_rc_diag_pending) {
-                diag_req = nv_rs_pgraph_rc_diag_req;
-                nv_rs_pgraph_rc_diag_pending = false;
-                have_diag = true;
+            if (have_req) {
+                nv_rs_pgraph_rc_inflight = true;
+                nv_rs_pgraph_rc_inflight_gpu_id = req.gpu_id;
+            }
+            for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+                u32 idx = (nv_rs_pgraph_rc_diag_cursor + i) % NV_RS_RMAPI_MAX_GPUS;
+                if (nv_rs_pgraph_rc_diag_valid[idx]) {
+                    diag_req = nv_rs_pgraph_rc_diag_slots[idx];
+                    nv_rs_pgraph_rc_diag_valid[idx] = false;
+                    nv_rs_pgraph_rc_diag_cursor = (idx + 1u) % NV_RS_RMAPI_MAX_GPUS;
+                    have_diag = true;
+                    break;
+                }
             }
             if (nv_rs_pgraph_rc_dropped_count > 0) {
                 dropped = nv_rs_pgraph_rc_dropped_count;
@@ -11022,10 +11078,15 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
         nv_rs_rmapi_handle_rc_fault_ex(req.gpu_id, req.runtime_gen, req.inst_ptr,
                                        ((u64)req.ex_mask << 32) | (u64)req.detail,
                                        req.xid_code, req.warp_esr);
+        spin_lock_irqsave(&nv_rs_pgraph_rc_lock, flags);
+        nv_rs_pgraph_rc_inflight = false;
+        nv_rs_pgraph_rc_inflight_gpu_id = 0;
+        spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
+        wake_up_all(&nv_rs_pgraph_rc_wq);
     }
 }
 
-static void nv_rs_pgraph_rc_drain_gpu(u32 gpu_id, bool flush)
+static void nv_rs_pgraph_rc_drain_gpu(u32 gpu_id, bool wait_inflight)
 {
     unsigned long flags;
     struct nv_rs_pgraph_rc_overflow_node *node, *tmp;
@@ -11049,17 +11110,37 @@ static void nv_rs_pgraph_rc_drain_gpu(u32 gpu_id, bool flush)
             kfree(node);
         }
     }
-    if (nv_rs_pgraph_rc_diag_pending && nv_rs_pgraph_rc_diag_req.gpu_id == gpu_id)
-        nv_rs_pgraph_rc_diag_pending = false;
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        if (nv_rs_pgraph_rc_diag_valid[i] && nv_rs_pgraph_rc_diag_slots[i].gpu_id == gpu_id)
+            nv_rs_pgraph_rc_diag_valid[i] = false;
+    }
     spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
 
-    if (flush)
-        flush_work(&nv_rs_pgraph_rc_work);
+    if (wait_inflight)
+        wait_event(nv_rs_pgraph_rc_wq, !nv_rs_pgraph_rc_gpu_inflight(gpu_id));
 }
 
 void nv_rs_rmapi_purge_pgraph_rc_gpu(u32 gpu_id)
 {
     nv_rs_pgraph_rc_drain_gpu(gpu_id, false);
+}
+
+void nv_rs_rmapi_report_pgraph_rc_overflow(u32 gpu_id, u64 runtime_gen, u64 inst_ptr,
+                                           u32 xid_code, u32 ex_mask, u32 detail,
+                                           u32 warp_esr, u32 dropped)
+{
+    unsigned long flags;
+
+    if (!xid_code || !dropped)
+        return;
+    spin_lock_irqsave(&nv_rs_pgraph_rc_lock, flags);
+    if (!nv_rs_pgraph_rc_stopping) {
+        nv_rs_pgraph_rc_dropped_count += dropped;
+        nv_rs_pgraph_rc_fill_req(&nv_rs_pgraph_rc_dropped_sample, gpu_id, runtime_gen,
+                                 inst_ptr, xid_code, ex_mask, detail, warp_esr);
+        queue_work(system_unbound_wq, &nv_rs_pgraph_rc_work);
+    }
+    spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
 }
 
 void nv_rs_rmapi_schedule_pgraph_rc_fault(u32 gpu_id, u64 runtime_gen, u64 inst_ptr,
@@ -11075,22 +11156,40 @@ void nv_rs_rmapi_schedule_pgraph_rc_fault(u32 gpu_id, u64 runtime_gen, u64 inst_
 
     spin_lock_irqsave(&nv_rs_pgraph_rc_lock, flags);
     if (!nv_rs_pgraph_rc_stopping) {
-        /* Diagnostic-only records (no valid FECS_CURRENT_CTX) use a dedicated coalesced
-         * slot so they never consume or evict actionable recovery slots. */
+        /* Diagnostic-only records (no valid FECS_CURRENT_CTX) use a dedicated per-GPU
+         * slot so they never evict actionable recovery slots or overwrite another GPU. */
         if (inst_ptr == 0) {
-            if (nv_rs_pgraph_rc_diag_pending &&
-                nv_rs_pgraph_rc_diag_req.gpu_id == gpu_id &&
-                nv_rs_pgraph_rc_diag_req.xid_code == xid_code) {
-                nv_rs_pgraph_rc_merge_slot(&nv_rs_pgraph_rc_diag_req, ex_mask, detail, warp_esr);
-            } else {
-                nv_rs_pgraph_rc_diag_req.gpu_id = gpu_id;
-                nv_rs_pgraph_rc_diag_req.runtime_gen = runtime_gen;
-                nv_rs_pgraph_rc_diag_req.inst_ptr = 0;
-                nv_rs_pgraph_rc_diag_req.xid_code = xid_code;
-                nv_rs_pgraph_rc_diag_req.ex_mask = ex_mask;
-                nv_rs_pgraph_rc_diag_req.detail = detail;
-                nv_rs_pgraph_rc_diag_req.warp_esr = warp_esr;
-                nv_rs_pgraph_rc_diag_pending = true;
+            int free_slot = -1;
+            int same_gpu_slot = -1;
+
+            for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+                if (nv_rs_pgraph_rc_diag_valid[i]) {
+                    struct nv_rs_pgraph_rc_req *slot = &nv_rs_pgraph_rc_diag_slots[i];
+                    if (slot->gpu_id == gpu_id && slot->runtime_gen == runtime_gen &&
+                        slot->xid_code == xid_code) {
+                        nv_rs_pgraph_rc_merge_slot(slot, ex_mask, detail, warp_esr);
+                        queued = true;
+                        break;
+                    }
+                    if (slot->gpu_id == gpu_id && same_gpu_slot < 0)
+                        same_gpu_slot = (int)i;
+                } else if (free_slot < 0) {
+                    free_slot = (int)i;
+                }
+            }
+            if (!queued) {
+                int dst_idx = same_gpu_slot >= 0 ? same_gpu_slot : free_slot;
+                if (dst_idx >= 0) {
+                    nv_rs_pgraph_rc_fill_req(&nv_rs_pgraph_rc_diag_slots[dst_idx],
+                                             gpu_id, runtime_gen, 0, xid_code,
+                                             ex_mask, detail, warp_esr);
+                    nv_rs_pgraph_rc_diag_valid[dst_idx] = true;
+                } else {
+                    nv_rs_pgraph_rc_dropped_count++;
+                    nv_rs_pgraph_rc_fill_req(&nv_rs_pgraph_rc_dropped_sample,
+                                             gpu_id, runtime_gen, 0, xid_code,
+                                             ex_mask, detail, warp_esr);
+                }
             }
             queue_work(system_unbound_wq, &nv_rs_pgraph_rc_work);
             spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
@@ -11116,28 +11215,21 @@ void nv_rs_rmapi_schedule_pgraph_rc_fault(u32 gpu_id, u64 runtime_gen, u64 inst_
                 }
             }
         }
-        if (!queued && nv_rs_pgraph_rc_count < NV_RS_PGRAPH_RC_RING_CAP) {
+        /* Only insert into the ring while overflow is empty; otherwise append behind
+         * older overflow entries so newer faults cannot starve queued overflow work. */
+        if (!queued && list_empty(&nv_rs_pgraph_rc_overflow_list) &&
+            nv_rs_pgraph_rc_count < NV_RS_PGRAPH_RC_RING_CAP) {
             u32 tail = (nv_rs_pgraph_rc_head + nv_rs_pgraph_rc_count) % NV_RS_PGRAPH_RC_RING_CAP;
-            nv_rs_pgraph_rc_ring[tail].gpu_id = gpu_id;
-            nv_rs_pgraph_rc_ring[tail].runtime_gen = runtime_gen;
-            nv_rs_pgraph_rc_ring[tail].inst_ptr = inst_ptr;
-            nv_rs_pgraph_rc_ring[tail].xid_code = xid_code;
-            nv_rs_pgraph_rc_ring[tail].ex_mask = ex_mask;
-            nv_rs_pgraph_rc_ring[tail].detail = detail;
-            nv_rs_pgraph_rc_ring[tail].warp_esr = warp_esr;
+            nv_rs_pgraph_rc_fill_req(&nv_rs_pgraph_rc_ring[tail], gpu_id, runtime_gen,
+                                     inst_ptr, xid_code, ex_mask, detail, warp_esr);
             nv_rs_pgraph_rc_count++;
             queued = true;
         }
         if (!queued && nv_rs_pgraph_rc_overflow_count < NV_RS_PGRAPH_RC_OVERFLOW_MAX) {
             node = kmalloc(sizeof(*node), GFP_ATOMIC);
             if (node) {
-                node->req.gpu_id = gpu_id;
-                node->req.runtime_gen = runtime_gen;
-                node->req.inst_ptr = inst_ptr;
-                node->req.xid_code = xid_code;
-                node->req.ex_mask = ex_mask;
-                node->req.detail = detail;
-                node->req.warp_esr = warp_esr;
+                nv_rs_pgraph_rc_fill_req(&node->req, gpu_id, runtime_gen,
+                                         inst_ptr, xid_code, ex_mask, detail, warp_esr);
                 list_add_tail(&node->list, &nv_rs_pgraph_rc_overflow_list);
                 nv_rs_pgraph_rc_overflow_count++;
                 queued = true;
@@ -11145,13 +11237,8 @@ void nv_rs_rmapi_schedule_pgraph_rc_fault(u32 gpu_id, u64 runtime_gen, u64 inst_
         }
         if (!queued) {
             nv_rs_pgraph_rc_dropped_count++;
-            nv_rs_pgraph_rc_dropped_sample.gpu_id = gpu_id;
-            nv_rs_pgraph_rc_dropped_sample.runtime_gen = runtime_gen;
-            nv_rs_pgraph_rc_dropped_sample.inst_ptr = inst_ptr;
-            nv_rs_pgraph_rc_dropped_sample.xid_code = xid_code;
-            nv_rs_pgraph_rc_dropped_sample.ex_mask = ex_mask;
-            nv_rs_pgraph_rc_dropped_sample.detail = detail;
-            nv_rs_pgraph_rc_dropped_sample.warp_esr = warp_esr;
+            nv_rs_pgraph_rc_fill_req(&nv_rs_pgraph_rc_dropped_sample, gpu_id, runtime_gen,
+                                     inst_ptr, xid_code, ex_mask, detail, warp_esr);
         }
         queue_work(system_unbound_wq, &nv_rs_pgraph_rc_work);
     }
@@ -11389,8 +11476,10 @@ int nv_rs_rmapi_node_init(void)
         nv_rs_pgraph_rc_head = 0;
         nv_rs_pgraph_rc_count = 0;
         nv_rs_pgraph_rc_free_all_overflow_locked();
-        nv_rs_pgraph_rc_diag_pending = false;
+        nv_rs_pgraph_rc_clear_diag_all_locked();
         nv_rs_pgraph_rc_dropped_count = 0;
+        nv_rs_pgraph_rc_inflight = false;
+        nv_rs_pgraph_rc_inflight_gpu_id = 0;
         spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
     }
 #endif
@@ -11537,8 +11626,10 @@ void nv_rs_rmapi_node_exit(void)
         nv_rs_pgraph_rc_head = 0;
         nv_rs_pgraph_rc_count = 0;
         nv_rs_pgraph_rc_free_all_overflow_locked();
-        nv_rs_pgraph_rc_diag_pending = false;
+        nv_rs_pgraph_rc_clear_diag_all_locked();
         nv_rs_pgraph_rc_dropped_count = 0;
+        nv_rs_pgraph_rc_inflight = false;
+        nv_rs_pgraph_rc_inflight_gpu_id = 0;
         spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
     }
     cancel_work_sync(&nv_rs_pgraph_rc_work);

@@ -3968,73 +3968,112 @@ unsafe fn rc_recover_fault_inner(
         if ptr.is_null() || inst_ptr == 0 {
             return 0;
         }
-        let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) else {
-            if expected_runtime_gen != 0 && !stale_out.is_null() {
-                ptr::write(stale_out, true);
+        // Quiesce any bound Linux IRQ handle (`ops.mask` + `disable_irq` + `synchronize_irq`)
+        // BEFORE borrowing `&mut LiveEngine` so neither an active IRQ callback nor the
+        // adapter's `mask` callback can alias `&mut LiveEngine`.
+        let irq_handle = crate::rmapi_engine::lookup_live_irq_handle(gpu_id);
+        let irq_quiesced = if !irq_handle.is_null() {
+            if crate::rmapi_engine::quiesce_irq_handle(irq_handle) != 0 {
+                return 0;
             }
-            return 0;
+            true
+        } else {
+            false
         };
-        if expected_runtime_gen != 0 && eng.runtime_gen != expected_runtime_gen {
+        let (stale, res, gr_st, fecs_ctx, eng_st, pci_for_note) = {
+            let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) else {
+                if irq_quiesced {
+                    let _ = crate::rmapi_engine::rearm_irq_handle(irq_handle);
+                }
+                if expected_runtime_gen != 0 && !stale_out.is_null() {
+                    ptr::write(stale_out, true);
+                }
+                return 0;
+            };
+            if expected_runtime_gen != 0 && eng.runtime_gen != expected_runtime_gen {
+                (true, None, 0, 0, 0, eng.pci)
+            } else {
+                let node = &mut *ptr;
+                if xid_code == nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT
+                    && let Some(gpu) = node.gpus.facts_mut(gpu_id)
+                {
+                    gpu.props.last_mmu_fault_valid = true;
+                    // `_nv040797rm`: valid(bit 31) | client_type=GPC(bit 20) | access_type=WRITE(2<<16)
+                    // | replayable(bit 7) | fault_type=PDE(0).
+                    gpu.props.last_mmu_fault_info = 0x8012_0080;
+                }
+                let mut os = KernelOs;
+                // Signal adaptive HBM2 stability backoff only on genuine DRAM/ECC Xids (48/63/64/94/95),
+                // not on generic RM/UVM/MMU page faults like Xid 31 (#260).
+                if nv_rs_core::gpu::hbm_clock::is_hbm_ecc_xid(xid_code) {
+                    signal_hbm_instability(
+                        gpu_id,
+                        nv_rs_core::gpu::hbm_clock::HbmBackoffReason::EccPoisonXid,
+                    );
+                }
+                // Classify ECC poison faults (Xid 94 contained vs Xid 95 uncontained) via EccPoisonController.
+                if xid_code == 94 || xid_code == 95 {
+                    static mut POISON_CTRL: nv_rs_core::gpu::ecc_poison::EccPoisonController =
+                        nv_rs_core::gpu::ecc_poison::EccPoisonController::new(true);
+                    let source = if xid_code == 95 {
+                        nv_rs_core::gpu::ecc_poison::PoisonSource::NvlinkTlcRx
+                    } else {
+                        nv_rs_core::gpu::ecc_poison::PoisonSource::FbDram
+                    };
+                    let _ = (&mut *ptr::addr_of_mut!(POISON_CTRL)).handle_poison_event(
+                        source,
+                        Some((inst_ptr >> 12) as u32),
+                        inst_ptr,
+                    );
+                }
+                // For deferred PGRAPH faults (`expected_runtime_gen != 0`), resolve whether the
+                // faulting channel is still live BEFORE force-clearing PGRAPH ESRs or touching
+                // runlist scheduling, so a late worker for an already-closed channel never
+                // swallows another live channel's exception or disrupts shared runlist 0.
+                let deferred_miss = expected_runtime_gen != 0
+                    && !node.classes.channels.has_live_instance(gpu_id, inst_ptr);
+                let (res, (gr_st, fecs_ctx, eng_st)) = if deferred_miss {
+                    let diag = eng.rc_diag_snapshot();
+                    if irq_quiesced {
+                        eng.refresh_pgraph_irq_servicer(true);
+                    }
+                    (None, diag)
+                } else {
+                    // First clear PGRAPH SM HWW exceptions so FECS can preempt the faulting TSG cleanly.
+                    eng.rc_clear_pgraph_exceptions();
+                    let res = node.classes.channels.rc_recover_by_instance(
+                        eng, &mut os, gpu_id, inst_ptr, xid_code,
+                        1, // NV2080_ENGINE_TYPE_GRAPHICS (`_nv030672rm(1) == 1`)
+                    );
+                    let cancel_mmu = xid_code != nv_rs_core::gpu::rc_recovery::xid::GR_EXCEPTION;
+                    let diag = if let Some((_, _, rl, _)) = res {
+                        eng.rc_clear_engine_faults(rl, cancel_mmu)
+                    } else {
+                        eng.rc_clear_engine_faults(0, cancel_mmu)
+                    };
+                    if irq_quiesced {
+                        eng.refresh_pgraph_irq_servicer(false);
+                    } else {
+                        eng.arm_pgraph_irq();
+                    }
+                    (res, diag)
+                };
+                (false, res, gr_st, fecs_ctx, eng_st, eng.pci)
+            }
+        };
+        // Rearm the quiesced Linux IRQ handle only AFTER `&mut LiveEngine` has been dropped
+        // and all engine recovery / diagnostic accesses have completed.
+        if irq_quiesced {
+            let rearm_err = crate::rmapi_engine::rearm_irq_handle(irq_handle);
+            if rearm_err != 0 {
+                crate::rmapi_engine::note_irq_rearm_failure(pci_for_note, rearm_err);
+            }
+        }
+        if stale {
             if !stale_out.is_null() {
                 ptr::write(stale_out, true);
             }
             return 0;
-        }
-        let node = &mut *ptr;
-        if xid_code == nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT
-            && let Some(gpu) = node.gpus.facts_mut(gpu_id)
-        {
-            gpu.props.last_mmu_fault_valid = true;
-            // `_nv040797rm`: valid(bit 31) | client_type=GPC(bit 20) | access_type=WRITE(2<<16)
-            // | replayable(bit 7) | fault_type=PDE(0).
-            gpu.props.last_mmu_fault_info = 0x8012_0080;
-        }
-        let mut os = KernelOs;
-        // Signal adaptive HBM2 stability backoff only on genuine DRAM/ECC Xids (48/63/64/94/95),
-        // not on generic RM/UVM/MMU page faults like Xid 31 (#260).
-        if nv_rs_core::gpu::hbm_clock::is_hbm_ecc_xid(xid_code) {
-            signal_hbm_instability(
-                gpu_id,
-                nv_rs_core::gpu::hbm_clock::HbmBackoffReason::EccPoisonXid,
-            );
-        }
-        // Classify ECC poison faults (Xid 94 contained vs Xid 95 uncontained) via EccPoisonController.
-        if xid_code == 94 || xid_code == 95 {
-            static mut POISON_CTRL: nv_rs_core::gpu::ecc_poison::EccPoisonController =
-                nv_rs_core::gpu::ecc_poison::EccPoisonController::new(true);
-            let source = if xid_code == 95 {
-                nv_rs_core::gpu::ecc_poison::PoisonSource::NvlinkTlcRx
-            } else {
-                nv_rs_core::gpu::ecc_poison::PoisonSource::FbDram
-            };
-            let _ = (&mut *ptr::addr_of_mut!(POISON_CTRL)).handle_poison_event(
-                source,
-                Some((inst_ptr >> 12) as u32),
-                inst_ptr,
-            );
-        }
-        // Quiesce any armed Linux IRQ handle (`disable_irq` + `synchronize_irq`) before
-        // mutating `eng` or PGRAPH/PFIFO fault state so `live_irq_thread` cannot run
-        // concurrently with RC recovery.
-        let irq_was_armed = eng.quiesce_irq_for_rc();
-        // First clear PGRAPH SM HWW exceptions so FECS can preempt the faulting TSG cleanly.
-        eng.rc_clear_pgraph_exceptions();
-        let res = node.classes.channels.rc_recover_by_instance(
-            eng, &mut os, gpu_id, inst_ptr, xid_code,
-            1, // NV2080_ENGINE_TYPE_GRAPHICS (`_nv030672rm(1) == 1`)
-        );
-        // For deferred PGRAPH faults (`expected_runtime_gen != 0`), if `inst_ptr` no longer
-        // resolves to a live channel (e.g. the channel already closed before the worker ran),
-        // do NOT disrupt shared runlist 0 scheduling; only capture diagnostic registers.
-        let (gr_st, fecs_ctx, eng_st) = if let Some((_, _, rl, _)) = res {
-            eng.rc_clear_engine_faults(rl)
-        } else if expected_runtime_gen == 0 {
-            eng.rc_clear_engine_faults(0)
-        } else {
-            eng.rc_diag_snapshot()
-        };
-        if irq_was_armed {
-            eng.rearm_irq_after_rc();
         }
         if !diag_out.is_null() {
             ptr::write(diag_out, gr_st);
@@ -6006,42 +6045,45 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                 )
             {
                 let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
-                if cmd == 0x2080_1702 {
-                    (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).service_all_interrupts();
-                } else if let Some(target_gpu) =
+                if let Some(target_gpu) =
                     (&*node).escape_target_gpu_id(escape, top, params_slice)
                 {
-                    if matches!(
-                        cmd,
-                        0x2080_a618
-                            | 0x2080_a619
-                            | 0x2080_a61a
-                            | 0x2080_a61d
-                            | 0x2080_a61f
-                            | 0x2080_e61d
-                            | 0x2080_e61e
-                    ) {
-                        let has_user_override = gpu_power_limit_mw(target_gpu) != 0;
-                        if let Some(f) = (&mut *node).gpus.facts_mut(target_gpu) {
-                            if let Some(limits) = gpu_vbios_power_limits(target_gpu) {
-                                f.set_vbios_pwr_limits(limits, has_user_override);
-                            } else {
-                                f.clear_vbios_pwr_limits(has_user_override);
+                    if cmd == 0x2080_1702 {
+                        (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+                            .service_interrupts_for_gpu(target_gpu);
+                    } else {
+                        if matches!(
+                            cmd,
+                            0x2080_a618
+                                | 0x2080_a619
+                                | 0x2080_a61a
+                                | 0x2080_a61d
+                                | 0x2080_a61f
+                                | 0x2080_e61d
+                                | 0x2080_e61e
+                        ) {
+                            let has_user_override = gpu_power_limit_mw(target_gpu) != 0;
+                            if let Some(f) = (&mut *node).gpus.facts_mut(target_gpu) {
+                                if let Some(limits) = gpu_vbios_power_limits(target_gpu) {
+                                    f.set_vbios_pwr_limits(limits, has_user_override);
+                                } else {
+                                    f.clear_vbios_pwr_limits(has_user_override);
+                                }
                             }
                         }
-                    }
-                    if !crate::ga10x::is_ga10x(target_gpu)
-                        && !crate::gsp_bringup::has_session_for(target_gpu)
-                    {
-                        if let Some(st) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
-                            .handle_pmu_mig_control(target_gpu, cmd, params_slice)
+                        if !crate::ga10x::is_ga10x(target_gpu)
+                            && !crate::gsp_bringup::has_session_for(target_gpu)
                         {
-                            let b = st.0.to_le_bytes();
-                            top[28] = b[0];
-                            top[29] = b[1];
-                            top[30] = b[2];
-                            top[31] = b[3];
-                            return 0;
+                            if let Some(st) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+                                .handle_pmu_mig_control(target_gpu, cmd, params_slice)
+                            {
+                                let b = st.0.to_le_bytes();
+                                top[28] = b[0];
+                                top[29] = b[1];
+                                top[30] = b[2];
+                                top[31] = b[3];
+                                return 0;
+                            }
                         }
                     }
                 }

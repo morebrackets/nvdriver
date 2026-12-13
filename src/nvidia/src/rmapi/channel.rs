@@ -3981,6 +3981,14 @@ impl<A: RmAlloc> Table<A> {
     ///    of the faulting TSG so `libcuda` observes `CUDA_ERROR_ILLEGAL_ADDRESS` (700)
     ///    without hanging.
     ///
+    /// Returns `true` if a live channel on `gpu` currently owns `instance_address`.
+    pub fn has_live_instance(&self, gpu: u32, instance_address: u64) -> bool {
+        self.channels
+            .iter()
+            .flatten()
+            .any(|ch| ch.gpu == gpu && ch.instance.address == instance_address)
+    }
+
     /// Returns `Some((fault_chid, group_id, runlist, notified_channels))`.
     pub fn rc_recover_by_instance(
         &mut self,

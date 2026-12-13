@@ -80,6 +80,9 @@ bool nv_rs_rmapi_gpu_is_suspend_dma_revoked(u32 gpu_id);
 void nv_rs_rmapi_engine_events_later(void);
 void nv_rs_rmapi_schedule_pgraph_rc_fault(u32 gpu_id, u64 runtime_gen, u64 inst_ptr,
                                           u32 xid_code, u32 ex_mask, u32 detail, u32 warp_esr);
+void nv_rs_rmapi_report_pgraph_rc_overflow(u32 gpu_id, u64 runtime_gen, u64 inst_ptr,
+                                           u32 xid_code, u32 ex_mask, u32 detail,
+                                           u32 warp_esr, u32 dropped);
 void nv_rs_rmapi_purge_pgraph_rc_gpu(u32 gpu_id);
 #else
 static inline void nv_rs_rmapi_engine_events_later(void) {}

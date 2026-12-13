@@ -444,6 +444,7 @@ impl StormGuardedServicer {
         &self,
         io: &mut impl RegisterIo,
         outcome: &mut ServiceOutcome,
+        on_fatal: &mut impl FnMut(PgraphExceptionSummary, u32),
     ) -> Result<bool, NvStatus> {
         for _ in 0..64 {
             let gr_intr = io.read32(PGRAPH_INTR)?;
@@ -518,6 +519,7 @@ impl StormGuardedServicer {
                             outcome.fatal_inst_ptr = inst_ptr;
                         }
                     }
+                    on_fatal(summary, xid);
                 }
             }
             let other = gr_intr & !PGRAPH_INTR_SW_METHOD;
@@ -540,6 +542,17 @@ impl StormGuardedServicer {
         io: &mut impl RegisterIo,
         outcome: &mut ServiceOutcome,
     ) -> Result<(), NvStatus> {
+        self.thread_service_into_with_sink(io, outcome, &mut |_, _| {})
+    }
+
+    /// Variant of [`Self::thread_service_into`] that invokes `on_fatal` for every fatal
+    /// PGRAPH exception cleared during the pass so distinct faulting instances are preserved.
+    pub fn thread_service_into_with_sink(
+        &mut self,
+        io: &mut impl RegisterIo,
+        outcome: &mut ServiceOutcome,
+        on_fatal: &mut impl FnMut(PgraphExceptionSummary, u32),
+    ) -> Result<(), NvStatus> {
         if (self.active_mask & PMC_BIT_PFIFO) != 0 {
             let fifo = io.read32(PFIFO_INTR_0)?;
             if (fifo & 0x4000_0000) != 0 {
@@ -557,7 +570,7 @@ impl StormGuardedServicer {
         }
 
         let pgraph_drained = if (self.active_mask & PMC_BIT_PGRAPH) != 0 {
-            self.drain_pgraph_intr(io, outcome)?
+            self.drain_pgraph_intr(io, outcome, on_fatal)?
         } else {
             false
         };
@@ -593,7 +606,7 @@ impl StormGuardedServicer {
             if fresh_gr == PGRAPH_INTR_SW_METHOD {
                 remaining &= !PMC_BIT_PGRAPH;
             } else if pgraph_drained && fresh_gr != 0 {
-                let _ = self.drain_pgraph_intr(io, outcome)?;
+                let _ = self.drain_pgraph_intr(io, outcome, on_fatal)?;
                 remaining = io.read32(PMC_INTR_0)? & self.active_mask;
                 if (remaining & PMC_BIT_PGRAPH) != 0 {
                     fresh_gr = io.read32(PGRAPH_INTR)?;
@@ -1195,5 +1208,75 @@ mod tests {
             current_ctx: 0x8000_1234,
         };
         assert_eq!(unreadable.fatal_xid_code(), None);
+    }
+
+    #[test]
+    fn thread_service_with_sink_reports_distinct_faulting_instances() {
+        struct TwoFaultGpu {
+            step: usize,
+            intr_reads: usize,
+        }
+        impl RegisterIo for TwoFaultGpu {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    PGRAPH_INTR => {
+                        self.intr_reads += 1;
+                        if self.step < 2 {
+                            Ok(PGRAPH_INTR_EXCEPTION)
+                        } else {
+                            Ok(0)
+                        }
+                    }
+                    PGRAPH_EXCEPTION => Ok(if self.step == 0 {
+                        PGRAPH_EX_FE
+                    } else {
+                        PGRAPH_EX_SKED
+                    }),
+                    FECS_CURRENT_CTX => Ok(if self.step == 0 {
+                        0x8000_0100
+                    } else {
+                        0x8000_0200
+                    }),
+                    PGRAPH_FIFO => Ok(1),
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, _value: u32) -> Result<(), NvStatus> {
+                if offset == PGRAPH_INTR {
+                    self.step += 1;
+                }
+                Ok(())
+            }
+        }
+
+        let mut gpu = TwoFaultGpu {
+            step: 0,
+            intr_reads: 0,
+        };
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+        let mut out = ServiceOutcome::default();
+        let mut seen = std::vec::Vec::new();
+        svc.thread_service_into_with_sink(&mut gpu, &mut out, &mut |summary, xid| {
+            seen.push((summary.faulting_inst_ptr(), summary.exception, xid));
+        })
+        .unwrap();
+
+        assert_eq!(seen.len(), 2);
+        assert_eq!(
+            seen[0],
+            (
+                Some(0x0010_0000),
+                PGRAPH_EX_FE,
+                crate::gpu::rc_recovery::xid::GR_EXCEPTION
+            )
+        );
+        assert_eq!(
+            seen[1],
+            (
+                Some(0x0020_0000),
+                PGRAPH_EX_SKED,
+                crate::gpu::rc_recovery::xid::GR_EXCEPTION
+            )
+        );
     }
 }

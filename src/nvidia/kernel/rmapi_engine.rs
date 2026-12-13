@@ -7,13 +7,13 @@
 use crate::irq::{IrqCallbacks, NONE, WAKE_THREAD};
 use crate::kernel_vec::{AutoKernelVec, KernelVec};
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
 use nv_rs_core::gpu::gr_global_buffers;
 use nv_rs_core::gpu::gv100_irq_service::{
-    clear_pgraph_exceptions, ServiceOutcome, StormGuardedServicer, PMC_BIT_PGRAPH,
-    PMC_INTR_EN_SET_0, XVE_EOI,
+    clear_pgraph_exceptions, PgraphExceptionSummary, ServiceOutcome, StormGuardedServicer,
+    PMC_BIT_PGRAPH, PMC_INTR_EN_SET_0, XVE_EOI,
 };
 use nv_rs_core::gpu::legacy_hal::{
     self,
@@ -88,6 +88,17 @@ unsafe extern "C" {
         detail: u32,
         warp_esr: u32,
     );
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_report_pgraph_rc_overflow(
+        gpu_id: u32,
+        runtime_gen: u64,
+        inst_ptr: u64,
+        xid_code: u32,
+        ex_mask: u32,
+        detail: u32,
+        warp_esr: u32,
+        dropped: u32,
+    );
     fn nv_rs_runtime_request_gr_reset(pci: *mut c_void) -> i32;
     fn nv_rs_runtime_gr_reset_in_flight(pci: *mut c_void) -> bool;
     fn nv_rs_runtime_request_hshub_update(
@@ -119,15 +130,100 @@ unsafe extern "C" {
 static GOLDEN_SCRATCH_INST: AtomicU64 = AtomicU64::new(0);
 static NEXT_RUNTIME_GEN: AtomicU64 = AtomicU64::new(1);
 
+const MAX_FATAL_FAULTS_PER_SERVICE: usize = 8;
+
 #[derive(Clone, Copy)]
-struct PendingPgraphRcFault {
-    gpu_id: u32,
-    runtime_gen: u64,
+struct FatalPgraphFault {
     inst_ptr: u64,
     xid_code: u32,
     ex_mask: u32,
     detail: u32,
     warp_esr: u32,
+}
+
+/// Bounded per-IRQ-pass fatal fault collector backed by `MaybeUninit` so unused slots
+/// never emit `memset`/`memcpy` libcalls in kernel-object builds.
+struct FatalFaultBatch {
+    faults: [core::mem::MaybeUninit<FatalPgraphFault>; MAX_FATAL_FAULTS_PER_SERVICE],
+    count: u8,
+    dropped: u32,
+    dropped_sample: FatalPgraphFault,
+}
+
+impl FatalFaultBatch {
+    const fn new() -> Self {
+        Self {
+            faults: [const { core::mem::MaybeUninit::uninit() }; MAX_FATAL_FAULTS_PER_SERVICE],
+            count: 0,
+            dropped: 0,
+            dropped_sample: FatalPgraphFault {
+                inst_ptr: 0,
+                xid_code: 0,
+                ex_mask: 0,
+                detail: 0,
+                warp_esr: 0,
+            },
+        }
+    }
+
+    fn record(&mut self, summary: PgraphExceptionSummary, xid_code: u32) {
+        let inst_ptr = summary.faulting_inst_ptr().unwrap_or(0);
+        let count = usize::from(self.count).min(MAX_FATAL_FAULTS_PER_SERVICE);
+        for i in 0..count {
+            let slot = unsafe { self.faults[i].assume_init_mut() };
+            if slot.inst_ptr == inst_ptr && slot.xid_code == xid_code {
+                slot.ex_mask |= summary.exception;
+                if slot.detail == 0 {
+                    slot.detail = summary.gpc_detail;
+                }
+                if slot.warp_esr == 0 && summary.warp_esr != 0 {
+                    slot.warp_esr = summary.warp_esr;
+                    if summary.gpc_detail != 0 {
+                        slot.detail = summary.gpc_detail;
+                    }
+                }
+                return;
+            }
+        }
+        let record = FatalPgraphFault {
+            inst_ptr,
+            xid_code,
+            ex_mask: summary.exception,
+            detail: summary.gpc_detail,
+            warp_esr: summary.warp_esr,
+        };
+        if count < MAX_FATAL_FAULTS_PER_SERVICE {
+            self.faults[count].write(record);
+            self.count = (count + 1) as u8;
+        } else {
+            self.dropped = self.dropped.saturating_add(1);
+            self.dropped_sample = record;
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    fn len(&self) -> usize {
+        usize::from(self.count).min(MAX_FATAL_FAULTS_PER_SERVICE)
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    fn get(&self, index: usize) -> Option<FatalPgraphFault> {
+        if index < self.len() {
+            Some(unsafe { self.faults[index].assume_init() })
+        } else {
+            None
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    const fn dropped(&self) -> u32 {
+        self.dropped
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    const fn dropped_sample(&self) -> FatalPgraphFault {
+        self.dropped_sample
+    }
 }
 
 /// Returns the scratch instance block VRAM physical address and global CB layout
@@ -161,6 +257,76 @@ static COLD_IRQ_HANDLE: [AtomicPtr<c_void>; MAX_LIVE_GPUS] =
     [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_LIVE_GPUS];
 static COLD_IRQ_GEN: [AtomicU64; MAX_LIVE_GPUS] = [const { AtomicU64::new(0) }; MAX_LIVE_GPUS];
 static NEXT_COLD_IRQ_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// Per-GPU active Linux IRQ handle table protected independently of `&mut LiveEngine`,
+/// allowing RC recovery to call `nv_rs_irq_quiesce` / `nv_rs_irq_arm` (whose `mask`/`unmask`
+/// callbacks access `LiveEngine`) without holding a concurrent `&mut LiveEngine` borrow.
+static LIVE_IRQ_GPU: [AtomicU32; MAX_LIVE_GPUS] = [const { AtomicU32::new(0) }; MAX_LIVE_GPUS];
+static LIVE_IRQ_HANDLE: [AtomicPtr<c_void>; MAX_LIVE_GPUS] =
+    [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_LIVE_GPUS];
+
+fn register_live_irq_handle(gpu_id: u32, handle: *mut c_void) {
+    if gpu_id == 0 {
+        return;
+    }
+    for i in 0..MAX_LIVE_GPUS {
+        if LIVE_IRQ_GPU[i].load(Ordering::Acquire) == gpu_id {
+            LIVE_IRQ_HANDLE[i].store(handle, Ordering::Release);
+            if handle.is_null() {
+                LIVE_IRQ_GPU[i].store(0, Ordering::Release);
+            }
+            return;
+        }
+    }
+    if handle.is_null() {
+        return;
+    }
+    for i in 0..MAX_LIVE_GPUS {
+        if LIVE_IRQ_GPU[i]
+            .compare_exchange(0, gpu_id, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            LIVE_IRQ_HANDLE[i].store(handle, Ordering::Release);
+            return;
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn lookup_live_irq_handle(gpu_id: u32) -> *mut c_void {
+    if gpu_id == 0 {
+        return core::ptr::null_mut();
+    }
+    for i in 0..MAX_LIVE_GPUS {
+        if LIVE_IRQ_GPU[i].load(Ordering::Acquire) == gpu_id {
+            return LIVE_IRQ_HANDLE[i].load(Ordering::Acquire);
+        }
+    }
+    core::ptr::null_mut()
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn quiesce_irq_handle(handle: *mut c_void) -> i32 {
+    if handle.is_null() {
+        return 0;
+    }
+    unsafe { nv_rs_irq_quiesce(handle) }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn rearm_irq_handle(handle: *mut c_void) -> i32 {
+    if handle.is_null() {
+        return 0;
+    }
+    unsafe { nv_rs_irq_arm(handle) }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn note_irq_rearm_failure(pci: *mut c_void, err: i32) {
+    if !pci.is_null() {
+        unsafe { nv_rs_bringup_note(pci, NOTE_IRQ_STORM, err as u32) };
+    }
+}
 
 pub(crate) fn set_cold_irq_handle(pci: *mut c_void, handle: *mut c_void) {
     if pci.is_null() {
@@ -294,26 +460,44 @@ unsafe extern "C" fn live_irq_thread(ctx: *mut c_void, _vector: u32) {
         if ctx.is_null() {
             return;
         }
-        let pending = {
+        let mut batch = FatalFaultBatch::new();
+        let (gpu_id, runtime_gen) = {
             let eng = &mut *ctx.cast::<LiveEngine>();
-            eng.irq_thread_service()
+            eng.irq_thread_service(&mut batch)
         };
         // Schedule deferred RC recovery only AFTER `&mut LiveEngine` has been dropped so
         // the recovery worker cannot alias the IRQ thread's mutable reference.
         #[cfg(not(nv_rs_edu_guest))]
-        if let Some(rc) = pending {
-            nv_rs_rmapi_schedule_pgraph_rc_fault(
-                rc.gpu_id,
-                rc.runtime_gen,
-                rc.inst_ptr,
-                rc.xid_code,
-                rc.ex_mask,
-                rc.detail,
-                rc.warp_esr,
-            );
+        {
+            for idx in 0..batch.len() {
+                if let Some(fault) = batch.get(idx) {
+                    nv_rs_rmapi_schedule_pgraph_rc_fault(
+                        gpu_id,
+                        runtime_gen,
+                        fault.inst_ptr,
+                        fault.xid_code,
+                        fault.ex_mask,
+                        fault.detail,
+                        fault.warp_esr,
+                    );
+                }
+            }
+            if batch.dropped() > 0 {
+                let sample = batch.dropped_sample();
+                nv_rs_rmapi_report_pgraph_rc_overflow(
+                    gpu_id,
+                    runtime_gen,
+                    sample.inst_ptr,
+                    sample.xid_code,
+                    sample.ex_mask,
+                    sample.detail,
+                    sample.warp_esr,
+                    batch.dropped(),
+                );
+            }
         }
         #[cfg(nv_rs_edu_guest)]
-        let _ = pending;
+        let _ = (gpu_id, runtime_gen, batch);
     }
 }
 
@@ -1424,6 +1608,7 @@ impl LiveEngine {
                 && unsafe { crate::ga10x_events::gv100_alone(raw, self.pci, self.gpu_id) } == 0
             {
                 self.irq_handle = raw;
+                register_live_irq_handle(self.gpu_id, raw);
             }
             return;
         }
@@ -1468,6 +1653,7 @@ impl LiveEngine {
                     self.bound_irq_handle = raw;
                     self.bound_irq_gen = r#gen;
                     self.irq_handle = raw;
+                    register_live_irq_handle(self.gpu_id, raw);
                     let arm_err = unsafe { nv_rs_irq_arm(raw) };
                     if arm_err != 0 {
                         unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, arm_err as u32) };
@@ -1485,6 +1671,7 @@ impl LiveEngine {
     /// Disarms all PMC interrupts and quiesces the bound Linux IRQ handle before teardown.
     #[inline(never)]
     pub fn disarm_pgraph_irq(&mut self) {
+        register_live_irq_handle(self.gpu_id, core::ptr::null_mut());
         if !self.irq_handle.is_null() {
             let handle = self.irq_handle;
             self.irq_handle = core::ptr::null_mut();
@@ -1498,23 +1685,26 @@ impl LiveEngine {
         self.irq_armed = false;
     }
 
-    /// Temporarily quiesces the bound Linux IRQ handle (`disable_irq` + `synchronize_irq`)
-    /// so RC recovery never accesses `LiveEngine` or PGRAPH registers concurrently with
-    /// `live_irq_top` / `live_irq_thread`. Returns `true` when the handle should be rearmed
-    /// via [`Self::rearm_irq_after_rc`] after recovery completes.
+    /// Rebuilds the storm-guarded PGRAPH servicer state while the Linux IRQ line is
+    /// quiesced by the caller (without calling `nv_rs_irq_arm`), so the subsequent
+    /// post-borrow `rearm_irq_handle` can unmask a recovered or previously stuck servicer.
     #[inline(never)]
-    pub fn quiesce_irq_for_rc(&mut self) -> bool {
-        if self.irq_handle.is_null() {
-            return false;
+    pub fn refresh_pgraph_irq_servicer(&mut self, only_if_stuck: bool) {
+        if !self.active || self.pci.is_null() || !unsafe { nv_rs_live_pci_irq() } {
+            return;
         }
-        unsafe { nv_rs_irq_quiesce(self.irq_handle) == 0 }
-    }
-
-    /// Rearms the bound Linux IRQ handle after [`Self::quiesce_irq_for_rc`].
-    #[inline(never)]
-    pub fn rearm_irq_after_rc(&mut self) {
-        if !self.irq_handle.is_null() {
-            let _ = unsafe { nv_rs_irq_arm(self.irq_handle) };
+        if only_if_stuck
+            && self.irq_servicer.active_mask != 0
+            && self.irq_servicer.stuck_mask == 0
+        {
+            return;
+        }
+        let mut servicer = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+        let _ = StormGuardedServicer::mask_all(self);
+        let _ = servicer.thread_service(self);
+        self.irq_servicer = servicer;
+        if self.irq_servicer.active_mask == 0 || self.irq_servicer.stuck_mask != 0 {
+            unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, self.irq_servicer.stuck_mask) };
         }
     }
 
@@ -1552,9 +1742,9 @@ impl LiveEngine {
     /// explicitly to a disarmed failed-IRQ state instead of leaving PGRAPH silently masked
     /// while `irq_armed` stays true.
     #[inline(never)]
-    fn irq_thread_service(&mut self) -> Option<PendingPgraphRcFault> {
+    fn irq_thread_service(&mut self, batch: &mut FatalFaultBatch) -> (u32, u64) {
         if !self.irq_armed || self.pci.is_null() {
-            return None;
+            return (0, 0);
         }
         let mut last_err = status::OK;
         let mut outcome = ServiceOutcome::default();
@@ -1564,7 +1754,11 @@ impl LiveEngine {
                 unsafe { nv_rs_os_busy_us(50) };
             }
             let mut servicer = self.irq_servicer;
-            match servicer.thread_service_into(self, &mut outcome) {
+            match servicer.thread_service_into_with_sink(
+                self,
+                &mut outcome,
+                &mut |summary, xid| batch.record(summary, xid),
+            ) {
                 Ok(()) => {
                     self.irq_servicer = servicer;
                     succeeded = true;
@@ -1590,15 +1784,7 @@ impl LiveEngine {
                 }
             }
         }
-        let pending_rc = (outcome.fatal_xid != 0).then_some(PendingPgraphRcFault {
-            gpu_id: self.gpu_id,
-            runtime_gen: self.runtime_gen,
-            inst_ptr: outcome.fatal_inst_ptr,
-            xid_code: outcome.fatal_xid,
-            ex_mask: outcome.pgraph_exception,
-            detail: outcome.pgraph_exception_detail,
-            warp_esr: outcome.pgraph_warp_esr,
-        });
+        let meta = (self.gpu_id, self.runtime_gen);
         if succeeded {
             if outcome.stuck_mask != 0 {
                 unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, outcome.stuck_mask) };
@@ -1606,7 +1792,7 @@ impl LiveEngine {
                     self.irq_armed = false;
                 }
             }
-            return pending_rc;
+            return meta;
         }
         let failed_mask = self.irq_servicer.active_mask;
         self.irq_servicer.stuck_mask |= failed_mask;
@@ -1624,7 +1810,7 @@ impl LiveEngine {
                 },
             );
         }
-        pending_rc
+        meta
     }
 
     fn rd32(&self, offset: u64) -> u32 {
@@ -8411,11 +8597,17 @@ impl LiveEngine {
         self.flush_bus_checked().is_ok() && ok && intr_cleared
     }
 
-    /// Clears post-fault HUB/PFIFO/PGRAPH exception interrupts, resets stuck PGRAPH ctxsw
-    /// state, preempts `runlist`, and drains PGRAPH back to idle.
+    /// Clears post-fault PFIFO/PGRAPH (and, when `cancel_mmu_faults` is true, HUB MMU)
+    /// exception interrupts, resets stuck PGRAPH ctxsw state, preempts `runlist`, and
+    /// drains PGRAPH back to idle. Does NOT rearm the Linux IRQ handle; the caller
+    /// rearms after dropping `&mut LiveEngine`.
     /// Returns `(gr_status_0x400700, fecs_ctx_0x409b00, eng_status_0x2640)`.
     #[inline(never)]
-    pub fn rc_clear_engine_faults(&mut self, runlist: u32) -> (u32, u32, u32) {
+    pub fn rc_clear_engine_faults(
+        &mut self,
+        runlist: u32,
+        cancel_mmu_faults: bool,
+    ) -> (u32, u32, u32) {
         if !self.active || self.pci.is_null() {
             return (0, 0, 0);
         }
@@ -8427,30 +8619,35 @@ impl LiveEngine {
         }
         self.wr32(SCHED_DISABLE_REG, sched | rl_bit);
 
-        // 2. Cancel any remaining stalled replayable faults if HUB fault bit (bit 9) is asserted,
-        //    and clear `NV_PFB_PRI_MMU_FAULT_STATUS` (`0x100e60` bit 31 = VALID_CLEAR).
-        let pmc0 = self.rd32(0x100);
-        if pmc0 != u32::MAX && (pmc0 & 0x200) != 0 {
-            for _ in 0..10_000 {
-                let v = self.rd32(0x10_0c80);
-                if v == u32::MAX || (v & 0x00ff_0000) != 0 {
-                    break;
+        // 2. For MMU-fault recovery (`cancel_mmu_faults == true`), cancel any remaining
+        //    stalled replayable faults if HUB fault bit (bit 9) is asserted, and clear
+        //    `NV_PFB_PRI_MMU_FAULT_STATUS` (`0x100e60` bit 31 = VALID_CLEAR). For pure
+        //    PGRAPH exceptions (Xid 13), skip global replay cancellation so unrelated
+        //    workloads' pending replayable MMU faults are not cancelled.
+        if cancel_mmu_faults {
+            let pmc0 = self.rd32(0x100);
+            if pmc0 != u32::MAX && (pmc0 & 0x200) != 0 {
+                for _ in 0..10_000 {
+                    let v = self.rd32(0x10_0c80);
+                    if v == u32::MAX || (v & 0x00ff_0000) != 0 {
+                        break;
+                    }
+                }
+                self.wr32(0x10_0cb8, 0);
+                self.wr32(0x10_0cec, 0);
+                // TRIGGER | ALL_VA | ALL_PDB | REPLAY_CANCEL_GLOBAL (4<<3) | SYS_MEMBAR | ACK_GLOBALLY
+                self.wr32(0x10_0cbc, 0x8000_00e3);
+                for _ in 0..10_000 {
+                    let v = self.rd32(0x10_0c80);
+                    if v == u32::MAX || (v & 0x8000) != 0 {
+                        break;
+                    }
                 }
             }
-            self.wr32(0x10_0cb8, 0);
-            self.wr32(0x10_0cec, 0);
-            // TRIGGER | ALL_VA | ALL_PDB | REPLAY_CANCEL_GLOBAL (4<<3) | SYS_MEMBAR | ACK_GLOBALLY
-            self.wr32(0x10_0cbc, 0x8000_00e3);
-            for _ in 0..10_000 {
-                let v = self.rd32(0x10_0c80);
-                if v == u32::MAX || (v & 0x8000) != 0 {
-                    break;
-                }
+            let fstat = self.rd32(0x10_0e60);
+            if fstat != 0 && fstat != u32::MAX {
+                self.wr32(0x10_0e60, 0x8000_0000);
             }
-        }
-        let fstat = self.rd32(0x10_0e60);
-        if fstat != 0 && fstat != u32::MAX {
-            self.wr32(0x10_0e60, 0x8000_0000);
         }
         self.rc_clear_pgraph_exceptions();
 
@@ -8516,21 +8713,24 @@ impl LiveEngine {
 
         // 5. Clear PFIFO engine fault state (`_nv028142rm`: `0x2a30 + eng*4 = 0`;
         //    `_nv028126rm` / `_nv028124rm`: `0x262c = 1 << runlist`), clear
-        //    `NV_PFB_PRI_MMU_FAULT_STATUS` (`0x100e60`), and invalidate MMU TLB.
+        //    `NV_PFB_PRI_MMU_FAULT_STATUS` (`0x100e60`, when `cancel_mmu_faults`), and
+        //    invalidate MMU TLB. Keep Linux IRQ quiesced until recovery finishes.
         self.wr32(eng_reg, 0);
         self.wr32(0x262c, rl_bit);
-        if self.rd32(0x10_0e60) != 0 {
-            self.wr32(0x10_0e60, 0x8000_0000);
-        }
         self.wr32(MMU_INVALIDATE_PDB_REG, 0);
         self.wr32(MMU_INVALIDATE_UPPER_REG, 0);
-        // Global HUB + GPC TLB invalidate + REPLAY_START_ACK_ALL so replayable faults
-        // are un-cancelled and all TLB entries are flushed.
-        self.wr32(MMU_INVALIDATE_REG, 0x8000_00d3);
-        for _ in 0..10_000 {
-            let v = self.rd32(MMU_INVALIDATE_REG);
-            if v == u32::MAX || v & 0x8000_0000 == 0 {
-                break;
+        if cancel_mmu_faults {
+            if self.rd32(0x10_0e60) != 0 {
+                self.wr32(0x10_0e60, 0x8000_0000);
+            }
+            // Global HUB + GPC TLB invalidate + REPLAY_START_ACK_ALL so replayable faults
+            // are un-cancelled and all TLB entries are flushed.
+            self.wr32(MMU_INVALIDATE_REG, 0x8000_00d3);
+            for _ in 0..10_000 {
+                let v = self.rd32(MMU_INVALIDATE_REG);
+                if v == u32::MAX || v & 0x8000_0000 == 0 {
+                    break;
+                }
             }
         }
         self.wr32(MMU_INVALIDATE_REG, 0x8000_00c3);
@@ -8541,7 +8741,6 @@ impl LiveEngine {
             }
         }
         self.flush_bus();
-        self.arm_pgraph_irq();
 
         // 6. Preempt the runlist (`0x2638`) and re-enable scheduling (`0x2630`).
         self.wr32(RUNLIST_PREEMPT_REG, rl_bit);
@@ -11586,11 +11785,9 @@ impl LiveEnginePool {
     }
 
     #[inline(never)]
-    pub fn service_all_interrupts(&mut self) {
-        for eng in self.engines.iter_mut() {
-            if eng.active {
-                eng.service_interrupts();
-            }
+    pub fn service_interrupts_for_gpu(&mut self, gpu_id: u32) {
+        if let Some(eng) = self.by_gpu_mut(gpu_id) {
+            eng.service_interrupts();
         }
     }
 
@@ -12730,6 +12927,19 @@ mod tests {
         _ex_mask: u32,
         _detail: u32,
         _warp_esr: u32,
+    ) {
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_rmapi_report_pgraph_rc_overflow(
+        _gpu_id: u32,
+        _runtime_gen: u64,
+        _inst_ptr: u64,
+        _xid_code: u32,
+        _ex_mask: u32,
+        _detail: u32,
+        _warp_esr: u32,
+        _dropped: u32,
     ) {
     }
 

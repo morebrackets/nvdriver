@@ -1748,8 +1748,11 @@ unsafe extern "C" fn chain_unmask(ctx: *mut c_void) -> i32 {
             Some(inner) => (inner.unmask)(e.inner_ctx),
             None => 0,
         };
-        if r == 0 && e.mask.load(Ordering::Acquire) != 0 {
-            e.unmask_hw();
+        if e.mask.load(Ordering::Acquire) != 0 {
+            // Even when the inner stall servicer refuses unmask (e.g. PGRAPH is
+            // quarantined by the storm breaker), restore and keep the shared Linux IRQ
+            // line armed so healthy GV100 non-stall RM completion events keep firing.
+            return e.unmask_hw();
         }
         r
     }

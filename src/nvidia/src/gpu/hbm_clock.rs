@@ -633,12 +633,14 @@ fn set_gv100_hbm_ndiv_guarded<R: RegisterIo>(
                 Err(ProgramCoeffErr::PreWriteBusy) if refused.is_some() => {
                     Some((HbmUnlockStatus::FailedRolledBack, refused, None))
                 }
-                Err(ProgramCoeffErr::PreWriteBusy) => Some((
+                Err(_) if refused.is_some() => {
+                    Some((HbmUnlockStatus::FailedRolledBack, refused, None))
+                }
+                Err(_) => Some((
                     HbmUnlockStatus::FailedUnverified { from },
                     refused,
                     Some(from),
                 )),
-                Err(_) => Some((HbmUnlockStatus::FailedUnverified { from }, refused, None)),
             }
         }
     }
@@ -1413,6 +1415,17 @@ const fn effective_user_target_ndiv(requested_ndiv: u8, session: &HbmSession) ->
     }
 }
 
+#[inline]
+const fn satisfies_pending_backoff(session: &HbmSession, effective_ndiv: u8) -> bool {
+    if effective_ndiv >= session.backoff.active_ndiv {
+        return false;
+    }
+    match next_lower_hbm_ndiv(session.backoff.active_ndiv) {
+        Some(rung) => effective_ndiv <= rung,
+        None => false,
+    }
+}
+
 impl HbmDeferredStep {
     pub const fn new() -> Self {
         Self {
@@ -1479,6 +1492,7 @@ impl HbmDeferredStep {
         if self.suppressed_effective_ndiv == Some(effective) {
             return;
         }
+        let satisfies_safety = satisfies_pending_backoff(session, effective);
         if let Some(pending) = self.pending_user_ndiv {
             if requested_ndiv == pending {
                 return;
@@ -1492,11 +1506,22 @@ impl HbmDeferredStep {
                 }
                 self.pending_user_ndiv = None;
                 self.pending_user_explicit = false;
-            } else {
+            } else if !self.pending_backoff || satisfies_safety {
                 self.pending_user_ndiv = Some(requested_ndiv);
                 self.pending_user_explicit = false;
                 if !self.pending_backoff {
                     self.pending_backoff_reasons = 0;
+                }
+            } else {
+                // Pending ECC safety backoff is active and the passive replacement does
+                // not reach the required safety rung: withdraw any stale user request
+                // without dropping the backoff, and prevent passive polling from undoing it.
+                self.pending_user_ndiv = None;
+                self.pending_user_explicit = false;
+                if effective < session.backoff.active_ndiv {
+                    session.backoff.user_ndiv = requested_ndiv;
+                } else {
+                    self.suppressed_effective_ndiv = Some(effective);
                 }
             }
             return;
@@ -1505,11 +1530,20 @@ impl HbmDeferredStep {
             if effective == session.backoff.active_ndiv {
                 session.backoff.user_ndiv = requested_ndiv;
                 session.backoff.ceiling_ndiv = effective;
+            } else if self.pending_backoff && !satisfies_safety {
+                // Passive settings change (e.g. removing a per-BDF override) must not
+                // erase an already queued ECC backoff unless it reaches the safety rung.
+                if effective < session.backoff.active_ndiv {
+                    session.backoff.user_ndiv = requested_ndiv;
+                } else {
+                    self.suppressed_effective_ndiv = Some(effective);
+                }
             } else {
                 self.pending_user_ndiv = Some(requested_ndiv);
                 self.pending_user_explicit = false;
-                self.pending_backoff = false;
-                self.pending_backoff_reasons = 0;
+                if !self.pending_backoff {
+                    self.pending_backoff_reasons = 0;
+                }
             }
         }
     }
@@ -1526,12 +1560,9 @@ impl HbmDeferredStep {
     ///   stay queued while ALSO retaining `pending_backoff` in case the decrease is withdrawn
     ///   before quiescence; once applied cleanly to `<= required_rung`, `pending_backoff` clears.
     pub fn record_instability(&mut self, session: &mut HbmSession, reason_mask: u32) {
-        let required_rung = next_lower_hbm_ndiv(session.backoff.active_ndiv);
         if let Some(pending) = self.pending_user_ndiv {
             let eff = effective_user_target_ndiv(pending, session);
-            let satisfies_safety =
-                eff < session.backoff.active_ndiv && required_rung.is_some_and(|rung| eff <= rung);
-            if !satisfies_safety {
+            if !satisfies_pending_backoff(session, eff) {
                 if eff < session.backoff.active_ndiv {
                     // Weaker decrease (e.g. 82 -> 80 while safety rung is 78): record the
                     // user's choice so passive polling won't re-raise after the 82 -> 78 step.
@@ -4456,6 +4487,70 @@ mod tests {
         assert_eq!(out.status, HbmUnlockStatus::FailedRolledBack);
         assert_eq!(sess.state, HbmSessionState::RolledBack);
         assert_eq!(sess.backoff.active_ndiv, 74);
+        assert_eq!(deferred.pending_rollback, None);
+    }
+
+    #[test]
+    fn hbm_deferred_step_passive_map_removal_preserves_pending_ecc_backoff_and_failed_rollback_enqueues_retry(
+    ) {
+        let mut mock = MockGv100::new(65);
+        let (mut sess, _) = HbmSession::begin(&mut mock, 82, |_| {});
+        assert_eq!(sess.backoff.active_ndiv, 82);
+        let mut deferred = HbmDeferredStep::new();
+
+        // Queue ECC backoff (required rung = 78).
+        deferred.record_instability(&mut sess, HbmBackoffReason::EccDbe.bit());
+        assert!(deferred.pending_backoff);
+
+        // Passive fallback to 80 (e.g. removing per-BDF override while global target is 80)
+        // is weaker than safety rung 78: must NOT erase pending_backoff or queue 80 ahead of it.
+        deferred.record_user_request(80, &mut sess);
+        assert!(deferred.pending_backoff);
+        assert_eq!(deferred.pending_user_ndiv, None);
+        assert_eq!(sess.backoff.user_ndiv, 80);
+
+        // Now fail BOTH target write and immediate rollback with lock failure (not PreWriteBusy):
+        // deferred rollback must still be queued so a later idle tick can recover once lock clears.
+        struct FailFirstTwoWrites {
+            base: MockGv100,
+            writes: usize,
+        }
+        impl RegisterIo for FailFirstTwoWrites {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.base.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == HBMPLL_COEFF_MC {
+                    self.writes += 1;
+                    self.base.cfg = if self.writes <= 2 {
+                        [0; FBPA_COUNT]
+                    } else {
+                        [CFG_PLL_LOCK; FBPA_COUNT]
+                    };
+                }
+                self.base.write32(offset, value)
+            }
+        }
+        let mut flaky = FailFirstTwoWrites {
+            base: mock,
+            writes: 0,
+        };
+        let out = deferred
+            .poll_and_apply_quiesced(&mut sess, &mut flaky, true, |_, _| true, |_| {})
+            .expect("step should run");
+        assert!(matches!(
+            out.status,
+            HbmUnlockStatus::FailedUnverified { .. }
+        ));
+        assert_eq!(sess.state, HbmSessionState::ClockUnknown);
+        assert!(deferred.pending_rollback.is_some());
+
+        // Next quiescent tick recovers the deferred rollback and restores ClockUnknown -> RolledBack.
+        let out2 = deferred
+            .poll_and_apply_quiesced(&mut sess, &mut flaky, true, |_, _| true, |_| {})
+            .expect("deferred rollback retry should run");
+        assert_eq!(out2.status, HbmUnlockStatus::FailedRolledBack);
+        assert_eq!(sess.state, HbmSessionState::RolledBack);
         assert_eq!(deferred.pending_rollback, None);
     }
 }

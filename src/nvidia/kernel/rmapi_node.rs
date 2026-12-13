@@ -3583,6 +3583,8 @@ struct HbmInstabilitySlot {
     gpu_id: AtomicU32,
     epoch: AtomicU32,
     reason_mask: AtomicU32,
+    sched_pause_mask: AtomicU32,
+    clock_unknown: core::sync::atomic::AtomicBool,
 }
 
 impl HbmInstabilitySlot {
@@ -3591,6 +3593,8 @@ impl HbmInstabilitySlot {
             gpu_id: AtomicU32::new(0),
             epoch: AtomicU32::new(0),
             reason_mask: AtomicU32::new(0),
+            sched_pause_mask: AtomicU32::new(0),
+            clock_unknown: core::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -3645,6 +3649,44 @@ pub(crate) fn take_hbm_instability_reasons(gpu_id: u32) -> u32 {
     hbm_instability_slot(gpu_id, false)
         .map(|slot| slot.reason_mask.swap(0, Ordering::AcqRel))
         .unwrap_or(0)
+}
+
+#[inline]
+pub(crate) fn hbm_sched_pause_mask(gpu_id: u32) -> u32 {
+    hbm_instability_slot(gpu_id, false)
+        .map(|slot| slot.sched_pause_mask.load(Ordering::Acquire))
+        .unwrap_or(0)
+}
+
+#[inline]
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn set_hbm_sched_pause_mask(gpu_id: u32, mask: u32) {
+    if let Some(slot) = hbm_instability_slot(gpu_id, mask != 0) {
+        slot.sched_pause_mask.store(mask, Ordering::Release);
+    }
+}
+
+#[inline]
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn hbm_clock_unknown(gpu_id: u32) -> bool {
+    hbm_instability_slot(gpu_id, false)
+        .map(|slot| slot.clock_unknown.load(Ordering::Acquire))
+        .unwrap_or(false)
+}
+
+#[inline]
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn set_hbm_clock_unknown(gpu_id: u32, unknown: bool) {
+    if let Some(slot) = hbm_instability_slot(gpu_id, unknown) {
+        slot.clock_unknown.store(unknown, Ordering::Release);
+    }
+}
+
+/// Returns the `NV_PFIFO_SCHED_DISABLE` (`0x2630`) bits currently held by RMAPI/CE
+/// recovery on `gpu_id`. Caller must hold `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn hbm_other_sched_held_mask(gpu_id: u32) -> u32 {
+    unsafe { (&*ptr::addr_of!(LIVE_ENGINES)).other_sched_held_mask(gpu_id) }
 }
 
 /// Per-GPU enforced power limit in mW (`#136`: updated when `nvidia-smi -pl` executes `0x2080e61e`,

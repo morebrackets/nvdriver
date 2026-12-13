@@ -1003,7 +1003,8 @@ impl nv_rs_core::gpu::gv100_ce_scrub::ScrubCeHw for LiveScrubCeIo<'_> {
         ))
     }
     fn keep_sched_disabled(&self, runlist: u32) -> bool {
-        self.engine.ce_topo_hw_dirty && (6..=12).contains(&runlist)
+        (self.engine.ce_topo_hw_dirty && (6..=12).contains(&runlist))
+            || ((self.engine.hbm_sched_held() >> (runlist & 31)) & 1) != 0
     }
     fn busy_us(&mut self, us: u32) {
         unsafe { nv_rs_os_busy_us(us) };
@@ -1534,6 +1535,19 @@ impl LiveEngine {
                     failed_mask
                 },
             );
+        }
+    }
+
+    /// Returns `NV_PFIFO_SCHED_DISABLE` (`0x2630`) bits currently held paused by HBM
+    /// reclocking on this GPU. All callers run under `nv_rs_rmapi_lock`.
+    fn hbm_sched_held(&self) -> u32 {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            crate::rmapi_node::hbm_sched_pause_mask(self.gpu_id)
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            0
         }
     }
 
@@ -7116,11 +7130,21 @@ impl LiveEngine {
                         } else {
                             runlist_clean = false;
                         }
-                        scheduler_clean = match self.pci_read32_checked(SCHED_DISABLE_REG) {
-                            Ok(sched) if sched != u32::MAX && (sched >> 20) != 0xbad => self
-                                .pci_write32_checked(SCHED_DISABLE_REG, sched & !self.used_runlists)
-                                .is_ok(),
-                            _ => false,
+                        let hbm_held = self.hbm_sched_held();
+                        let clear_mask = if runlist_clean {
+                            self.used_runlists & !hbm_held
+                        } else {
+                            0
+                        };
+                        scheduler_clean = if clear_mask == 0 {
+                            true
+                        } else {
+                            match self.pci_read32_checked(SCHED_DISABLE_REG) {
+                                Ok(sched) if sched != u32::MAX && (sched >> 20) != 0xbad => self
+                                    .pci_write32_checked(SCHED_DISABLE_REG, sched & !clear_mask)
+                                    .is_ok(),
+                                _ => false,
+                            }
                         };
                     }
                     _ => {
@@ -8370,7 +8394,8 @@ impl LiveEngine {
         if saved_intr_en == u32::MAX {
             let cur_sched = self.rd32(SCHED_DISABLE_REG);
             if cur_sched != u32::MAX {
-                self.wr32(SCHED_DISABLE_REG, cur_sched & !rl_bit);
+                let clear = rl_bit & !self.hbm_sched_held();
+                self.wr32(SCHED_DISABLE_REG, cur_sched & !clear);
             }
             return (u32::MAX, u32::MAX, u32::MAX);
         }
@@ -8462,7 +8487,8 @@ impl LiveEngine {
         }
         let sched = self.rd32(SCHED_DISABLE_REG);
         if sched != u32::MAX {
-            self.wr32(SCHED_DISABLE_REG, sched & !rl_bit);
+            let clear = rl_bit & !self.hbm_sched_held();
+            self.wr32(SCHED_DISABLE_REG, sched & !clear);
         }
 
         // 5. Acknowledge PFIFO runlist and top-level PFIFO interrupts.
@@ -9741,7 +9767,8 @@ impl Engine for LiveEngine {
                 let sched = self.rd32(SCHED_DISABLE_REG);
                 self.wr32(SCHED_DISABLE_REG, sched | rl_bit);
                 self.clear_pfifo_pbdma_intrs();
-                self.wr32(SCHED_DISABLE_REG, sched & !rl_bit);
+                let clear = rl_bit & !self.hbm_sched_held();
+                self.wr32(SCHED_DISABLE_REG, (sched | rl_bit) & !clear);
                 self.flush_bus();
                 return status::OK;
             }
@@ -9843,7 +9870,8 @@ impl Engine for LiveEngine {
         if !preempted {
             let cur_sched = self.rd32(SCHED_DISABLE_REG);
             if cur_sched != u32::MAX {
-                self.wr32(SCHED_DISABLE_REG, cur_sched & !rl_bit);
+                let clear = rl_bit & !self.hbm_sched_held();
+                self.wr32(SCHED_DISABLE_REG, cur_sched & !clear);
                 self.flush_bus();
             }
             return NvStatus(0x65); // NV_ERR_TIMEOUT
@@ -9853,7 +9881,8 @@ impl Engine for LiveEngine {
         let Some(ctx_phys) = self.alloc_vram(0x1000, 0x1000) else {
             let cur_sched = self.rd32(SCHED_DISABLE_REG);
             if cur_sched != u32::MAX {
-                self.wr32(SCHED_DISABLE_REG, cur_sched & !rl_bit);
+                let clear = rl_bit & !self.hbm_sched_held();
+                self.wr32(SCHED_DISABLE_REG, cur_sched & !clear);
                 self.flush_bus();
             }
             return status::NO_MEMORY;
@@ -9888,7 +9917,8 @@ impl Engine for LiveEngine {
         let ramfc_ac = self.pramin_read32(instance.address + 0xac);
         self.pramin_write32(instance.address + 0xac, ramfc_ac | 0x1_0000);
         self.flush_bus();
-        self.wr32(SCHED_DISABLE_REG, sched & !rl_bit);
+        let clear = rl_bit & !self.hbm_sched_held();
+        self.wr32(SCHED_DISABLE_REG, (sched | rl_bit) & !clear);
         self.flush_bus();
         status::OK
     }
@@ -10936,7 +10966,28 @@ impl LiveEnginePool {
         }
     }
 
+    /// Returns `NV_PFIFO_SCHED_DISABLE` (`0x2630`) bits currently held by RMAPI/CE
+    /// recovery on `gpu_id` so HBM pause release never clears bits owned by CE/RC recovery.
+    #[cfg(not(nv_rs_edu_guest))]
+    pub fn other_sched_held_mask(&self, gpu_id: u32) -> u32 {
+        let Some(eng) = self.engines.iter().find(|e| e.active && e.gpu_id == gpu_id) else {
+            return 0;
+        };
+        let mut mask = eng.scrub_ce.pending_sched_restore_mask | eng.ce_topo_async_sched_restore_mask;
+        if eng.ce_topo_hw_dirty {
+            // Async CE runlists 6..=12 (`GV100_ASYNC_CE_RUNLIST_MASK`).
+            mask |= 0x1fc0;
+        }
+        if eng.ce_topo_gr0_sched_restore == Some(true) {
+            mask |= 1;
+        }
+        mask
+    }
+
     fn restore_sched_disable_bit(eng: &LiveEngine, bit: u32, disabled: bool) -> bool {
+        if !disabled && (eng.hbm_sched_held() & bit) != 0 {
+            return false;
+        }
         let Some(sched_now) = Self::read_bar0_valid(eng, SCHED_DISABLE_REG) else {
             return false;
         };
@@ -11171,7 +11222,8 @@ impl LiveEnginePool {
                                 if switched {
                                     // Honor any outstanding channel RC scheduler-disable holds:
                                     // never clear a bit still owned by RC recovery.
-                                    let rc_held = eng.scrub_ce.pending_sched_restore_mask;
+                                    let rc_held =
+                                        eng.scrub_ce.pending_sched_restore_mask | eng.hbm_sched_held();
                                     let confirmed_async = exposed_async & !rc_held;
                                     let gr0_restore = if (rc_held & 1) == 0 {
                                         eng.ce_topo_gr0_sched_restore
@@ -11254,7 +11306,10 @@ impl LiveEnginePool {
                                     // Unconfirmed reset: keep `ce_topo_hw_dirty` and
                                     // `ce_topo_switch_pending` set with CE runlists stopped;
                                     // restore GR0 only when not held by channel RC recovery.
-                                    if (eng.scrub_ce.pending_sched_restore_mask & 1) == 0
+                                    if ((eng.scrub_ce.pending_sched_restore_mask
+                                        | eng.hbm_sched_held())
+                                        & 1)
+                                        == 0
                                         && Self::restore_sched_disable_bit(
                                             eng,
                                             1,
@@ -11268,7 +11323,7 @@ impl LiveEnginePool {
                                 // Preempt or disable confirmation failed: restore prior scheduling
                                 // bits not currently held by channel RC recovery and verify before
                                 // treating hardware as clean.
-                                let rc_held = eng.scrub_ce.pending_sched_restore_mask;
+                                let rc_held = eng.scrub_ce.pending_sched_restore_mask | eng.hbm_sched_held();
                                 let restore_target = sched0 | rc_held;
                                 let verify_mask = disable_mask & !rc_held;
                                 let restore_after = if eng
@@ -11318,7 +11373,7 @@ impl LiveEnginePool {
                 // topology switch. GR0 is restored and resubmitted even while CE hardware is
                 // dirty so a failed CE reset does not leave graphics stalled.
                 if let Some(orig_gr0_disabled) = eng.ce_topo_gr0_sched_restore {
-                    if (eng.scrub_ce.pending_sched_restore_mask & 1) == 0
+                    if ((eng.scrub_ce.pending_sched_restore_mask | eng.hbm_sched_held()) & 1) == 0
                         && Self::restore_sched_disable_bit(eng, 1, orig_gr0_disabled)
                     {
                         Self::finish_gr0_sched_restore(eng, orig_gr0_disabled);
@@ -11327,7 +11382,7 @@ impl LiveEnginePool {
                 if !eng.ce_topo_hw_dirty && eng.ce_topo_async_sched_restore_mask != 0 {
                     // Do not prune deferred masks against an uncommitted target topology:
                     // obsolete obligations are discarded only when a new topology commits.
-                    let rc_held = eng.scrub_ce.pending_sched_restore_mask;
+                    let rc_held = eng.scrub_ce.pending_sched_restore_mask | eng.hbm_sched_held();
                     let ready = eng.ce_topo_async_sched_restore_mask & !rc_held;
                     if ready != 0 {
                         if let Some(sched_now) = Self::read_bar0_valid(eng, SCHED_DISABLE_REG) {
@@ -11347,7 +11402,7 @@ impl LiveEnginePool {
                     }
                 }
                 if !eng.ce_topo_hw_dirty && eng.ce_topo_deferred_resubmit_mask != 0 {
-                    let rc_held = eng.scrub_ce.pending_sched_restore_mask;
+                    let rc_held = eng.scrub_ce.pending_sched_restore_mask | eng.hbm_sched_held();
                     let gr0_mask = if eng.ce_topo_gr0_sched_restore.is_some() {
                         !1u32
                     } else {
@@ -11363,7 +11418,7 @@ impl LiveEnginePool {
                     }
                 }
                 if eng.ce_topo_resubmit_mask != 0 {
-                    let rc_held = eng.scrub_ce.pending_sched_restore_mask;
+                    let rc_held = eng.scrub_ce.pending_sched_restore_mask | eng.hbm_sched_held();
                     let mut remaining = 0u32;
                     for rl in 0..13u32 {
                         let bit = 1u32 << rl;

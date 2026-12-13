@@ -3981,12 +3981,21 @@ impl<A: RmAlloc> Table<A> {
     ///    of the faulting TSG so `libcuda` observes `CUDA_ERROR_ILLEGAL_ADDRESS` (700)
     ///    without hanging.
     ///
-    /// Returns `true` if a live channel on `gpu` currently owns `instance_address`.
+    fn is_live_rc_channel(ch: &Channel, gpu: u32, instance_address: u64) -> bool {
+        !ch.retire_pending
+            && ch.client != 0
+            && ch.group != 0
+            && ch.gpu == gpu
+            && ch.instance.address == instance_address
+    }
+
+    /// Returns `true` if a live (non-retiring) channel on `gpu` currently owns
+    /// `instance_address` and resolves to an active TSG.
     pub fn has_live_instance(&self, gpu: u32, instance_address: u64) -> bool {
-        self.channels
-            .iter()
-            .flatten()
-            .any(|ch| ch.gpu == gpu && ch.instance.address == instance_address)
+        self.channels.iter().flatten().any(|ch| {
+            Self::is_live_rc_channel(ch, gpu, instance_address)
+                && self.group(ch.client, ch.group).is_some()
+        })
     }
 
     /// Returns `Some((fault_chid, group_id, runlist, notified_channels))`.
@@ -4001,18 +4010,18 @@ impl<A: RmAlloc> Table<A> {
     ) -> Option<(u32, u32, u32, u32)> {
         let mut found: Option<(u32, u32, u32, u32)> = None;
         for ch in self.channels.iter().flatten() {
-            if ch.gpu == gpu && ch.instance.address == instance_address {
+            if Self::is_live_rc_channel(ch, gpu, instance_address) {
                 found = Some((ch.client, ch.group, ch.id, ch.runlist));
                 break;
             }
         }
         let (client, group_handle, fault_chid, runlist) = found?;
-        let group_id = self.group(client, group_handle).map_or(0, |g| g.id);
+        let group_id = self.group(client, group_handle)?.id;
 
-        // 1. Disable all channels in the faulting TSG and remove them from the runlist.
+        // 1. Disable all live channels in the faulting TSG and remove them from the runlist.
         for idx in 0..self.channels.len() {
             if let Some(ch) = self.channels[idx].as_mut() {
-                if ch.client == client && ch.group == group_handle {
+                if !ch.retire_pending && ch.client == client && ch.group == group_handle {
                     let chid = ch.id;
                     ch.enabled = false;
                     ch.on_runlist = false;
@@ -4028,7 +4037,7 @@ impl<A: RmAlloc> Table<A> {
         let _ = engine.preempt_group(gpu, group_id, true, None);
         for idx in 0..self.channels.len() {
             if let Some(ch) = self.channels[idx].as_mut() {
-                if ch.client == client && ch.group == group_handle {
+                if !ch.retire_pending && ch.client == client && ch.group == group_handle {
                     let chid = ch.id;
                     ch.bound = false;
                     let _ = engine.unbind(gpu, chid);
@@ -4049,7 +4058,7 @@ impl<A: RmAlloc> Table<A> {
         };
         let mut notified = 0u32;
         for ch in self.channels.iter_mut().flatten() {
-            if ch.client != client || ch.group != group_handle {
+            if ch.retire_pending || ch.client != client || ch.group != group_handle {
                 continue;
             }
             let Some(notifier) = ch.notifier else {

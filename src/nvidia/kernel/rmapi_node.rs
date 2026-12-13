@@ -3980,7 +3980,8 @@ unsafe fn rc_recover_fault_inner(
         } else {
             false
         };
-        let (stale, res, gr_st, fecs_ctx, eng_st, pci_for_note) = {
+        let mut follow_up_faults = crate::rmapi_engine::FatalFaultBatch::new();
+        let (stale, eng_runtime_gen, res, gr_st, fecs_ctx, eng_st, pci_for_note) = {
             let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) else {
                 if irq_quiesced {
                     let _ = crate::rmapi_engine::rearm_irq_handle(irq_handle);
@@ -3991,9 +3992,30 @@ unsafe fn rc_recover_fault_inner(
                 return 0;
             };
             if expected_runtime_gen != 0 && eng.runtime_gen != expected_runtime_gen {
-                (true, None, 0, 0, 0, eng.pci)
+                (true, eng.runtime_gen, None, 0, 0, 0, eng.pci)
             } else {
+                let cur_gen = eng.runtime_gen;
                 let node = &mut *ptr;
+                // Fallback sweep sentinel (`u64::MAX`) queued if a GPU's static RC ring
+                // saturated: resolve the currently loaded FECS context on this GPU so an
+                // active faulting channel is still recovered instead of hanging.
+                let target_inst_ptr = if inst_ptr == u64::MAX {
+                    let (gr_s, ctx_w, _) = eng.rc_diag_snapshot();
+                    let ctx_ptr = (ctx_w != u32::MAX && (ctx_w & 0x8000_0000) != 0)
+                        .then_some(u64::from(ctx_w & 0x0fff_ffff) << 12)
+                        .filter(|&p| p != 0);
+                    match ctx_ptr {
+                        Some(p)
+                            if (gr_s != 0 && gr_s != u32::MAX)
+                                && node.classes.channels.has_live_instance(gpu_id, p) =>
+                        {
+                            p
+                        }
+                        _ => 0,
+                    }
+                } else {
+                    inst_ptr
+                };
                 if xid_code == nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT
                     && let Some(gpu) = node.gpus.facts_mut(gpu_id)
                 {
@@ -4022,53 +4044,69 @@ unsafe fn rc_recover_fault_inner(
                     };
                     let _ = (&mut *ptr::addr_of_mut!(POISON_CTRL)).handle_poison_event(
                         source,
-                        Some((inst_ptr >> 12) as u32),
-                        inst_ptr,
+                        Some((target_inst_ptr >> 12) as u32),
+                        target_inst_ptr,
                     );
                 }
                 // For deferred PGRAPH faults (`expected_runtime_gen != 0`), resolve whether the
                 // faulting channel is still live BEFORE force-clearing PGRAPH ESRs or touching
-                // runlist scheduling, so a late worker for an already-closed channel never
-                // swallows another live channel's exception or disrupts shared runlist 0.
-                let deferred_miss = expected_runtime_gen != 0
-                    && !node.classes.channels.has_live_instance(gpu_id, inst_ptr);
+                // runlist scheduling, so a late worker for an already-closed or retiring channel
+                // never swallows another live channel's exception or disrupts shared runlist 0.
+                let deferred_miss = target_inst_ptr == 0
+                    || (expected_runtime_gen != 0
+                        && !node
+                            .classes
+                            .channels
+                            .has_live_instance(gpu_id, target_inst_ptr));
                 let (res, (gr_st, fecs_ctx, eng_st)) = if deferred_miss {
                     let diag = eng.rc_diag_snapshot();
                     if irq_quiesced {
-                        eng.refresh_pgraph_irq_servicer(true);
+                        eng.refresh_pgraph_irq_servicer(true, &mut follow_up_faults);
                     }
                     (None, diag)
                 } else {
-                    // First clear PGRAPH SM HWW exceptions so FECS can preempt the faulting TSG cleanly.
-                    eng.rc_clear_pgraph_exceptions();
+                    // First clear PGRAPH SM HWW exceptions so FECS can preempt the faulting TSG cleanly,
+                    // forwarding any distinct context's pending fatal fault into `follow_up_faults`.
+                    eng.rc_clear_pgraph_exceptions_into(target_inst_ptr, Some(&mut follow_up_faults));
                     let res = node.classes.channels.rc_recover_by_instance(
-                        eng, &mut os, gpu_id, inst_ptr, xid_code,
+                        eng, &mut os, gpu_id, target_inst_ptr, xid_code,
                         1, // NV2080_ENGINE_TYPE_GRAPHICS (`_nv030672rm(1) == 1`)
                     );
                     let cancel_mmu = xid_code != nv_rs_core::gpu::rc_recovery::xid::GR_EXCEPTION;
                     let diag = if let Some((_, _, rl, _)) = res {
-                        eng.rc_clear_engine_faults(rl, cancel_mmu)
+                        eng.rc_clear_engine_faults(
+                            rl,
+                            cancel_mmu,
+                            target_inst_ptr,
+                            Some(&mut follow_up_faults),
+                        )
                     } else {
-                        eng.rc_clear_engine_faults(0, cancel_mmu)
+                        eng.rc_clear_engine_faults(
+                            0,
+                            cancel_mmu,
+                            target_inst_ptr,
+                            Some(&mut follow_up_faults),
+                        )
                     };
                     if irq_quiesced {
-                        eng.refresh_pgraph_irq_servicer(false);
+                        eng.refresh_pgraph_irq_servicer(false, &mut follow_up_faults);
                     } else {
-                        eng.arm_pgraph_irq();
+                        eng.arm_pgraph_irq_capturing(Some(&mut follow_up_faults));
                     }
                     (res, diag)
                 };
-                (false, res, gr_st, fecs_ctx, eng_st, eng.pci)
+                (false, cur_gen, res, gr_st, fecs_ctx, eng_st, eng.pci)
             }
         };
-        // Rearm the quiesced Linux IRQ handle only AFTER `&mut LiveEngine` has been dropped
-        // and all engine recovery / diagnostic accesses have completed.
+        // Rearm the quiesced Linux IRQ handle and schedule any distinct follow-up fatal faults
+        // captured during recovery/refresh only AFTER `&mut LiveEngine` has been dropped.
         if irq_quiesced {
             let rearm_err = crate::rmapi_engine::rearm_irq_handle(irq_handle);
             if rearm_err != 0 {
                 crate::rmapi_engine::note_irq_rearm_failure(pci_for_note, rearm_err);
             }
         }
+        crate::rmapi_engine::schedule_pgraph_rc_batch(gpu_id, eng_runtime_gen, &follow_up_faults);
         if stale {
             if !stale_out.is_null() {
                 ptr::write(stale_out, true);
@@ -6045,13 +6083,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                 )
             {
                 let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
-                if let Some(target_gpu) =
-                    (&*node).escape_target_gpu_id(escape, top, params_slice)
-                {
-                    if cmd == 0x2080_1702 {
-                        (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
-                            .service_interrupts_for_gpu(target_gpu);
-                    } else {
+                if cmd != 0x2080_1702 {
+                    if let Some(target_gpu) =
+                        (&*node).escape_target_gpu_id(escape, top, params_slice)
+                    {
                         if matches!(
                             cmd,
                             0x2080_a618
@@ -6261,7 +6296,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                     if let Some(gid) =
                         (&*node).escape_target_gpu_id(escape, top, block(params, params_length))
                     {
-                        if cmd == 0x2080_e61e {
+                        if cmd == 0x2080_1702 {
+                            // Service pending PFIFO/PGRAPH interrupts only AFTER full RMAPI
+                            // client/object/class/param validation succeeded in `execute_full`.
+                            (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+                                .service_interrupts_for_gpu(gid);
+                        } else if cmd == 0x2080_e61e {
                             if let Some(f) = (&mut *node).gpus.facts_mut(gid) {
                                 set_gpu_power_limit_mw(gid, f.power_limit_mw);
                                 // GPUs without a live telemetry poll never refresh `power1_cap`, so

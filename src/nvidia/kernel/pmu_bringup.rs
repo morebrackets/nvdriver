@@ -3191,6 +3191,13 @@ fn run_runtime_engines(
                                         == pmu_pmgr::IdlePstateMode::Active
                                     {
                                         let (vbios_vmin, vbios_vmax) = vbios_vf_volt_bounds(vbios_vf);
+                                        // An explicit `CAP_SYS_ADMIN` RMAPI clock-lock floor above
+                                        // `DEFAULT_P0_GPC_NDIV` (e.g. `nvidia-smi -lgc 1530,1530`)
+                                        // acts as an explicit root opt-in (matching
+                                        // `v100_p0_gpc_ndiv=204`), while ranges with floor <=
+                                        // `DEFAULT_P0_GPC_NDIV` (e.g. `1425,1530`) preserve the
+                                        // automatic open-loop ceiling. All targets remain bounded
+                                        // below by live V/F rail voltage, thermal tier, and `-pl`.
                                         let raw_new_req_gpc = gpc_lock.clamp_active_ndiv(
                                             effective_v100_p0_gpc_ndiv(regs.pci_token(), vbios_vf),
                                         );
@@ -3230,16 +3237,20 @@ fn run_runtime_engines(
                                         let mut retune_khz = None;
                                         let mut retune_saved = None;
                                         let mut retune_failed = false;
-                                        // Never write above the active board-power governor cap on
-                                        // a direct retune (e.g. a lock-floor raise while `-pl` / TDP
-                                        // capping is active): let the board-power loop below ramp
-                                        // upward only when power headroom allows.
-                                        let pl_cap = power_cap_gov.closed_loop_cap();
-                                        let pl_capped_up = effective_pl_mw != 0
-                                            && pl_cap > 0
-                                            && new_req_gpc > pl_cap;
-                                        let immediate_req_gpc = if pl_capped_up {
-                                            pl_cap
+                                        // Never write above the active board-power governor cap or
+                                        // saved software thermal tier ceiling on a direct retune
+                                        // (e.g. a lock-floor raise while `-pl` / TDP capping or
+                                        // Warm/Hot thermal throttling is active): keep `new_req_gpc`
+                                        // separately so the governor/thermal loops recover once
+                                        // power and thermal headroom allow.
+                                        let immediate_cap = active_safety_ndiv_cap(
+                                            effective_pl_mw,
+                                            power_cap_gov.closed_loop_cap(),
+                                            p0_restore.as_ref(),
+                                        );
+                                        let safety_capped_up = new_req_gpc > immediate_cap;
+                                        let immediate_req_gpc = if safety_capped_up {
+                                            immediate_cap
                                         } else {
                                             new_req_gpc
                                         };
@@ -3385,15 +3396,15 @@ fn run_runtime_engines(
                                                 );
                                             }
                                         }
-                                        if pl_capped_up
+                                        if safety_capped_up
                                             || (volt_raised
                                                 && pmu_volt_loaded
                                                 && !live_volt_supports_req)
                                         {
-                                            // Keep the power-governor / live-voltage safety clamp
-                                            // on the immediate retune above, but preserve the
-                                            // configured target so the voltage-first power-cap
-                                            // loop can ramp up once power & rail headroom allow.
+                                            // Keep the board-power / thermal-tier / live-voltage
+                                            // safety clamp on the immediate retune above, but
+                                            // preserve the configured target so the governor and
+                                            // thermal loops can ramp up once headroom allows.
                                             new_req_gpc
                                         } else if gpc_step.retuned {
                                             gpc_step.applied
@@ -3539,20 +3550,17 @@ fn run_runtime_engines(
                                     );
                                     let idle_ndiv =
                                         gpc_lock.clamp_idle_ndiv(base_idle_ndiv, vf_active);
-                                    let wake_pl_cap = power_cap_gov.closed_loop_cap();
+                                    let wake_cap = active_safety_ndiv_cap(
+                                        effective_pl_mw,
+                                        power_cap_gov.closed_loop_cap(),
+                                        p0_restore.as_ref(),
+                                    );
                                     let active_ndiv_target = gpc_lock.clamp_active_ndiv(
                                         applied_gpc_ndiv.max(
                                             nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV,
                                         ),
                                     );
-                                    let active_ndiv_raw = if effective_pl_mw != 0
-                                        && wake_pl_cap > 0
-                                        && active_ndiv_target > wake_pl_cap
-                                    {
-                                        wake_pl_cap
-                                    } else {
-                                        active_ndiv_target
-                                    };
+                                    let active_ndiv_raw = active_ndiv_target.min(wake_cap);
                                     let active_ndiv = if vf_active {
                                         cap_ndiv_for_pmu_volt_ceiling(
                                             active_ndiv_raw,
@@ -3957,7 +3965,22 @@ fn run_runtime_engines(
                                                         let full_target = gpc_lock.clamp_active_ndiv(
                                                             tick_aux.last_target_gpc.max(cur_ndiv),
                                                         );
-                                                        st.max_gpc_ndiv = full_target;
+                                                        let safe_max = if vf_active {
+                                                            cap_ndiv_for_pmu_volt_ceiling(
+                                                                full_target,
+                                                                override_uv,
+                                                                idle_vbios_vmax,
+                                                                boot_volt_cap,
+                                                            )
+                                                        } else {
+                                                            nv_rs_core::gpu::gv100_p0_boost::clamp_p0_gpc_ndiv_for_volt_cap(
+                                                                full_target,
+                                                                false,
+                                                                boot_volt_cap,
+                                                            )
+                                                            .0
+                                                        };
+                                                        st.max_gpc_ndiv = safe_max;
                                                         tick_aux.last_target_gpc = full_target;
                                                     }
                                                 }
@@ -4112,19 +4135,9 @@ fn run_runtime_engines(
                                     if effective_pl_mw != 0
                                         && idle_gov.mode() == pmu_pmgr::IdlePstateMode::Active
                                     {
-                                        let thermal_cap = p0_restore.as_ref().map_or(u16::MAX, |st| {
-                                            match st.tier {
-                                                nv_rs_core::gpu::gv100_p0_boost::ThermalTier::Full => {
-                                                    u16::MAX
-                                                }
-                                                nv_rs_core::gpu::gv100_p0_boost::ThermalTier::Warm => {
-                                                    nv_rs_core::gpu::gv100_p0_boost::WARM_GPC_NDIV
-                                                }
-                                                nv_rs_core::gpu::gv100_p0_boost::ThermalTier::Hot => {
-                                                    nv_rs_core::gpu::gv100_p0_boost::HOT_GPC_NDIV
-                                                }
-                                            }
-                                        });
+                                        let thermal_cap = p0_restore
+                                            .as_ref()
+                                            .map_or(u16::MAX, |st| st.tier.max_gpc_ndiv());
                                         let pl_gpc = power_cap_gov
                                             .tick(effective_pl_mw, new_gpc, hw_power_mw)
                                             .min(thermal_cap);
@@ -5458,6 +5471,20 @@ fn effective_v100_p0_gpc_ndiv(
 
 fn rail_supports_ndiv(volt_raised: bool, live_volt_uv: Option<u32>, ndiv: u16) -> bool {
     volt_raised && live_volt_uv.is_some_and(|v| v >= pmu_volt::target_volt_uv_for_ndiv(ndiv))
+}
+
+#[inline]
+fn active_safety_ndiv_cap(
+    effective_pl_mw: u32,
+    pl_closed_loop_cap: u16,
+    p0_restore: Option<&nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
+) -> u16 {
+    let thermal_cap = p0_restore.map_or(u16::MAX, |st| st.tier.max_gpc_ndiv());
+    if effective_pl_mw != 0 && pl_closed_loop_cap > 0 {
+        pl_closed_loop_cap.min(thermal_cap)
+    } else {
+        thermal_cap
+    }
 }
 
 #[inline]

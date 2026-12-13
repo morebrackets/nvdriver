@@ -3817,10 +3817,7 @@ fn snapshot_e0af_locked_range(
     top: &[u8],
     params: &[u8],
 ) -> Option<nv_rs_core::gpu::gv100_p0_boost::LockedGpcRange> {
-    if escape == 0x2a
-        && top.len() >= 32
-        && u32::from_le_bytes([top[8], top[9], top[10], top[11]]) == 0x2080_e0af
-    {
+    if escape == 0x2a && top.len() >= 32 && nv_rs_core::le::idx::u32(top, 8) == 0x2080_e0af {
         node.escape_target_gpu_id(escape, top, params)
             .and_then(|gid| node.gpus.facts(gid))
             .map(|f| f.locked_gpc_range)
@@ -3842,8 +3839,8 @@ fn publish_e0af_locked_range(
     if value != 0 || escape != 0x2a || top.len() < 32 {
         return;
     }
-    let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
-    let st = u32::from_le_bytes([top[28], top[29], top[30], top[31]]);
+    let cmd = nv_rs_core::le::idx::u32(top, 8);
+    let st = nv_rs_core::le::idx::u32(top, 28);
     if cmd != 0x2080_e0af || st != 0 {
         return;
     }
@@ -3862,13 +3859,11 @@ fn publish_e0af_locked_range(
         if let Some(prev) = prev_locked_gpc_range {
             f.locked_gpc_range = prev;
         }
-        let err = nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES
-            .0
-            .to_le_bytes();
-        top[28] = err[0];
-        top[29] = err[1];
-        top[30] = err[2];
-        top[31] = err[3];
+        nv_rs_core::le::idx::put_u32(
+            top,
+            28,
+            nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES.0,
+        );
     }
 }
 

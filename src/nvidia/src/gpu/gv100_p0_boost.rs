@@ -583,6 +583,18 @@ pub enum ThermalTier {
     Hot = 2,
 }
 
+impl ThermalTier {
+    /// Maximum GPC NDIV permitted while in this thermal tier (`u16::MAX` for `Full`).
+    #[inline]
+    pub const fn max_gpc_ndiv(self) -> u16 {
+        match self {
+            Self::Full => u16::MAX,
+            Self::Warm => WARM_GPC_NDIV,
+            Self::Hot => HOT_GPC_NDIV,
+        }
+    }
+}
+
 /// Saved boot state + live dynamic boost state for thermal guard & clean teardown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SavedP0State {
@@ -1098,11 +1110,7 @@ pub fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
             }
         }
     };
-    let next_ndiv = match next_tier {
-        ThermalTier::Full => state.max_gpc_ndiv,
-        ThermalTier::Warm => state.max_gpc_ndiv.min(WARM_GPC_NDIV),
-        ThermalTier::Hot => state.max_gpc_ndiv.min(HOT_GPC_NDIV),
-    };
+    let next_ndiv = state.max_gpc_ndiv.min(next_tier.max_gpc_ndiv());
     let next_duty = vid_duty_for_ndiv(next_ndiv);
     let volt_synced = state.cur_vid_duty != VID_DUTY_UNKNOWN && state.cur_vid_duty == next_duty;
     if next_tier == state.tier && state.cur_gpc_ndiv == next_ndiv && volt_synced {
@@ -3227,5 +3235,10 @@ mod tests {
         .to_ndiv_lock();
         assert_eq!(single_offgrid.min_ndiv, 133);
         assert_eq!(single_offgrid.max_ndiv, 133);
+
+        // Thermal tier ceilings used by thermal ticks, direct retunes, and wake clamping.
+        assert_eq!(ThermalTier::Full.max_gpc_ndiv(), u16::MAX);
+        assert_eq!(ThermalTier::Warm.max_gpc_ndiv(), WARM_GPC_NDIV);
+        assert_eq!(ThermalTier::Hot.max_gpc_ndiv(), HOT_GPC_NDIV);
     }
 }

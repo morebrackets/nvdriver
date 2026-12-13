@@ -627,11 +627,11 @@ impl HwIdleSample {
     }
 }
 
-/// Samples GV100 hardware PMU idle counters (both raw busy counts and rounded percentages)
-/// and resets them for the next interval.
-///
-/// Returns `None` if counters are uninitialized/inaccessible or total cycles `< 100`.
-pub fn sample_hw_idle_counters<R: RegisterIo>(regs: &mut R) -> Option<HwIdleSample> {
+/// Reads GV100 hardware PMU idle counters (raw busy counts and rounded percentages)
+/// **without** resetting them. Callers performing a quiescence-gated operation can defer
+/// [`reset_hw_idle_counters`] until after the gated write so no busy cycles are lost in
+/// a read-to-reset blind window.
+pub fn peek_hw_idle_counters<R: RegisterIo>(regs: &mut R) -> Option<HwIdleSample> {
     let raw_total = regs.read32(PMU_IDLE_COUNT_BASE).ok()?;
     let raw_gr = regs.read32(PMU_IDLE_COUNT_BASE + PMU_IDLE_STRIDE).ok()?;
     let raw_fb = regs
@@ -640,15 +640,6 @@ pub fn sample_hw_idle_counters<R: RegisterIo>(regs: &mut R) -> Option<HwIdleSamp
     if is_bad_read(raw_total) || is_bad_read(raw_gr) || is_bad_read(raw_fb) {
         return None;
     }
-
-    // Reset all three counters for the next 1 Hz window (`_nv050960rm`).
-    let _ = regs.write32(PMU_IDLE_COUNT_BASE, PMU_IDLE_COUNT_RESET);
-    let _ = regs.write32(PMU_IDLE_COUNT_BASE + PMU_IDLE_STRIDE, PMU_IDLE_COUNT_RESET);
-    let _ = regs.write32(
-        PMU_IDLE_COUNT_BASE + 2 * PMU_IDLE_STRIDE,
-        PMU_IDLE_COUNT_RESET,
-    );
-
     let total = raw_total & PMU_IDLE_COUNT_MASK;
     let denom = total / 100;
     if denom == 0 {
@@ -664,6 +655,26 @@ pub fn sample_hw_idle_counters<R: RegisterIo>(regs: &mut R) -> Option<HwIdleSamp
         raw_gr_busy,
         raw_fb_busy,
     })
+}
+
+/// Resets GV100 hardware PMU idle counters 0 (total), 1 (GR), and 2 (FB) for the next 1 Hz window.
+pub fn reset_hw_idle_counters<R: RegisterIo>(regs: &mut R) {
+    let _ = regs.write32(PMU_IDLE_COUNT_BASE, PMU_IDLE_COUNT_RESET);
+    let _ = regs.write32(PMU_IDLE_COUNT_BASE + PMU_IDLE_STRIDE, PMU_IDLE_COUNT_RESET);
+    let _ = regs.write32(
+        PMU_IDLE_COUNT_BASE + 2 * PMU_IDLE_STRIDE,
+        PMU_IDLE_COUNT_RESET,
+    );
+}
+
+/// Samples GV100 hardware PMU idle counters (both raw busy counts and rounded percentages)
+/// and resets them for the next interval.
+///
+/// Returns `None` if counters are uninitialized/inaccessible or total cycles `< 100`.
+pub fn sample_hw_idle_counters<R: RegisterIo>(regs: &mut R) -> Option<HwIdleSample> {
+    let sample = peek_hw_idle_counters(regs)?;
+    reset_hw_idle_counters(regs);
+    Some(sample)
 }
 
 /// Non-destructive check that both live GR and FB/LTC hardware busy counters have recorded

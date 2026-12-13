@@ -548,7 +548,7 @@ fn set_gv100_hbm_ndiv_guarded<R: RegisterIo>(
     io: &mut R,
     target_ndiv: u8,
     fallback_mask: Option<u16>,
-    pre_write_ok: impl FnMut(&mut R) -> bool,
+    mut pre_write_ok: impl FnMut(&mut R) -> bool,
     mut delay_us: impl FnMut(u32),
 ) -> Option<(HbmUnlockStatus, Option<HbmSurveyFault>)> {
     if target_ndiv == 0 {
@@ -571,7 +571,7 @@ fn set_gv100_hbm_ndiv_guarded<R: RegisterIo>(
     }
     let to = from.with_ndiv(target);
     let write_fallback = fallback_mask.map(|_| enabled);
-    match program_coeff_guarded(io, to, write_fallback, pre_write_ok, &mut delay_us) {
+    match program_coeff_guarded(io, to, write_fallback, &mut pre_write_ok, &mut delay_us) {
         Ok(lock_us) => Some((HbmUnlockStatus::Unlocked { from, to, lock_us }, None)),
         Err(ProgramCoeffErr::PreWriteBusy) => None,
         // Fresh-mask refusal before the target write: nothing was written to HBMPLL_COEFF_MC,
@@ -584,14 +584,16 @@ fn set_gv100_hbm_ndiv_guarded<R: RegisterIo>(
         {
             Some((HbmUnlockStatus::FailedRolledBack, Some(refused)))
         }
-        // The rollback runs otherwise; a canary refusal before the target write is kept so
-        // a verified rollback of a target that was never written is not logged as one.
+        // Keep the rollback write under the same `pre_write_ok` quiescence gate so a
+        // lock/readback failure cannot issue an unguarded rollback write into live traffic;
+        // if activity arrived meanwhile, report `FailedUnverified` (retaining `from` for
+        // teardown restore) without writing `HBMPLL_COEFF_MC`.
         Err(err) => {
             let refused = match err {
                 ProgramCoeffErr::Survey(f) => Some(f),
                 ProgramCoeffErr::PreWriteBusy | ProgramCoeffErr::WriteOrLock => None,
             };
-            match program_coeff_with_fallback(io, from, Some(enabled), &mut delay_us) {
+            match program_coeff_guarded(io, from, Some(enabled), &mut pre_write_ok, &mut delay_us) {
                 Ok(_) => Some((HbmUnlockStatus::FailedRolledBack, refused)),
                 Err(_) => Some((HbmUnlockStatus::FailedUnverified { from }, refused)),
             }
@@ -1270,9 +1272,10 @@ pub struct HbmDeferredOutcome {
 pub struct HbmDeferredStep {
     pub pending_user_ndiv: Option<u8>,
     pub pending_user_explicit: bool,
-    /// Upward sysfs request cancelled by fresh ECC instability; suppressed from passive
-    /// re-queuing until a new explicit write or effective target change occurs.
-    pub suppressed_user_ndiv: Option<u8>,
+    /// Normalized effective NDIV of an upward sysfs request cancelled by fresh ECC
+    /// instability; suppressed from passive re-queuing until an explicit write or a change
+    /// to a different effective NDIV occurs.
+    pub suppressed_effective_ndiv: Option<u8>,
     pub pending_backoff: bool,
     pub pending_backoff_reasons: u32,
 }
@@ -1298,7 +1301,7 @@ impl HbmDeferredStep {
         Self {
             pending_user_ndiv: None,
             pending_user_explicit: false,
-            suppressed_user_ndiv: None,
+            suppressed_effective_ndiv: None,
             pending_backoff: false,
             pending_backoff_reasons: 0,
         }
@@ -1311,7 +1314,7 @@ impl HbmDeferredStep {
     /// session so same-tick ECC instability is not dropped. Records `session.backoff.user_ndiv`
     /// even on an equal-active no-op so a later ECC backoff is not undone by passive polling.
     pub fn record_user_write(&mut self, requested_ndiv: u8, session: &mut HbmSession) -> bool {
-        self.suppressed_user_ndiv = None;
+        self.suppressed_effective_ndiv = None;
         if session.write_inhibited() {
             self.pending_user_ndiv = Some(requested_ndiv);
             self.pending_user_explicit = true;
@@ -1338,16 +1341,16 @@ impl HbmDeferredStep {
     /// Reconciles passive polling of the effective `v100_hbm_ndiv` target (including per-BDF
     /// map additions or removals) with any queued or instability-suppressed target.
     pub fn record_user_request(&mut self, requested_ndiv: u8, session: &mut HbmSession) {
+        let effective = effective_user_target_ndiv(requested_ndiv, session);
         if self
-            .suppressed_user_ndiv
-            .is_some_and(|sup| sup != requested_ndiv)
+            .suppressed_effective_ndiv
+            .is_some_and(|sup| sup != effective)
         {
-            self.suppressed_user_ndiv = None;
+            self.suppressed_effective_ndiv = None;
         }
-        if self.suppressed_user_ndiv == Some(requested_ndiv) {
+        if self.suppressed_effective_ndiv == Some(effective) {
             return;
         }
-        let effective = effective_user_target_ndiv(requested_ndiv, session);
         if let Some(pending) = self.pending_user_ndiv {
             if requested_ndiv == pending {
                 return;
@@ -1364,8 +1367,9 @@ impl HbmDeferredStep {
             } else {
                 self.pending_user_ndiv = Some(requested_ndiv);
                 self.pending_user_explicit = false;
-                self.pending_backoff = false;
-                self.pending_backoff_reasons = 0;
+                if !self.pending_backoff {
+                    self.pending_backoff_reasons = 0;
+                }
             }
             return;
         }
@@ -1386,18 +1390,30 @@ impl HbmDeferredStep {
     ///
     /// Multiple events arriving before the GPU becomes quiescent coalesce into a single
     /// one-rung step-down so a burst under load does not collapse every rung at once.
-    /// If a queued upward user sysfs request has not yet been applied, cancels and suppresses
-    /// that upward request until a new explicit write or effective target change occurs; a
-    /// queued downward/baseline user request is preserved.
-    pub fn record_instability(&mut self, session: &HbmSession, reason_mask: u32) {
+    /// - Queued upward raises are cancelled and suppressed by normalized effective NDIV.
+    /// - Queued decreases weaker than the required safety rung (e.g. `82 -> 80` when the
+    ///   next safety rung is `78`) are superseded by the safety backoff (while recording
+    ///   `user_ndiv` so passive polling cannot later undo the backoff).
+    /// - Queued decreases that already reach or beat the required safety rung (e.g. `0 -> 65`)
+    ///   stay queued while ALSO retaining `pending_backoff` in case the decrease is withdrawn
+    ///   before quiescence; once applied cleanly to `<= required_rung`, `pending_backoff` clears.
+    pub fn record_instability(&mut self, session: &mut HbmSession, reason_mask: u32) {
+        let required_rung = next_lower_hbm_ndiv(session.backoff.active_ndiv);
         if let Some(pending) = self.pending_user_ndiv {
-            if effective_user_target_ndiv(pending, session) < session.backoff.active_ndiv {
-                // Keep the already-queued downward/baseline user request.
-                return;
+            let eff = effective_user_target_ndiv(pending, session);
+            let satisfies_safety =
+                eff < session.backoff.active_ndiv && required_rung.is_some_and(|rung| eff <= rung);
+            if !satisfies_safety {
+                if eff < session.backoff.active_ndiv {
+                    // Weaker decrease (e.g. 82 -> 80 while safety rung is 78): record the
+                    // user's choice so passive polling won't re-raise after the 82 -> 78 step.
+                    session.backoff.user_ndiv = pending;
+                } else {
+                    self.suppressed_effective_ndiv = Some(eff);
+                }
+                self.pending_user_ndiv = None;
+                self.pending_user_explicit = false;
             }
-            self.suppressed_user_ndiv = Some(pending);
-            self.pending_user_ndiv = None;
-            self.pending_user_explicit = false;
         }
         self.pending_backoff = true;
         self.pending_backoff_reasons |= reason_mask;
@@ -1455,11 +1471,25 @@ impl HbmDeferredStep {
                 return None;
             }
             let saved_backoff = session.backoff;
+            let required_rung = next_lower_hbm_ndiv(saved_backoff.active_ndiv);
             session.backoff.user_ndiv = ndiv;
             session.backoff.ceiling_ndiv = target;
             session.backoff.active_ndiv = target;
             match session.step_to_guarded(io, target, pre_write_ok, delay_us) {
                 Some(status) => {
+                    // If a pending ECC backoff was retained alongside a strong downward
+                    // user decrease (e.g. 0 -> 65), clear it once the hardware step lands
+                    // at or below the required safety rung.
+                    if self.pending_backoff
+                        && matches!(
+                            status,
+                            HbmUnlockStatus::Unlocked { to, .. }
+                                if required_rung.is_some_and(|r| to.ndiv() <= r)
+                        )
+                    {
+                        self.pending_backoff = false;
+                        self.pending_backoff_reasons = 0;
+                    }
                     return Some(HbmDeferredOutcome {
                         status,
                         backoff_reason_mask: 0,
@@ -3895,11 +3925,11 @@ mod tests {
 
         let mut deferred = HbmDeferredStep::new();
         // Multiple ECC SBE/DBE signals while the GPU is busy MUST NOT write HBMPLL_COEFF_MC.
-        deferred.record_instability(&sess, HbmBackoffReason::EccSbe.bit());
+        deferred.record_instability(&mut sess, HbmBackoffReason::EccSbe.bit());
         assert!(deferred
             .poll_and_apply(&mut sess, &mut mock, false, |_| {})
             .is_none());
-        deferred.record_instability(&sess, HbmBackoffReason::EccDbe.bit());
+        deferred.record_instability(&mut sess, HbmBackoffReason::EccDbe.bit());
         assert!(deferred
             .poll_and_apply(&mut sess, &mut mock, false, |_| {})
             .is_none());
@@ -3943,19 +3973,26 @@ mod tests {
         let writes_after_unlock = mock.writes;
 
         let mut deferred = HbmDeferredStep::new();
-        // Back off 82 -> 78 so user_ndiv=82, active_ndiv=78.
-        deferred.record_instability(&sess, HbmBackoffReason::EccSbe.bit());
-        let _ = deferred
+        // Weak decrease (82 -> 80) queued while busy, then ECC arrives (safety rung = 78):
+        // safety backoff supersedes the weaker decrease and steps directly 82 -> 78 on idle.
+        assert!(deferred.record_user_write(80, &mut sess));
+        deferred.record_instability(&mut sess, HbmBackoffReason::EccSbe.bit());
+        let out_78 = deferred
             .poll_and_apply(&mut sess, &mut mock, true, |_| {})
-            .unwrap();
-        assert_eq!(sess.backoff.user_ndiv, 82);
+            .expect("ECC backoff should supersede weaker 82 -> 80 decrease");
+        assert!(matches!(
+            out_78.status,
+            HbmUnlockStatus::Unlocked { from, to, .. } if from.ndiv() == 82 && to.ndiv() == 78
+        ));
+        assert_eq!(out_78.backoff_reason_mask, HbmBackoffReason::EccSbe.bit());
+        assert_eq!(sess.backoff.user_ndiv, 80);
         assert_eq!(sess.backoff.active_ndiv, 78);
 
         // Equal-active explicit write of 78 returns false (does not drop same-tick ECC),
         // AND updates user_ndiv=78 so a later ECC backoff to 74 is NOT undone by passive polling.
         assert!(!deferred.record_user_write(78, &mut sess));
         assert_eq!(sess.backoff.user_ndiv, 78);
-        deferred.record_instability(&sess, HbmBackoffReason::EccDbe.bit());
+        deferred.record_instability(&mut sess, HbmBackoffReason::EccDbe.bit());
         let out_74 = deferred
             .poll_and_apply(&mut sess, &mut mock, true, |_| {})
             .expect("same-tick ECC backoff must still run after equal-active write");
@@ -3971,21 +4008,20 @@ mod tests {
             .is_none());
         assert_eq!(sess.backoff.active_ndiv, 74);
 
-        // User queues upward raise (82) while busy, then fresh DBE occurs before idle:
-        // upward raise is cancelled and suppressed across subsequent passive polls until a
-        // new explicit write or effective target change occurs, and converted into a one-rung
-        // backoff (74 -> 70) on idle.
-        assert!(deferred.record_user_write(82, &mut sess));
+        // User queues clamped upward raise (83 -> effective 82) while busy, then fresh DBE
+        // occurs before idle, then per-BDF override is removed leaving global 82 (same
+        // effective NDIV 82): normalized suppression MUST hold so 74 -> 70 backoff runs.
+        assert!(deferred.record_user_write(83, &mut sess));
         assert!(deferred
             .poll_and_apply(&mut sess, &mut mock, false, |_| {})
             .is_none());
-        deferred.record_instability(&sess, HbmBackoffReason::EccDbe.bit());
+        deferred.record_instability(&mut sess, HbmBackoffReason::EccDbe.bit());
         deferred.record_user_request(82, &mut sess);
         assert!(deferred.pending_user_ndiv.is_none());
         assert!(deferred.pending_backoff);
         let out = deferred
             .poll_and_apply(&mut sess, &mut mock, true, |_| {})
-            .expect("backoff should supersede queued upward user write after fresh DBE");
+            .expect("backoff should survive normalized 83 -> 82 passive poll");
         assert!(matches!(
             out.status,
             HbmUnlockStatus::Unlocked { from, to, .. } if from.ndiv() == 74 && to.ndiv() == 70
@@ -4005,9 +4041,11 @@ mod tests {
             .is_none());
 
         // User queues baseline restore (0 -> 65) while busy, then SBE occurs before idle:
-        // downward/baseline user request is preserved and applied on idle.
+        // downward/baseline user request is preserved (and clears retained pending_backoff
+        // once hardware reaches 65 <= safety rung 67).
         assert!(deferred.record_user_write(0, &mut sess));
-        deferred.record_instability(&sess, HbmBackoffReason::EccSbe.bit());
+        deferred.record_instability(&mut sess, HbmBackoffReason::EccSbe.bit());
+        assert!(deferred.pending_backoff);
         assert!(deferred
             .poll_and_apply(&mut sess, &mut mock, false, |_| {})
             .is_none());
@@ -4019,6 +4057,7 @@ mod tests {
             HbmUnlockStatus::Unlocked { from, to, .. } if from.ndiv() == 70 && to.ndiv() == 65
         ));
         assert_eq!(out2.backoff_reason_mask, 0);
+        assert!(!deferred.pending_backoff);
         assert_eq!(sess.backoff.active_ndiv, 65);
         assert_eq!(mock.writes, writes_after_unlock + 4);
     }

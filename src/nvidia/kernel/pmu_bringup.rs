@@ -3121,6 +3121,7 @@ fn run_runtime_engines(
                                     live_mclk_khz: u32,
                                     seen_instability_epoch: u32,
                                     last_activity_epoch: u32,
+                                    last_hbm_activity_epoch: u32,
                                     last_clock_lock_epoch: u32,
                                     prev_ecc_sbe: u64,
                                     prev_ecc_dbe: u64,
@@ -3145,6 +3146,9 @@ fn run_runtime_engines(
                                     seen_instability_epoch:
                                         crate::rmapi_node::hbm_instability_epoch(init_gpu_id),
                                     last_activity_epoch: crate::rmapi_node::gpu_activity_epoch(
+                                        init_gpu_id,
+                                    ),
+                                    last_hbm_activity_epoch: crate::rmapi_node::gpu_activity_epoch(
                                         init_gpu_id,
                                     ),
                                     last_clock_lock_epoch: crate::rmapi_node::gpu_locked_gpc_clocks(
@@ -3419,8 +3423,12 @@ fn run_runtime_engines(
                                         tick_aux.last_target_gpc
                                     };
                                     tick_aux.last_target_gpc = new_gpc;
+                                    // Peek hardware idle counters WITHOUT resetting them yet so
+                                    // the HBM pre-write check observes every busy cycle from the
+                                    // previous 1 Hz boundary straight through the PLL write with
+                                    // no read-to-reset blind window; reset right after the HBM step.
                                     let (hw_idle_sample, hw_util) = if is_1hz_tick {
-                                        let sample = pmu_pmgr::sample_hw_idle_counters(regs);
+                                        let sample = pmu_pmgr::peek_hw_idle_counters(regs);
                                         let u = sample.map(|s| (s.gpu_pct, s.mem_pct));
                                         tick_aux.last_hw_util = u;
                                         (sample, u)
@@ -3433,6 +3441,9 @@ fn run_runtime_engines(
                                         cur_activity_epoch != tick_aux.last_activity_epoch;
                                     tick_aux.last_activity_epoch = cur_activity_epoch;
                                     if is_1hz_tick {
+                                    let hbm_activity_seen =
+                                        cur_activity_epoch != tick_aux.last_hbm_activity_epoch;
+                                    tick_aux.last_hbm_activity_epoch = cur_activity_epoch;
                                     // Poll live BAR0 GV100 FBPA DRAM ECC counters; any new DRAM
                                     // SBE/DBE queues adaptive HBM2 stability backoff.
                                     let (ecc_sbe, ecc_dbe) = poll_and_publish_ecc(regs);
@@ -3489,13 +3500,13 @@ fn run_runtime_engines(
                                             );
                                         tick_aux
                                             .hbm_deferred
-                                            .record_instability(&hbm_session, reasons);
+                                            .record_instability(&mut hbm_session, reasons);
                                     }
                                     let hbm_quiescent =
                                         nv_rs_core::gpu::hbm_clock::is_gv100_engines_idle(
                                             regs,
                                             hw_idle_sample,
-                                            activity_seen,
+                                            hbm_activity_seen,
                                         );
                                     let deferred_out =
                                         tick_aux.hbm_deferred.poll_and_apply_quiesced(
@@ -3509,6 +3520,9 @@ fn run_runtime_engines(
                                             },
                                             |us| unsafe { nv_rs_os_busy_us(us) },
                                         );
+                                    if hw_idle_sample.is_some() {
+                                        pmu_pmgr::reset_hw_idle_counters(regs);
+                                    }
                                     tick_aux.live_mclk_khz = hbm_session.current_khz;
                                     // A live step that did not end in a verified new clock, and a
                                     // sysfs write dropped by a write-inhibited session, are logged

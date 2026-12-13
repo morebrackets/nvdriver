@@ -74,8 +74,8 @@ impl PgraphExceptionSummary {
     fn faulting_inst_ptr(&self) -> Option<u64> { None }
 }
 
-unsafe fn nv_rs_rmapi_pgraph_rc_reserve_slot(_: u32, _: bool) -> bool { true }
-unsafe fn nv_rs_rmapi_pgraph_rc_release_slots(_: u32, _: u32) {}
+unsafe fn nv_rs_rmapi_pgraph_rc_reserve_slot(_: u32, _: bool) -> u64 { 1 }
+unsafe fn nv_rs_rmapi_pgraph_rc_release_slots(_: u32, _: u64, _: u32) {}
 
 unsafe fn nv_rs_rmapi_schedule_pgraph_rc_fault(
     _: u32,
@@ -85,7 +85,7 @@ unsafe fn nv_rs_rmapi_schedule_pgraph_rc_fault(
     _: u32,
     _: u32,
     _: u32,
-    _: bool,
+    _: u64,
 ) {}
 
 fn clear_pgraph_exceptions_into(

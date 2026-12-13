@@ -79,9 +79,9 @@ unsafe extern "C" {
     fn nv_rs_uvm_fault_poll_start();
     fn nv_rs_uvm_fault_poll_stop();
     #[cfg(not(nv_rs_edu_guest))]
-    fn nv_rs_rmapi_pgraph_rc_reserve_slot(gpu_id: u32, mark_poll_retry: bool) -> bool;
+    fn nv_rs_rmapi_pgraph_rc_reserve_slot(gpu_id: u32, mark_poll_retry: bool) -> u64;
     #[cfg(not(nv_rs_edu_guest))]
-    fn nv_rs_rmapi_pgraph_rc_release_slots(gpu_id: u32, slots: u32);
+    fn nv_rs_rmapi_pgraph_rc_release_slots(gpu_id: u32, reservation_epoch: u64, slots: u32);
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_schedule_pgraph_rc_fault(
         gpu_id: u32,
@@ -91,7 +91,7 @@ unsafe extern "C" {
         ex_mask: u32,
         detail: u32,
         warp_esr: u32,
-        from_reservation: bool,
+        reservation_epoch: u64,
     );
     fn nv_rs_runtime_request_gr_reset(pci: *mut c_void) -> i32;
     fn nv_rs_runtime_gr_reset_in_flight(pci: *mut c_void) -> bool;
@@ -150,6 +150,7 @@ pub enum PgraphClearStatus {
 /// [`Drop`] releases any unused reservations on early return or non-fatal/merged clears.
 pub(crate) struct FatalFaultBatch {
     faults: [core::mem::MaybeUninit<FatalPgraphFault>; MAX_FATAL_FAULTS_PER_SERVICE],
+    reservation_epoch: u64,
     gpu_id: u32,
     count: u8,
     reserved: u8,
@@ -159,6 +160,7 @@ impl FatalFaultBatch {
     pub(crate) const fn new(gpu_id: u32) -> Self {
         Self {
             faults: [const { core::mem::MaybeUninit::uninit() }; MAX_FATAL_FAULTS_PER_SERVICE],
+            reservation_epoch: 0,
             gpu_id,
             count: 0,
             reserved: 0,
@@ -177,12 +179,15 @@ impl FatalFaultBatch {
 
     #[cfg(not(nv_rs_edu_guest))]
     fn release_unused_reservations(&mut self) {
-        if self.reserved > 0 && self.gpu_id != 0 {
+        if self.reserved > 0 && self.gpu_id != 0 && self.reservation_epoch != 0 {
             let n = u32::from(self.reserved);
+            let epoch = self.reservation_epoch;
             self.reserved = 0;
-            unsafe { nv_rs_rmapi_pgraph_rc_release_slots(self.gpu_id, n) };
+            self.reservation_epoch = 0;
+            unsafe { nv_rs_rmapi_pgraph_rc_release_slots(self.gpu_id, epoch, n) };
         } else {
             self.reserved = 0;
+            self.reservation_epoch = 0;
         }
     }
 
@@ -259,10 +264,19 @@ impl FatalFaultSink for FatalFaultBatch {
         }
         #[cfg(not(nv_rs_edu_guest))]
         if self.gpu_id != 0 && self.reserved <= self.count {
-            if !unsafe { nv_rs_rmapi_pgraph_rc_reserve_slot(self.gpu_id, false) } {
+            let epoch = unsafe { nv_rs_rmapi_pgraph_rc_reserve_slot(self.gpu_id, false) };
+            if epoch == 0 {
                 return false;
             }
-            self.reserved = self.reserved.saturating_add(1);
+            if self.reservation_epoch == 0 || self.reservation_epoch == epoch {
+                self.reservation_epoch = epoch;
+                self.reserved = self.reserved.saturating_add(1);
+            } else {
+                // Queue was purged/reallocated between captures; previous epoch's
+                // reservations were already discarded, so start counting on `epoch`.
+                self.reservation_epoch = epoch;
+                self.reserved = 1;
+            }
         }
         true
     }
@@ -273,7 +287,7 @@ impl FatalFaultSink for FatalFaultBatch {
 }
 
 /// Submits every fatal PGRAPH fault captured in `batch` to the deferred RC worker,
-/// consuming queue-owned reservations and releasing any unused ones.
+/// consuming epoch-scoped queue-owned reservations and releasing any unused ones.
 /// Callers must invoke this ONLY after dropping any `&mut LiveEngine` borrow.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn schedule_pgraph_rc_batch(
@@ -287,10 +301,13 @@ pub(crate) unsafe fn schedule_pgraph_rc_batch(
     }
     for idx in 0..batch.len() {
         if let Some(fault) = batch.get(idx) {
-            let from_res = batch.gpu_id == gpu_id && batch.reserved > 0;
-            if from_res {
-                batch.reserved -= 1;
-            }
+            let res_epoch =
+                if batch.gpu_id == gpu_id && batch.reserved > 0 && batch.reservation_epoch != 0 {
+                    batch.reserved -= 1;
+                    batch.reservation_epoch
+                } else {
+                    0
+                };
             unsafe {
                 nv_rs_rmapi_schedule_pgraph_rc_fault(
                     gpu_id,
@@ -300,7 +317,7 @@ pub(crate) unsafe fn schedule_pgraph_rc_batch(
                     fault.ex_mask,
                     fault.detail,
                     fault.warp_esr,
-                    from_res,
+                    res_epoch,
                 );
             }
         }
@@ -8664,7 +8681,11 @@ impl LiveEngine {
                 ok = false;
             } else if summary.exception == 0 {
                 let mut sweep_summary = PgraphExceptionSummary::default();
-                ok = clear_pgraph_exceptions_into(self, true, &mut sweep_summary).is_ok();
+                let sweep_res = clear_pgraph_exceptions_into(self, true, &mut sweep_summary);
+                if let Some(batch) = follow_up.as_deref_mut() {
+                    batch.record_distinct(sweep_summary, skip_inst_ptr);
+                }
+                ok = sweep_res.is_ok();
             }
         } else {
             capture_refused = true;
@@ -9011,10 +9032,13 @@ impl LiveEngine {
             let mut ack_mask = gr_intr & !0x10;
             if (gr_intr & 0x0020_0000) != 0 {
                 #[cfg(not(nv_rs_edu_guest))]
-                let reserved = self.gpu_id != 0
-                    && unsafe { nv_rs_rmapi_pgraph_rc_reserve_slot(self.gpu_id, true) };
+                let res_epoch = if self.gpu_id != 0 {
+                    unsafe { nv_rs_rmapi_pgraph_rc_reserve_slot(self.gpu_id, true) }
+                } else {
+                    0
+                };
                 #[cfg(not(nv_rs_edu_guest))]
-                let has_capacity = self.gpu_id == 0 || reserved;
+                let has_capacity = self.gpu_id == 0 || res_epoch != 0;
                 #[cfg(nv_rs_edu_guest)]
                 let has_capacity = true;
                 if !has_capacity {
@@ -9033,11 +9057,11 @@ impl LiveEngine {
                                 summary.exception,
                                 summary.gpc_detail,
                                 summary.warp_esr,
-                                reserved,
+                                res_epoch,
                             );
                         }
-                    } else if reserved {
-                        unsafe { nv_rs_rmapi_pgraph_rc_release_slots(self.gpu_id, 1) };
+                    } else if res_epoch != 0 {
+                        unsafe { nv_rs_rmapi_pgraph_rc_release_slots(self.gpu_id, res_epoch, 1) };
                     }
                     if clear_res.is_err() {
                         ack_mask &= !0x0020_0000;
@@ -13087,12 +13111,17 @@ mod tests {
     extern "C" fn nv_rs_uvm_fault_poll_stop() {}
 
     #[unsafe(no_mangle)]
-    extern "C" fn nv_rs_rmapi_pgraph_rc_reserve_slot(_gpu_id: u32, _mark_poll_retry: bool) -> bool {
-        true
+    extern "C" fn nv_rs_rmapi_pgraph_rc_reserve_slot(_gpu_id: u32, _mark_poll_retry: bool) -> u64 {
+        1
     }
 
     #[unsafe(no_mangle)]
-    extern "C" fn nv_rs_rmapi_pgraph_rc_release_slots(_gpu_id: u32, _slots: u32) {}
+    extern "C" fn nv_rs_rmapi_pgraph_rc_release_slots(
+        _gpu_id: u32,
+        _reservation_epoch: u64,
+        _slots: u32,
+    ) {
+    }
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rmapi_schedule_pgraph_rc_fault(
@@ -13103,7 +13132,7 @@ mod tests {
         _ex_mask: u32,
         _detail: u32,
         _warp_esr: u32,
-        _from_reservation: bool,
+        _reservation_epoch: u64,
     ) {
     }
 

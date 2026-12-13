@@ -10934,6 +10934,7 @@ struct nv_rs_pgraph_rc_req {
 
 struct nv_rs_pgraph_rc_gpu_queue {
     u32 gpu_id;
+    u64 epoch;
     struct nv_rs_pgraph_rc_req ring[NV_RS_PGRAPH_RC_GPU_RING_CAP];
     u32 head;
     u32 count;
@@ -10948,6 +10949,7 @@ struct nv_rs_pgraph_rc_gpu_queue {
 static DEFINE_SPINLOCK(nv_rs_pgraph_rc_lock);
 static DECLARE_WAIT_QUEUE_HEAD(nv_rs_pgraph_rc_wq);
 static struct nv_rs_pgraph_rc_gpu_queue nv_rs_pgraph_rc_gpus[NV_RS_RMAPI_MAX_GPUS];
+static u64 nv_rs_pgraph_rc_next_epoch;
 static u32 nv_rs_pgraph_rc_gpu_cursor;
 static bool nv_rs_pgraph_rc_inflight;
 static u32 nv_rs_pgraph_rc_inflight_gpu_id;
@@ -10984,6 +10986,7 @@ static void nv_rs_pgraph_rc_fill_req(struct nv_rs_pgraph_rc_req *dst,
 static void nv_rs_pgraph_rc_clear_gpu_locked(struct nv_rs_pgraph_rc_gpu_queue *q)
 {
     q->gpu_id = 0;
+    q->epoch = ++nv_rs_pgraph_rc_next_epoch;
     q->head = 0;
     q->count = 0;
     q->reserved = 0;
@@ -11015,8 +11018,10 @@ static struct nv_rs_pgraph_rc_gpu_queue *nv_rs_pgraph_rc_find_or_alloc_gpu_locke
         if (!free_q && q->gpu_id == 0)
             free_q = q;
     }
-    if (free_q)
+    if (free_q) {
         free_q->gpu_id = gpu_id;
+        free_q->epoch = ++nv_rs_pgraph_rc_next_epoch;
+    }
     return free_q;
 }
 
@@ -11026,21 +11031,21 @@ static bool nv_rs_pgraph_rc_gpu_idle_locked(const struct nv_rs_pgraph_rc_gpu_que
            q->dropped_count == 0 && !q->poll_retry_needed;
 }
 
-bool nv_rs_rmapi_pgraph_rc_reserve_slot(u32 gpu_id, bool mark_poll_retry)
+u64 nv_rs_rmapi_pgraph_rc_reserve_slot(u32 gpu_id, bool mark_poll_retry)
 {
     unsigned long flags;
     struct nv_rs_pgraph_rc_gpu_queue *q;
-    bool ok = false;
+    u64 epoch = 0;
 
     if (!gpu_id)
-        return false;
+        return 0;
     spin_lock_irqsave(&nv_rs_pgraph_rc_lock, flags);
     if (!nv_rs_pgraph_rc_stopping) {
         q = nv_rs_pgraph_rc_find_or_alloc_gpu_locked(gpu_id);
         if (q) {
             if ((q->count + q->reserved) < NV_RS_PGRAPH_RC_GPU_RING_CAP) {
                 q->reserved++;
-                ok = true;
+                epoch = q->epoch;
             } else if (mark_poll_retry) {
                 q->poll_retry_needed = true;
                 queue_work(system_unbound_wq, &nv_rs_pgraph_rc_work);
@@ -11048,20 +11053,20 @@ bool nv_rs_rmapi_pgraph_rc_reserve_slot(u32 gpu_id, bool mark_poll_retry)
         }
     }
     spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
-    return ok;
+    return epoch;
 }
 
-void nv_rs_rmapi_pgraph_rc_release_slots(u32 gpu_id, u32 slots)
+void nv_rs_rmapi_pgraph_rc_release_slots(u32 gpu_id, u64 reservation_epoch, u32 slots)
 {
     unsigned long flags;
     u32 i;
 
-    if (!gpu_id || !slots)
+    if (!gpu_id || !reservation_epoch || !slots)
         return;
     spin_lock_irqsave(&nv_rs_pgraph_rc_lock, flags);
     for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
         struct nv_rs_pgraph_rc_gpu_queue *q = &nv_rs_pgraph_rc_gpus[i];
-        if (q->gpu_id == gpu_id) {
+        if (q->gpu_id == gpu_id && q->epoch == reservation_epoch) {
             q->reserved = q->reserved > slots ? (q->reserved - slots) : 0u;
             if (!nv_rs_pgraph_rc_stopping && q->poll_retry_needed &&
                 (q->count + q->reserved) < NV_RS_PGRAPH_RC_GPU_RING_CAP) {
@@ -11086,45 +11091,57 @@ static bool nv_rs_pgraph_rc_gpu_inflight(u32 gpu_id)
     return busy;
 }
 
-static bool nv_rs_pgraph_rc_requeue_retry(const struct nv_rs_pgraph_rc_req *req)
+static bool nv_rs_pgraph_rc_requeue_retry(const struct nv_rs_pgraph_rc_req *req, u64 req_epoch)
 {
     unsigned long flags;
-    struct nv_rs_pgraph_rc_gpu_queue *q;
+    struct nv_rs_pgraph_rc_gpu_queue *q = NULL;
     u32 i;
     bool queued = false;
 
     spin_lock_irqsave(&nv_rs_pgraph_rc_lock, flags);
-    if (!nv_rs_pgraph_rc_stopping) {
-        q = nv_rs_pgraph_rc_find_or_alloc_gpu_locked(req->gpu_id);
-        if (q) {
-            /* Consume the worker's retained slot reservation before re-inserting so
-             * distinct producers cannot steal retry capacity across msleep(). */
-            if (q->reserved > 0)
-                q->reserved--;
-            for (i = 0; i < q->count; i++) {
-                u32 idx = (q->head + i) % NV_RS_PGRAPH_RC_GPU_RING_CAP;
-                struct nv_rs_pgraph_rc_req *slot = &q->ring[idx];
-                if (slot->runtime_gen == req->runtime_gen && slot->inst_ptr == req->inst_ptr &&
-                    slot->xid_code == req->xid_code) {
-                    nv_rs_pgraph_rc_merge_slot(slot, req->ex_mask, req->detail, req->warp_esr);
-                    if (req->retries > slot->retries)
-                        slot->retries = req->retries;
-                    queued = true;
-                    break;
-                }
-            }
-            if (!queued && (q->count + q->reserved) < NV_RS_PGRAPH_RC_GPU_RING_CAP) {
-                u32 tail = (q->head + q->count) % NV_RS_PGRAPH_RC_GPU_RING_CAP;
-                q->ring[tail] = *req;
-                q->count++;
-                queued = true;
-            }
-            if (queued)
-                queue_work(system_unbound_wq, &nv_rs_pgraph_rc_work);
-            else if (nv_rs_pgraph_rc_gpu_idle_locked(q))
-                q->gpu_id = 0;
+    if (nv_rs_pgraph_rc_stopping) {
+        spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
+        return true;
+    }
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        if (nv_rs_pgraph_rc_gpus[i].gpu_id == req->gpu_id &&
+            nv_rs_pgraph_rc_gpus[i].epoch == req_epoch) {
+            q = &nv_rs_pgraph_rc_gpus[i];
+            break;
         }
     }
+    if (!q) {
+        /* Queue was purged/deactivated while this retry slept; discard cleanly without
+         * touching a reactivated GPU runtime's reservation count. */
+        spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
+        return true;
+    }
+    /* Consume the worker's retained slot reservation before re-inserting so
+     * distinct producers cannot steal retry capacity across msleep(). */
+    if (q->reserved > 0)
+        q->reserved--;
+    for (i = 0; i < q->count; i++) {
+        u32 idx = (q->head + i) % NV_RS_PGRAPH_RC_GPU_RING_CAP;
+        struct nv_rs_pgraph_rc_req *slot = &q->ring[idx];
+        if (slot->runtime_gen == req->runtime_gen && slot->inst_ptr == req->inst_ptr &&
+            slot->xid_code == req->xid_code) {
+            nv_rs_pgraph_rc_merge_slot(slot, req->ex_mask, req->detail, req->warp_esr);
+            if (req->retries > slot->retries)
+                slot->retries = req->retries;
+            queued = true;
+            break;
+        }
+    }
+    if (!queued && (q->count + q->reserved) < NV_RS_PGRAPH_RC_GPU_RING_CAP) {
+        u32 tail = (q->head + q->count) % NV_RS_PGRAPH_RC_GPU_RING_CAP;
+        q->ring[tail] = *req;
+        q->count++;
+        queued = true;
+    }
+    if (queued)
+        queue_work(system_unbound_wq, &nv_rs_pgraph_rc_work);
+    else if (nv_rs_pgraph_rc_gpu_idle_locked(q))
+        q->gpu_id = 0;
     spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
     return queued;
 }
@@ -11140,6 +11157,7 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
         bool have_req = false;
         bool have_diag = false;
         bool retry_needed = false;
+        u64 req_epoch = 0;
         u32 poll_gpu_id = 0;
         u32 dropped = 0;
         u32 i;
@@ -11161,9 +11179,11 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
                         req = q->ring[q->head];
                         q->head = (q->head + 1u) % NV_RS_PGRAPH_RC_GPU_RING_CAP;
                         q->count--;
-                        /* Retain 1 slot reservation while `req` is in-flight so a
-                         * bounded IRQ-quiesce retry can never lose its ring slot. */
+                        /* Retain 1 epoch-scoped slot reservation while `req` is in-flight so
+                         * a bounded IRQ-quiesce retry can never lose its ring slot and a
+                         * stale worker from a deactivated runtime cannot touch a reactivated one. */
                         q->reserved++;
+                        req_epoch = q->epoch;
                         have_req = true;
                     }
                     if (q->diag_valid) {
@@ -11227,7 +11247,7 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
                     req.retries++;
                     msleep(5);
                     worker_slot_released = true;
-                    if (!nv_rs_pgraph_rc_requeue_retry(&req)) {
+                    if (!nv_rs_pgraph_rc_requeue_retry(&req, req_epoch)) {
                         pr_err("NVRM: Xid (PCI:%04x:%02x:%02x.0): %u, PGRAPH RC retry reinsertion aborted during teardown/saturation (retries=%u inst=0x%llx ex=0x%x detail=0x%x warp_esr=0x%x)\n",
                                (req.gpu_id >> 16) & 0xffffu, (req.gpu_id >> 8) & 0xffu,
                                req.gpu_id & 0xffu, req.xid_code, (u32)req.retries,
@@ -11242,7 +11262,7 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
                 }
             }
             if (!worker_slot_released)
-                nv_rs_rmapi_pgraph_rc_release_slots(req.gpu_id, 1u);
+                nv_rs_rmapi_pgraph_rc_release_slots(req.gpu_id, req_epoch, 1u);
         }
         if (poll_gpu_id != 0 && nv_rs_rmapi_state) {
             mutex_lock(&nv_rs_rmapi_lock);
@@ -11282,7 +11302,7 @@ void nv_rs_rmapi_purge_pgraph_rc_gpu(u32 gpu_id)
 
 void nv_rs_rmapi_schedule_pgraph_rc_fault(u32 gpu_id, u64 runtime_gen, u64 inst_ptr,
                                           u32 xid_code, u32 ex_mask, u32 detail, u32 warp_esr,
-                                          bool from_reservation)
+                                          u64 reservation_epoch)
 {
     unsigned long flags;
     struct nv_rs_pgraph_rc_gpu_queue *q;
@@ -11299,8 +11319,16 @@ void nv_rs_rmapi_schedule_pgraph_rc_fault(u32 gpu_id, u64 runtime_gen, u64 inst_
             spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
             return;
         }
-        if (from_reservation && q->reserved > 0)
-            q->reserved--;
+        if (reservation_epoch != 0) {
+            if (q->epoch != reservation_epoch) {
+                if (nv_rs_pgraph_rc_gpu_idle_locked(q))
+                    q->gpu_id = 0;
+                spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
+                return;
+            }
+            if (q->reserved > 0)
+                q->reserved--;
+        }
         if (!xid_code) {
             if (q->poll_retry_needed &&
                 (q->count + q->reserved) < NV_RS_PGRAPH_RC_GPU_RING_CAP)

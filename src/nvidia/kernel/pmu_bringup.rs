@@ -84,6 +84,10 @@ unsafe extern "C" {
     fn nv_rs_os_busy_us(microseconds: u32);
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_runtime_engines() -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_node_trylock() -> i32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_node_unlock();
     fn nv_rs_v100_hbm_ndiv() -> u32;
     fn nv_rs_v100_hbm_ndiv_gen() -> u32;
     fn nv_rs_v100_hbm_ndiv_map_gen() -> u32;
@@ -3509,33 +3513,69 @@ fn run_runtime_engines(
                                             hw_idle_sample,
                                             hbm_activity_seen,
                                         );
-                                    let deferred_out =
+                                    // Hold RMAPI admission (`nv_rs_rmapi_node_trylock`) and pause
+                                    // PFIFO runlist scheduling (`NV_PFIFO_SCHED_DISABLE = 0x2630`)
+                                    // across the survey + PLL write + lock + readback window so
+                                    // neither RMAPI work nor direct userspace doorbells can start
+                                    // VRAM traffic while `HBMPLL_COEFF_MC` is being reprogrammed.
+                                    let deferred_out = if tick_aux
+                                        .hbm_deferred
+                                        .has_pending_hw_step(&hbm_session)
+                                    {
+                                        if hbm_quiescent
+                                            && unsafe { nv_rs_rmapi_node_trylock() } != 0
+                                        {
+                                            let saved_sched = regs.read32(0x2630).ok();
+                                            let paused = matches!(saved_sched, Some(v) if v != u32::MAX)
+                                                && regs.write32(0x2630, u32::MAX).is_ok()
+                                                && regs.read32(0x2630).is_ok();
+                                            let out = if paused {
+                                                tick_aux.hbm_deferred.poll_and_apply_quiesced(
+                                                    &mut hbm_session,
+                                                    regs,
+                                                    true,
+                                                    |io, phase| {
+                                                        if matches!(
+                                                            phase,
+                                                            nv_rs_core::gpu::hbm_clock::HbmWritePhase::Target
+                                                        ) && (crate::rmapi_node::hbm_instability_epoch(
+                                                            this_gpu_id,
+                                                        ) != cur_epoch
+                                                            || effective_v100_hbm_ndiv(pci_token)
+                                                                != cur_hbm_snap)
+                                                        {
+                                                            return false;
+                                                        }
+                                                        crate::rmapi_node::gpu_activity_epoch(
+                                                            this_gpu_id,
+                                                        ) == cur_activity_epoch
+                                                            && nv_rs_core::gpu::hbm_clock::is_gv100_pre_write_quiescent(io)
+                                                    },
+                                                    |us| unsafe { nv_rs_os_busy_us(us) },
+                                                )
+                                            } else {
+                                                None
+                                            };
+                                            if let Some(prev) = saved_sched {
+                                                if prev != u32::MAX {
+                                                    let _ = regs.write32(0x2630, prev);
+                                                    let _ = regs.read32(0x2630);
+                                                }
+                                            }
+                                            unsafe { nv_rs_rmapi_node_unlock() };
+                                            out
+                                        } else {
+                                            None
+                                        }
+                                    } else {
                                         tick_aux.hbm_deferred.poll_and_apply_quiesced(
                                             &mut hbm_session,
                                             regs,
-                                            hbm_quiescent,
-                                            |io, phase| {
-                                                // Revalidate operator policy and instability epoch
-                                                // BEFORE the final quiescence check so any lock wait
-                                                // while copying `v100_hbm_ndiv_map` cannot reopen a
-                                                // window for GPU activity before `HBMPLL_COEFF_MC`.
-                                                if matches!(
-                                                    phase,
-                                                    nv_rs_core::gpu::hbm_clock::HbmWritePhase::Target
-                                                ) && (crate::rmapi_node::hbm_instability_epoch(
-                                                    this_gpu_id,
-                                                ) != cur_epoch
-                                                    || effective_v100_hbm_ndiv(pci_token)
-                                                        != cur_hbm_snap)
-                                                {
-                                                    return false;
-                                                }
-                                                crate::rmapi_node::gpu_activity_epoch(this_gpu_id)
-                                                    == cur_activity_epoch
-                                                    && nv_rs_core::gpu::hbm_clock::is_gv100_pre_write_quiescent(io)
-                                            },
+                                            false,
+                                            |_, _| false,
                                             |us| unsafe { nv_rs_os_busy_us(us) },
-                                        );
+                                        )
+                                    };
                                     if hw_idle_sample.is_some() {
                                         pmu_pmgr::reset_hw_idle_counters(regs);
                                     }

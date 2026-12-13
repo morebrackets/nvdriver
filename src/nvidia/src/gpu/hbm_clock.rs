@@ -1371,6 +1371,10 @@ pub struct HbmDeferredOutcome {
     pub write_inhibited_user_write: bool,
 }
 
+/// Maximum number of failed quiescent rollback verification attempts before giving up and
+/// leaving the session write-inhibited in [`HbmSessionState::ClockUnknown`].
+pub const MAX_DEFERRED_ROLLBACK_RETRIES: u8 = 3;
+
 /// Coalesces and defers live GV100 HBM2 PLL changes (adaptive ECC backoff and sysfs
 /// `v100_hbm_ndiv` writes) until the GPU is quiescent so `HBMPLL_COEFF_MC` (`0x98BC98`)
 /// is never written mid-workload.
@@ -1388,6 +1392,8 @@ pub struct HbmDeferredStep {
     /// quiescent tick after an earlier target-write lock/readback failure could not roll
     /// back immediately because live GPU traffic arrived during the lock poll.
     pub pending_rollback: Option<HbmCoeff>,
+    /// Number of failed quiescent rollback verification attempts consumed for `pending_rollback`.
+    pub pending_rollback_retries: u8,
 }
 
 #[inline]
@@ -1415,7 +1421,17 @@ impl HbmDeferredStep {
             pending_backoff: false,
             pending_backoff_reasons: 0,
             pending_rollback: None,
+            pending_rollback_retries: 0,
         }
+    }
+
+    /// Returns `true` when applying pending work will touch HBMPLL hardware (deferred
+    /// rollback, queued sysfs change, or queued ECC backoff), so callers only pause
+    /// engine scheduling on ticks that actually need to program the PLL.
+    pub const fn has_pending_hw_step(&self, session: &HbmSession) -> bool {
+        self.pending_rollback.is_some()
+            || (!session.write_inhibited()
+                && (self.pending_user_ndiv.is_some() || self.pending_backoff))
     }
 
     /// Queues an explicit sysfs write to `v100_hbm_ndiv` / `v100_hbm_ndiv_map`.
@@ -1562,6 +1578,13 @@ impl HbmDeferredStep {
                 ) {
                     if session.state == HbmSessionState::RolledBack {
                         self.pending_rollback = None;
+                        self.pending_rollback_retries = 0;
+                    } else {
+                        self.pending_rollback_retries =
+                            self.pending_rollback_retries.saturating_add(1);
+                        if self.pending_rollback_retries >= MAX_DEFERRED_ROLLBACK_RETRIES {
+                            self.pending_rollback = None;
+                        }
                     }
                     return Some(HbmDeferredOutcome {
                         status,
@@ -1615,6 +1638,7 @@ impl HbmDeferredStep {
                 Some((status, deferred_rollback)) => {
                     if let Some(rb) = deferred_rollback {
                         self.pending_rollback = Some(rb);
+                        self.pending_rollback_retries = 0;
                     }
                     // If a pending ECC backoff was retained alongside a strong downward
                     // user decrease (e.g. 0 -> 65), clear it once the hardware step lands
@@ -1655,6 +1679,7 @@ impl HbmDeferredStep {
                 Some((status, deferred_rollback)) => {
                     if let Some(rb) = deferred_rollback {
                         self.pending_rollback = Some(rb);
+                        self.pending_rollback_retries = 0;
                     }
                     self.pending_backoff = false;
                     let reasons = self.pending_backoff_reasons;
@@ -4300,7 +4325,54 @@ mod tests {
         assert_eq!(sess.current_khz, from_coeff.khz());
         assert_eq!(sess.backoff.active_ndiv, 74);
         assert_eq!(deferred.pending_rollback, None);
+        assert_eq!(deferred.pending_rollback_retries, 0);
         assert!(sess.write_inhibited());
+
+        // Sustained lock/readback failure on deferred rollback must stop retrying after
+        // MAX_DEFERRED_ROLLBACK_RETRIES instead of reprogramming forever.
+        let mut mock2 = LockFailOnTargetWrite {
+            base: MockGv100::new(65),
+            fail_next_write: false,
+        };
+        let (mut sess2, _) = HbmSession::begin(&mut mock2, 74, |_| {});
+        let mut deferred2 = HbmDeferredStep::new();
+        assert!(deferred2.record_user_write(82, &mut sess2));
+        mock2.fail_next_write = true;
+        assert!(deferred2
+            .poll_and_apply_quiesced(
+                &mut sess2,
+                &mut mock2,
+                true,
+                |_, phase| matches!(phase, HbmWritePhase::Target),
+                |_| {},
+            )
+            .is_some());
+        assert!(deferred2.pending_rollback.is_some());
+        for attempt in 1..=MAX_DEFERRED_ROLLBACK_RETRIES {
+            let out = deferred2
+                .poll_and_apply_quiesced(
+                    &mut sess2,
+                    &mut mock2,
+                    true,
+                    |_, phase| matches!(phase, HbmWritePhase::Rollback),
+                    |_| {},
+                )
+                .expect("retry attempt should run");
+            assert!(matches!(
+                out.status,
+                HbmUnlockStatus::FailedUnverified { .. }
+            ));
+            assert_eq!(deferred2.pending_rollback_retries, attempt);
+            if attempt < MAX_DEFERRED_ROLLBACK_RETRIES {
+                assert!(deferred2.pending_rollback.is_some());
+            } else {
+                assert_eq!(deferred2.pending_rollback, None);
+            }
+        }
+        assert!(!deferred2.has_pending_hw_step(&sess2));
+        assert!(deferred2
+            .poll_and_apply_quiesced(&mut sess2, &mut mock2, true, |_, _| true, |_| {})
+            .is_none());
     }
 
     #[test]

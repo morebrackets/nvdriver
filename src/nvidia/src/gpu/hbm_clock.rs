@@ -1312,6 +1312,7 @@ impl HbmSession {
         }
         match survey_gv100_hbm_with_fallback(io, self.enabled_fbpa_mask) {
             Ok(cur) if cur.ndiv() == base.ndiv() => {
+                self.state = HbmSessionState::RolledBack;
                 self.current_khz = cur.khz();
                 self.backoff.active_ndiv = cur.ndiv();
                 self.survey_fault = None;

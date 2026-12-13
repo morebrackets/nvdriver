@@ -645,6 +645,16 @@ pub(crate) unsafe fn pcie_p2p_allowed(_gpu_a: u32, _gpu_b: u32) -> bool {
     false
 }
 
+/// Returns `true` when P2P transport is permitted between `gpu_a` and `gpu_b` — either via
+/// reciprocal active NVLink 2.0 links or via allowed raw-BAR PCIe P2P.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn p2p_transport_allowed(gpu_a: u32, gpu_b: u32) -> bool {
+    unsafe {
+        (nvlink_link_count(gpu_a, gpu_b) > 0 && nvlink_link_count(gpu_b, gpu_a) > 0)
+            || pcie_p2p_allowed(gpu_a, gpu_b)
+    }
+}
+
 /// Ensures the GV100 hardware PCIe P2P Mailbox is programmed between `local_gpu` and
 /// `remote_gpu`, returning `local_gpu`'s 3-bit `peer_id` (0..7) for
 /// `NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY` PTEs.
@@ -654,7 +664,7 @@ pub(crate) unsafe fn ensure_p2p_peer_id(local_gpu: u32, remote_gpu: u32) -> Opti
         if local_gpu == 0 || remote_gpu == 0 || local_gpu == remote_gpu {
             return None;
         }
-        if !pcie_p2p_allowed(local_gpu, remote_gpu) {
+        if !p2p_transport_allowed(local_gpu, remote_gpu) {
             return None;
         }
         let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
@@ -722,7 +732,7 @@ pub(crate) unsafe fn setup_p2p_mailbox_pair(gpu_a: u32, gpu_b: u32) -> Option<(u
         if gpu_a == 0 || gpu_b == 0 || gpu_a == gpu_b {
             return None;
         }
-        if !pcie_p2p_allowed(gpu_a, gpu_b) {
+        if !p2p_transport_allowed(gpu_a, gpu_b) {
             return None;
         }
         let ptr = RMAPI_NODE_PTR;

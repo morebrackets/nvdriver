@@ -6135,14 +6135,6 @@ void nv_rs_rmapi_os_mem_unpin_atomic(u64 token)
         nv_rs_rmapi_alloc_destroy(alloc, charge);
 }
 
-#ifndef NV_RS_PCI_TEST_EDU
-/* Registers CPU-mappable KMS fallback system pages under `(client, device, handle)` as a
- * real page-backed `0x0071` (`Backing::UserPages`) RM allocation.
- *
- * Coherency policy: rejects non-coherent devices, forced SWIOTLB / confidential-computing
- * bounce paths, and direct-DMA pages outside the device's direct DMA limit, and holds an
- * `atomic_pin_count` for the allocation's lifetime so no future GPU mapping can introduce
- * a bounced or non-coherent streaming DMA view that would diverge from GEM CPU mmap writes. */
 static bool nv_rs_dev_has_translating_iommu(struct device *dev)
 {
 #ifdef CONFIG_IOMMU_API
@@ -6158,6 +6150,14 @@ static bool nv_rs_dev_has_translating_iommu(struct device *dev)
     return false;
 }
 
+#ifndef NV_RS_PCI_TEST_EDU
+/* Registers CPU-mappable KMS fallback system pages under `(client, device, handle)` as a
+ * real page-backed `0x0071` (`Backing::UserPages`) RM allocation.
+ *
+ * Coherency policy: rejects non-coherent devices, forced SWIOTLB / confidential-computing
+ * bounce paths, and direct-DMA pages outside the device's direct DMA limit, and holds an
+ * `atomic_pin_count` for the allocation's lifetime so no future GPU mapping can introduce
+ * a bounced or non-coherent streaming DMA view that would diverge from GEM CPU mmap writes. */
 int nv_rs_rmapi_register_kms_pages(u32 client, u32 device, u32 handle,
                                    u32 gpu_id, struct page *const *pages,
                                    u32 page_count);

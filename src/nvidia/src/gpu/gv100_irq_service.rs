@@ -400,12 +400,12 @@ pub fn clear_pgraph_exceptions(
 /// `PGRAPH_INTR_EXCEPTION` so a full collector leaves the fault pending in hardware
 /// for the immediate next IRQ pass rather than dropping a cleared fault.
 pub trait FatalFaultSink {
-    fn can_accept(&self) -> bool;
+    fn can_accept(&mut self) -> bool;
     fn record(&mut self, summary: PgraphExceptionSummary, xid_code: u32);
 }
 
 impl FatalFaultSink for () {
-    fn can_accept(&self) -> bool {
+    fn can_accept(&mut self) -> bool {
         true
     }
     fn record(&mut self, _summary: PgraphExceptionSummary, _xid_code: u32) {}
@@ -1325,7 +1325,7 @@ mod tests {
             seen: std::vec::Vec<(Option<u64>, u32, u32)>,
         }
         impl FatalFaultSink for TestSink {
-            fn can_accept(&self) -> bool {
+            fn can_accept(&mut self) -> bool {
                 self.accept
             }
             fn record(&mut self, summary: PgraphExceptionSummary, xid: u32) {
@@ -1397,7 +1397,7 @@ mod tests {
             seen: std::vec::Vec<(Option<u64>, u32, u32)>,
         }
         impl FatalFaultSink for TestSink {
-            fn can_accept(&self) -> bool {
+            fn can_accept(&mut self) -> bool {
                 self.accept
             }
             fn record(&mut self, summary: PgraphExceptionSummary, xid: u32) {

@@ -1301,6 +1301,14 @@ pub struct Channel {
     pub bound: bool,
     pub enabled: bool,
     pub on_runlist: bool,
+    /// Tracks runlist-removal confirmation separately from `on_runlist`:
+    /// `0` = clean (matches `on_runlist`),
+    /// `1` = a prior removal submission failed after staging/submit attempt so hardware's
+    ///       active runlist image may still reference this channel until a replacement image
+    ///       is confirmed submitted,
+    /// `2` = temporarily cleared from `on_runlist` for the current `submit_runlist_internal`
+    ///       call so pre-submission failures restore only channels that were previously on-list.
+    pub runlist_removal_state: u8,
     /// True once `schedule` (or `schedule_joined`) has executed the enable/disable-ref step for
     /// this channel in the current scheduled lifetime (cleared on RC recovery or channel stop).
     pub enable_staged: bool,
@@ -2411,6 +2419,7 @@ impl<A: RmAlloc> Table<A> {
             bound: false,
             enabled: false,
             on_runlist: false,
+            runlist_removal_state: 0,
             enable_staged: false,
             flag_3b0,
             rm_group,
@@ -3998,6 +4007,19 @@ impl<A: RmAlloc> Table<A> {
         })
     }
 
+    /// Returns `true` when GR0 (`runlist == 0`) has no other active (bound, on-runlist, or
+    /// unconfirmed-removal) TSG besides the channel identified by `(gpu, instance_address)`,
+    /// so destructive GR0 reset / FECS ctxsw recovery will not disrupt unrelated graphics work.
+    pub fn can_reset_shared_gr0_for_instance(&self, gpu: u32, instance_address: u64) -> bool {
+        for ch in self.channels.iter().flatten() {
+            if Self::is_live_rc_channel(ch, gpu, instance_address) {
+                return ch.runlist == 0
+                    && !self.has_other_active_group_on_runlist(gpu, 0, ch.client, ch.group);
+            }
+        }
+        !self.has_other_active_group_on_runlist(gpu, 0, 0, 0)
+    }
+
     /// Returns `Some((fault_chid, group_id, runlist, notified_channels))`.
     pub fn rc_recover_by_instance(
         &mut self,
@@ -4022,7 +4044,7 @@ impl<A: RmAlloc> Table<A> {
 
         // 1. Disable all live channels in the faulting TSG (matching `stop_channel` order:
         //    disable -> confirm TSG preemption -> confirm runlist removal -> unbind).
-        let mut had_on_runlist = false;
+        let mut needs_runlist_removal = false;
         let mut had_bound = false;
         for idx in 0..self.channels.len() {
             if let Some(ch) = self.channels[idx].as_mut() {
@@ -4031,8 +4053,8 @@ impl<A: RmAlloc> Table<A> {
                     ch.enabled = false;
                     ch.enable_staged = false;
                     ch.disables = ch.disables.saturating_add(1);
-                    if ch.on_runlist {
-                        had_on_runlist = true;
+                    if ch.on_runlist || ch.runlist_removal_state != 0 {
+                        needs_runlist_removal = true;
                     }
                     if ch.bound {
                         had_bound = true;
@@ -4052,29 +4074,49 @@ impl<A: RmAlloc> Table<A> {
         engine.bus_flush(gpu);
 
         // 3. Confirm runlist removal before unbinding any channel so hardware never parses
-        //    a live runlist entry referencing an unbound channel.
+        //    a live runlist entry referencing an unbound channel. Preserve each member's
+        //    prior `on_runlist` flag if staging fails before submission, and retain
+        //    `runlist_removal_state = 1` if submission fails without confirmation so a
+        //    subsequent close/recovery must still confirm a replacement runlist image.
         let mut removal_confirmed = preempt_confirmed;
-        if removal_confirmed && had_on_runlist {
+        if removal_confirmed && needs_runlist_removal {
             if engine.runlist_wait(gpu, runlist) == status::OK {
                 for idx in 0..self.channels.len() {
                     if let Some(ch) = self.channels[idx].as_mut() {
-                        if !ch.retire_pending && ch.client == client && ch.group == group_handle {
+                        if !ch.retire_pending
+                            && ch.client == client
+                            && ch.group == group_handle
+                            && ch.on_runlist
+                        {
                             ch.on_runlist = false;
+                            ch.runlist_removal_state = 2;
                         }
                     }
                 }
                 let (rm_st, _, submit_attempted) =
                     self.submit_runlist_internal(engine, gpu, runlist);
-                if rm_st != status::OK {
+                if rm_st == status::OK {
+                    for idx in 0..self.channels.len() {
+                        if let Some(ch) = self.channels[idx].as_mut() {
+                            if ch.gpu == gpu && ch.runlist == runlist && !ch.on_runlist {
+                                ch.runlist_removal_state = 0;
+                            }
+                        }
+                    }
+                } else {
                     removal_confirmed = false;
-                    if !submit_attempted {
-                        for idx in 0..self.channels.len() {
-                            if let Some(ch) = self.channels[idx].as_mut() {
-                                if !ch.retire_pending
-                                    && ch.client == client
-                                    && ch.group == group_handle
-                                {
+                    for idx in 0..self.channels.len() {
+                        if let Some(ch) = self.channels[idx].as_mut() {
+                            if !ch.retire_pending
+                                && ch.client == client
+                                && ch.group == group_handle
+                                && ch.runlist_removal_state == 2
+                            {
+                                if !submit_attempted {
                                     ch.on_runlist = true;
+                                    ch.runlist_removal_state = 0;
+                                } else {
+                                    ch.runlist_removal_state = 1;
                                 }
                             }
                         }
@@ -4581,7 +4623,7 @@ impl<A: RmAlloc> Table<A> {
         self.channels.iter().flatten().any(|ch| {
             ch.gpu == gpu
                 && ch.runlist == runlist
-                && (ch.on_runlist || ch.bound)
+                && (ch.on_runlist || ch.bound || ch.runlist_removal_state != 0)
                 && (ch.client != client || ch.group != group_handle)
         })
     }
@@ -4594,19 +4636,29 @@ impl<A: RmAlloc> Table<A> {
     ) {
         // Only scalars are taken out: a copy of the whole record made this frame larger
         // than the kernel build allows.
-        let Some((gpu, id, client, group_handle, runlist, on_runlist, bound, flag_3b0)) =
-            self.channels[index].as_ref().map(|channel| {
-                (
-                    channel.gpu,
-                    channel.id,
-                    channel.client,
-                    channel.group,
-                    channel.runlist,
-                    channel.on_runlist,
-                    channel.bound,
-                    channel.flag_3b0,
-                )
-            })
+        let Some((
+            gpu,
+            id,
+            client,
+            group_handle,
+            runlist,
+            on_runlist,
+            removal_unconfirmed,
+            bound,
+            flag_3b0,
+        )) = self.channels[index].as_ref().map(|channel| {
+            (
+                channel.gpu,
+                channel.id,
+                channel.client,
+                channel.group,
+                channel.runlist,
+                channel.on_runlist,
+                channel.runlist_removal_state != 0,
+                channel.bound,
+                channel.flag_3b0,
+            )
+        })
         else {
             return;
         };
@@ -4658,20 +4710,35 @@ impl<A: RmAlloc> Table<A> {
             }
             if !preempt_confirmed {
                 removal_confirmed = false;
-            } else if on_runlist {
+            } else if on_runlist || removal_unconfirmed {
                 if engine.runlist_wait(gpu, runlist) == status::OK {
-                    if let Some(channel) = self.channels[index].as_mut() {
-                        channel.on_runlist = false;
+                    if on_runlist {
+                        if let Some(channel) = self.channels[index].as_mut() {
+                            channel.on_runlist = false;
+                            channel.runlist_removal_state = 2;
+                        }
                     }
                     let (rm_st, _, submit_attempted) =
                         self.submit_runlist_internal(engine, gpu, runlist);
                     if rm_st == status::OK {
+                        for idx in 0..self.channels.len() {
+                            if let Some(ch) = self.channels[idx].as_mut() {
+                                if ch.gpu == gpu && ch.runlist == runlist && !ch.on_runlist {
+                                    ch.runlist_removal_state = 0;
+                                }
+                            }
+                        }
                         self.finalize_retired_on_runlist_with(engine, memory_os, gpu, runlist);
                     } else {
                         removal_confirmed = false;
-                        if !submit_attempted {
-                            if let Some(channel) = self.channels[index].as_mut() {
-                                channel.on_runlist = true;
+                        if let Some(channel) = self.channels[index].as_mut() {
+                            if channel.runlist_removal_state == 2 {
+                                if !submit_attempted {
+                                    channel.on_runlist = true;
+                                    channel.runlist_removal_state = 0;
+                                } else {
+                                    channel.runlist_removal_state = 1;
+                                }
                             }
                         }
                     }
@@ -5333,6 +5400,7 @@ mod unit_tests {
                 bound: false,
                 enabled: false,
                 on_runlist: false,
+                runlist_removal_state: 0,
                 enable_staged: false,
                 context_bound: false,
                 rm_group: 0,
@@ -5638,6 +5706,7 @@ mod unit_tests {
             bound: false,
             enabled: false,
             on_runlist: false,
+            runlist_removal_state: 0,
             enable_staged: false,
             context_bound: false,
             rm_group: 0,
@@ -5856,6 +5925,7 @@ mod unit_tests {
             bound: false,
             enabled: false,
             on_runlist: false,
+            runlist_removal_state: 0,
             enable_staged: false,
             context_bound: false,
             rm_group: 0,
@@ -6086,6 +6156,7 @@ mod unit_tests {
                 bound: true,
                 enabled: true,
                 on_runlist: true,
+                runlist_removal_state: 0,
                 enable_staged: true,
                 context_bound: false,
                 rm_group: 0,
@@ -6331,6 +6402,7 @@ mod unit_tests {
             bound: true,
             enabled: true,
             on_runlist: true,
+            runlist_removal_state: 0,
             enable_staged: true,
             context_bound: false,
             rm_group: 0,
@@ -6409,6 +6481,7 @@ mod unit_tests {
             bound: true,
             enabled: true,
             on_runlist: true,
+            runlist_removal_state: 0,
             enable_staged: true,
             context_bound: false,
             rm_group: 0,
@@ -6743,6 +6816,7 @@ mod unit_tests {
             bound: true,
             enabled: true,
             on_runlist: true,
+            runlist_removal_state: 0,
             enable_staged: true,
             context_bound: false,
             rm_group: 0,
@@ -6786,6 +6860,7 @@ mod unit_tests {
             bound: true,
             enabled: true,
             on_runlist: true,
+            runlist_removal_state: 0,
             enable_staged: true,
             context_bound: false,
             rm_group: 0,
@@ -6899,6 +6974,7 @@ mod unit_tests {
                     bound: true,
                     enabled: true,
                     on_runlist: true,
+                    runlist_removal_state: 0,
                     enable_staged: true,
                     context_bound: true,
                     rm_group: 0,

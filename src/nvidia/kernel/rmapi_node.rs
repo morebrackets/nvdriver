@@ -4050,9 +4050,19 @@ unsafe fn rc_recover_fault_inner(
                     }
                     (None, diag)
                 } else {
+                    // Check shared-GR0 occupancy BEFORE recovering the faulting channel so
+                    // destructive GR0 reset / FECS ctxsw recovery never disrupts another TSG
+                    // bound to shared runlist 0.
+                    let allow_gr0_reset = node
+                        .classes
+                        .channels
+                        .can_reset_shared_gr0_for_instance(gpu_id, inst_ptr);
                     // First clear PGRAPH SM HWW exceptions so FECS can preempt the faulting TSG cleanly,
                     // forwarding any distinct context's pending fatal fault into `follow_up_faults`.
-                    eng.rc_clear_pgraph_exceptions_into(inst_ptr, Some(&mut follow_up_faults));
+                    let _ = eng.rc_clear_pgraph_exceptions_into(
+                        inst_ptr,
+                        Some(&mut follow_up_faults),
+                    );
                     let res = node.classes.channels.rc_recover_by_instance(
                         eng, &mut os, gpu_id, inst_ptr, xid_code,
                         1, // NV2080_ENGINE_TYPE_GRAPHICS (`_nv030672rm(1) == 1`)
@@ -4062,6 +4072,7 @@ unsafe fn rc_recover_fault_inner(
                         eng.rc_clear_engine_faults(
                             rl,
                             cancel_mmu,
+                            allow_gr0_reset,
                             inst_ptr,
                             Some(&mut follow_up_faults),
                         )
@@ -4069,6 +4080,7 @@ unsafe fn rc_recover_fault_inner(
                         eng.rc_clear_engine_faults(
                             0,
                             cancel_mmu,
+                            allow_gr0_reset,
                             inst_ptr,
                             Some(&mut follow_up_faults),
                         )
@@ -4083,15 +4095,20 @@ unsafe fn rc_recover_fault_inner(
                 (false, cur_gen, res, gr_st, fecs_ctx, eng_st, eng.pci)
             }
         };
-        // Rearm the quiesced Linux IRQ handle and schedule any distinct follow-up fatal faults
-        // captured during recovery/refresh only AFTER `&mut LiveEngine` has been dropped.
+        // Submit any distinct follow-up fatal faults captured during recovery/refresh BEFORE
+        // rearming the quiesced Linux IRQ handle (both strictly AFTER `&mut LiveEngine` has
+        // been dropped) so captured faults enter the ring ahead of any newly arriving IRQ.
+        crate::rmapi_engine::schedule_pgraph_rc_batch(
+            gpu_id,
+            eng_runtime_gen,
+            &mut follow_up_faults,
+        );
         if irq_quiesced {
             let rearm_err = crate::rmapi_engine::rearm_irq_handle(irq_handle);
             if rearm_err != 0 {
                 crate::rmapi_engine::note_irq_rearm_failure(pci_for_note, rearm_err);
             }
         }
-        crate::rmapi_engine::schedule_pgraph_rc_batch(gpu_id, eng_runtime_gen, &follow_up_faults);
         if stale {
             if !stale_out.is_null() {
                 ptr::write(stale_out, true);
@@ -4200,6 +4217,26 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_pgraph_fault(
             stale_out,
             retry_out,
         )
+    }
+}
+
+/// Services pending PFIFO/PGRAPH interrupts on `gpu_id` (used by the deferred PGRAPH RC
+/// worker to drain a polling-mode exception once ring capacity becomes available).
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = gpu_id;
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        if gpu_id != 0 {
+            (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).service_interrupts_for_gpu(gpu_id);
+        }
     }
 }
 

@@ -366,31 +366,44 @@ fn program_coeff(
     program_coeff_with_fallback(io, coeff, None, delay_us)
 }
 
+enum ProgramCoeffErr {
+    PreWriteBusy,
+    Survey(HbmSurveyFault),
+    WriteOrLock,
+}
+
 /// Like [`program_coeff`], but when `fallback_mask` is `Some(non_zero)` (rollback / teardown
 /// restore of a previously surveyed card), a transient read failure on the static floorsweep
 /// fuses falls back to the cached silicon mask rather than blocking the baseline restore.
-/// The `PMC_BOOT_0` canary is still strictly enforced before any write.
-fn program_coeff_with_fallback(
-    io: &mut impl RegisterIo,
+/// The `PMC_BOOT_0` canary is still strictly enforced before any write, and `pre_write_ok`
+/// runs immediately before `HBMPLL_COEFF_MC` (`0x98BC98`) is written.
+fn program_coeff_guarded<R: RegisterIo>(
+    io: &mut R,
     coeff: HbmCoeff,
     fallback_mask: Option<u16>,
+    mut pre_write_ok: impl FnMut(&mut R) -> bool,
     mut delay_us: impl FnMut(u32),
-) -> Result<u32, Option<HbmSurveyFault>> {
-    canary_fault(io).map_err(Some)?;
+) -> Result<u32, ProgramCoeffErr> {
+    canary_fault(io).map_err(ProgramCoeffErr::Survey)?;
     // Resolved before the write: a card whose enabled partitions cannot be told is not written,
     // unless a rollback/restore already holds the silicon's verified floorsweep mask.
     let enabled = match gv100_enabled_fbpa_mask_checked(io) {
         Ok(mask) => mask,
         Err(fault) => match fallback_mask.filter(|&m| m != 0) {
             Some(cached) => cached,
-            None => return Err(Some(fault)),
+            None => return Err(ProgramCoeffErr::Survey(fault)),
         },
     };
-    io.write32(HBMPLL_COEFF_MC, coeff.0).map_err(|_| None)?;
+    if !pre_write_ok(io) {
+        return Err(ProgramCoeffErr::PreWriteBusy);
+    }
+    io.write32(HBMPLL_COEFF_MC, coeff.0)
+        .map_err(|_| ProgramCoeffErr::WriteOrLock)?;
     // Post-write PRI probe on the first enabled partition; partition 0 may be fused off (#399).
-    safe_read(io, fbpa_coeff(enabled.trailing_zeros() as usize)).ok_or(None)?;
+    safe_read(io, fbpa_coeff(enabled.trailing_zeros() as usize))
+        .ok_or(ProgramCoeffErr::WriteOrLock)?;
     if !check_canary(io) {
-        return Err(None);
+        return Err(ProgramCoeffErr::WriteOrLock);
     }
     let mut elapsed_us = 0u32;
     for _ in 0..LOCK_TIMEOUT_POLLS {
@@ -410,13 +423,25 @@ fn program_coeff_with_fallback(
         if all_locked {
             return match survey_gv100_hbm_with_fallback(io, fallback_mask) {
                 Ok(confirmed) if confirmed == coeff => Ok(elapsed_us),
-                _ => Err(None),
+                _ => Err(ProgramCoeffErr::WriteOrLock),
             };
         }
         delay_us(LOCK_POLL_US);
         elapsed_us = elapsed_us.saturating_add(LOCK_POLL_US);
     }
-    Err(None)
+    Err(ProgramCoeffErr::WriteOrLock)
+}
+
+fn program_coeff_with_fallback(
+    io: &mut impl RegisterIo,
+    coeff: HbmCoeff,
+    fallback_mask: Option<u16>,
+    delay_us: impl FnMut(u32),
+) -> Result<u32, Option<HbmSurveyFault>> {
+    program_coeff_guarded(io, coeff, fallback_mask, |_| true, delay_us).map_err(|err| match err {
+        ProgramCoeffErr::Survey(f) => Some(f),
+        ProgramCoeffErr::PreWriteBusy | ProgramCoeffErr::WriteOrLock => None,
+    })
 }
 
 /// Attempts to raise a GV100 card's HBM2 clock to `target_ndiv` (default `78` = 1053 MHz).
@@ -517,6 +542,63 @@ fn set_gv100_hbm_ndiv_noted(
     set_gv100_hbm_ndiv_noted_with_fallback(io, target_ndiv, None, delay_us)
 }
 
+/// Like [`set_gv100_hbm_ndiv_noted_with_fallback`], returning `None` if `pre_write_ok`
+/// rejects the write immediately before `HBMPLL_COEFF_MC` (`0x98BC98`) is touched.
+fn set_gv100_hbm_ndiv_guarded<R: RegisterIo>(
+    io: &mut R,
+    target_ndiv: u8,
+    fallback_mask: Option<u16>,
+    pre_write_ok: impl FnMut(&mut R) -> bool,
+    mut delay_us: impl FnMut(u32),
+) -> Option<(HbmUnlockStatus, Option<HbmSurveyFault>)> {
+    if target_ndiv == 0 {
+        return Some((HbmUnlockStatus::Skipped, None));
+    }
+    let target = target_ndiv.clamp(MIN_STOCK_NDIV, MAX_SAFE_NDIV);
+    let (from, enabled) = match survey_gv100_hbm_checked_with_mask_fallback(io, fallback_mask) {
+        Ok(surveyed) => surveyed,
+        Err(fault) => return Some((HbmUnlockStatus::FailedRolledBack, Some(fault))),
+    };
+    if from.mdiv() != STOCK_MDIV
+        || from.pldiv() != STOCK_PLDIV
+        || from.ndiv() < MIN_STOCK_NDIV
+        || from.ndiv() > MAX_SAFE_NDIV
+    {
+        return Some((HbmUnlockStatus::Skipped, None));
+    }
+    if from.ndiv() == target {
+        return Some((HbmUnlockStatus::AlreadyAtOrAbove { current: from }, None));
+    }
+    let to = from.with_ndiv(target);
+    let write_fallback = fallback_mask.map(|_| enabled);
+    match program_coeff_guarded(io, to, write_fallback, pre_write_ok, &mut delay_us) {
+        Ok(lock_us) => Some((HbmUnlockStatus::Unlocked { from, to, lock_us }, None)),
+        Err(ProgramCoeffErr::PreWriteBusy) => None,
+        // Fresh-mask refusal before the target write: nothing was written to HBMPLL_COEFF_MC,
+        // so skip rollback instead of issuing an unnecessary write that could fail.
+        Err(ProgramCoeffErr::Survey(refused))
+            if matches!(
+                refused.kind,
+                HbmSurveyFaultKind::FbpaCountUnusable | HbmSurveyFaultKind::FbioFuseUnusable
+            ) =>
+        {
+            Some((HbmUnlockStatus::FailedRolledBack, Some(refused)))
+        }
+        // The rollback runs otherwise; a canary refusal before the target write is kept so
+        // a verified rollback of a target that was never written is not logged as one.
+        Err(err) => {
+            let refused = match err {
+                ProgramCoeffErr::Survey(f) => Some(f),
+                ProgramCoeffErr::PreWriteBusy | ProgramCoeffErr::WriteOrLock => None,
+            };
+            match program_coeff_with_fallback(io, from, Some(enabled), &mut delay_us) {
+                Ok(_) => Some((HbmUnlockStatus::FailedRolledBack, refused)),
+                Err(_) => Some((HbmUnlockStatus::FailedUnverified { from }, refused)),
+            }
+        }
+    }
+}
+
 /// Like [`set_gv100_hbm_ndiv_noted`], but when `fallback_mask` is `Some(non_zero)` (used for
 /// downward safety steps — live ECC backoff or sysfs return to baseline — on an already
 /// surveyed card), a transient read failure on the static floorsweep fuses falls back to the
@@ -525,47 +607,10 @@ fn set_gv100_hbm_ndiv_noted_with_fallback(
     io: &mut impl RegisterIo,
     target_ndiv: u8,
     fallback_mask: Option<u16>,
-    mut delay_us: impl FnMut(u32),
+    delay_us: impl FnMut(u32),
 ) -> (HbmUnlockStatus, Option<HbmSurveyFault>) {
-    if target_ndiv == 0 {
-        return (HbmUnlockStatus::Skipped, None);
-    }
-    let target = target_ndiv.clamp(MIN_STOCK_NDIV, MAX_SAFE_NDIV);
-    let (from, enabled) = match survey_gv100_hbm_checked_with_mask_fallback(io, fallback_mask) {
-        Ok(surveyed) => surveyed,
-        Err(fault) => return (HbmUnlockStatus::FailedRolledBack, Some(fault)),
-    };
-    if from.mdiv() != STOCK_MDIV
-        || from.pldiv() != STOCK_PLDIV
-        || from.ndiv() < MIN_STOCK_NDIV
-        || from.ndiv() > MAX_SAFE_NDIV
-    {
-        return (HbmUnlockStatus::Skipped, None);
-    }
-    if from.ndiv() == target {
-        return (HbmUnlockStatus::AlreadyAtOrAbove { current: from }, None);
-    }
-    let to = from.with_ndiv(target);
-    let write_fallback = fallback_mask.map(|_| enabled);
-    match program_coeff_with_fallback(io, to, write_fallback, &mut delay_us) {
-        Ok(lock_us) => (HbmUnlockStatus::Unlocked { from, to, lock_us }, None),
-        // Fresh-mask refusal before the target write: nothing was written to HBMPLL_COEFF_MC,
-        // so skip rollback instead of issuing an unnecessary write that could fail.
-        Err(Some(refused))
-            if matches!(
-                refused.kind,
-                HbmSurveyFaultKind::FbpaCountUnusable | HbmSurveyFaultKind::FbioFuseUnusable
-            ) =>
-        {
-            (HbmUnlockStatus::FailedRolledBack, Some(refused))
-        }
-        // The rollback runs otherwise; a canary refusal before the target write is kept so
-        // a verified rollback of a target that was never written is not logged as one.
-        Err(refused) => match program_coeff_with_fallback(io, from, Some(enabled), &mut delay_us) {
-            Ok(_) => (HbmUnlockStatus::FailedRolledBack, refused),
-            Err(_) => (HbmUnlockStatus::FailedUnverified { from }, refused),
-        },
-    }
+    set_gv100_hbm_ndiv_guarded(io, target_ndiv, fallback_mask, |_| true, delay_us)
+        .unwrap_or((HbmUnlockStatus::Skipped, None))
 }
 
 /// Stock GV100 Tesla V100 HBM2 NDIV (`65` = 877.5 MHz at 27 MHz XTAL / 2).
@@ -1001,12 +1046,24 @@ impl HbmSession {
         &mut self,
         io: &mut impl RegisterIo,
         target_ndiv: u8,
-        mut delay_us: impl FnMut(u32),
+        delay_us: impl FnMut(u32),
     ) -> HbmUnlockStatus {
+        self.step_to_guarded(io, target_ndiv, |_| true, delay_us)
+            .unwrap_or(HbmUnlockStatus::Skipped)
+    }
+
+    /// Like [`Self::step_to`], returning `None` without mutating session state if
+    /// `pre_write_ok` rejects the write right before `HBMPLL_COEFF_MC` (`0x98BC98`).
+    fn step_to_guarded<R: RegisterIo>(
+        &mut self,
+        io: &mut R,
+        target_ndiv: u8,
+        pre_write_ok: impl FnMut(&mut R) -> bool,
+        mut delay_us: impl FnMut(u32),
+    ) -> Option<HbmUnlockStatus> {
         if self.write_inhibited() {
-            return HbmUnlockStatus::Skipped;
+            return Some(HbmUnlockStatus::Skipped);
         }
-        self.target_ndiv = target_ndiv;
         // Downward safety steps (live ECC backoff or sysfs return to baseline) fall back to
         // the cached static silicon floorsweep mask on a transient fuse-read glitch so an
         // elevated clock can always be lowered while the GPU stays in service. Upward steps
@@ -1019,12 +1076,14 @@ impl HbmSession {
                 None
             }
         });
-        let (st, fault) = set_gv100_hbm_ndiv_noted_with_fallback(
+        let (st, fault) = set_gv100_hbm_ndiv_guarded(
             io,
             target_ndiv,
             downward_fallback,
+            pre_write_ok,
             &mut delay_us,
-        );
+        )?;
+        self.target_ndiv = target_ndiv;
         self.survey_fault = fault;
         match st {
             HbmUnlockStatus::Unlocked { to, .. } => {
@@ -1065,7 +1124,7 @@ impl HbmSession {
             }
             HbmUnlockStatus::Skipped => {}
         }
-        st
+        Some(st)
     }
 
     /// Steps down one rung on instability (CE timeout / ECC error / RC fault).
@@ -1166,26 +1225,33 @@ impl HbmSession {
     }
 }
 
-/// Checks whether GV100 graphics and framebuffer/memory engines are quiescent before
-/// writing `HBMPLL_COEFF_MC` (`0x98BC98`).
+/// Checks whether GV100 graphics and framebuffer/memory engines are strictly quiescent
+/// before attempting a live `HBMPLL_COEFF_MC` (`0x98BC98`) write.
 ///
-/// Re-locking the 8 HBM2 PLLs without an FB halt/self-refresh sequence while CUDA kernels
-/// or Copy Engines are actively reading/writing VRAM can corrupt in-flight memory traffic
-/// or wedge PGRAPH. Requiring a 0% GR and 0% FB hardware utilization window, no RMAPI
-/// activity in the tick, and `NV_PGRAPH_STATUS == 0` ensures live HBM steps (adaptive
-/// ECC backoff and sysfs `v100_hbm_ndiv` writes) execute only during idle gaps.
+/// Requires strictly zero raw GR and FB busy cycle counts (`HwIdleSample::is_strictly_idle`,
+/// never relying on `< 1%` percentage truncation), no RMAPI activity in the tick, and
+/// `NV_PGRAPH_STATUS == 0`.
 pub fn is_gv100_engines_idle(
     io: &mut impl RegisterIo,
-    hw_util: Option<(u32, u32)>,
+    hw_idle: Option<crate::gpu::pmu_pmgr::HwIdleSample>,
     activity_seen: bool,
 ) -> bool {
     if activity_seen {
         return false;
     }
-    if hw_util != Some((0, 0)) {
+    if !hw_idle.is_some_and(|s| s.is_strictly_idle()) {
         return false;
     }
+    is_gv100_pre_write_quiescent(io)
+}
+
+/// Immediate pre-write quiescence check executed right before `HBMPLL_COEFF_MC` (`0x98BC98`)
+/// is written, after the 16-FBPA survey completes: confirms `NV_PGRAPH_STATUS == 0` and
+/// strictly zero GR/FB busy cycles since the tick's counter reset so a channel doorbell
+/// arriving during the survey aborts the PLL write cleanly.
+pub fn is_gv100_pre_write_quiescent(io: &mut impl RegisterIo) -> bool {
     safe_read(io, crate::gpu::ctxsw_dump::NV_PGRAPH_STATUS) == Some(0)
+        && crate::gpu::pmu_pmgr::hw_idle_counters_zero(io)
 }
 
 /// Outcome of a quiescence-gated live HBM2 step produced by [`HbmDeferredStep::poll_and_apply`].
@@ -1242,17 +1308,22 @@ impl HbmDeferredStep {
     ///
     /// Returns `true` when the write schedules an actual clock change (superseding any
     /// prior instability backoff), and `false` for a same-target no-op or write-inhibited
-    /// session so same-tick ECC instability is not dropped.
-    pub fn record_user_write(&mut self, requested_ndiv: u8, session: &HbmSession) -> bool {
+    /// session so same-tick ECC instability is not dropped. Records `session.backoff.user_ndiv`
+    /// even on an equal-active no-op so a later ECC backoff is not undone by passive polling.
+    pub fn record_user_write(&mut self, requested_ndiv: u8, session: &mut HbmSession) -> bool {
         self.suppressed_user_ndiv = None;
         if session.write_inhibited() {
             self.pending_user_ndiv = Some(requested_ndiv);
             self.pending_user_explicit = true;
             return false;
         }
-        if effective_user_target_ndiv(requested_ndiv, session) == session.backoff.active_ndiv {
-            // Same-target rewrite is a no-op: clear any obsolete queued override, but preserve
+        let effective = effective_user_target_ndiv(requested_ndiv, session);
+        if effective == session.backoff.active_ndiv {
+            // Same-target rewrite is a no-op: record the accepted user target so a future
+            // ECC backoff is preserved, clear any obsolete queued override, and preserve
             // any pending/same-tick instability backoff.
+            session.backoff.user_ndiv = requested_ndiv;
+            session.backoff.ceiling_ndiv = effective;
             self.pending_user_ndiv = None;
             self.pending_user_explicit = false;
             return false;
@@ -1266,7 +1337,7 @@ impl HbmDeferredStep {
 
     /// Reconciles passive polling of the effective `v100_hbm_ndiv` target (including per-BDF
     /// map additions or removals) with any queued or instability-suppressed target.
-    pub fn record_user_request(&mut self, requested_ndiv: u8, session: &HbmSession) {
+    pub fn record_user_request(&mut self, requested_ndiv: u8, session: &mut HbmSession) {
         if self
             .suppressed_user_ndiv
             .is_some_and(|sup| sup != requested_ndiv)
@@ -1276,14 +1347,18 @@ impl HbmDeferredStep {
         if self.suppressed_user_ndiv == Some(requested_ndiv) {
             return;
         }
+        let effective = effective_user_target_ndiv(requested_ndiv, session);
         if let Some(pending) = self.pending_user_ndiv {
             if requested_ndiv == pending {
                 return;
             }
             if requested_ndiv == session.backoff.user_ndiv
-                || effective_user_target_ndiv(requested_ndiv, session)
-                    == session.backoff.active_ndiv
+                || effective == session.backoff.active_ndiv
             {
+                if effective == session.backoff.active_ndiv {
+                    session.backoff.user_ndiv = requested_ndiv;
+                    session.backoff.ceiling_ndiv = effective;
+                }
                 self.pending_user_ndiv = None;
                 self.pending_user_explicit = false;
             } else {
@@ -1294,13 +1369,16 @@ impl HbmDeferredStep {
             }
             return;
         }
-        if requested_ndiv != session.backoff.user_ndiv
-            && effective_user_target_ndiv(requested_ndiv, session) != session.backoff.active_ndiv
-        {
-            self.pending_user_ndiv = Some(requested_ndiv);
-            self.pending_user_explicit = false;
-            self.pending_backoff = false;
-            self.pending_backoff_reasons = 0;
+        if requested_ndiv != session.backoff.user_ndiv {
+            if effective == session.backoff.active_ndiv {
+                session.backoff.user_ndiv = requested_ndiv;
+                session.backoff.ceiling_ndiv = effective;
+            } else {
+                self.pending_user_ndiv = Some(requested_ndiv);
+                self.pending_user_explicit = false;
+                self.pending_backoff = false;
+                self.pending_backoff_reasons = 0;
+            }
         }
     }
 
@@ -1325,17 +1403,22 @@ impl HbmDeferredStep {
         self.pending_backoff_reasons |= reason_mask;
     }
 
-    /// Applies at most one queued HBM2 PLL step once `engines_idle` is true.
+    /// Applies at most one queued HBM2 PLL step once `engines_idle` is true and
+    /// `pre_write_ok` still confirms quiescence right before `HBMPLL_COEFF_MC` (`0x98BC98`).
     ///
+    /// If `pre_write_ok` returns `false` right before the register write (e.g. a userspace
+    /// channel doorbell arrived during the 16-FBPA survey), aborts before writing any PLL
+    /// register, leaves `session` untouched, and retains the queued step for the next idle tick.
     /// When `session.write_inhibited()` is true, clears queued work immediately without
     /// waiting for quiescence and reports an explicit user write so the caller can log
     /// [`HbmOutcome::WriteInhibited`].
     #[inline(never)]
-    pub fn poll_and_apply(
+    pub fn poll_and_apply_quiesced<R: RegisterIo>(
         &mut self,
         session: &mut HbmSession,
-        io: &mut impl RegisterIo,
+        io: &mut R,
         engines_idle: bool,
+        pre_write_ok: impl FnMut(&mut R) -> bool,
         delay_us: impl FnMut(u32),
     ) -> Option<HbmDeferredOutcome> {
         if session.write_inhibited() {
@@ -1362,31 +1445,81 @@ impl HbmDeferredStep {
         if let Some(ndiv) = self.pending_user_ndiv.take() {
             let explicit = self.pending_user_explicit;
             self.pending_user_explicit = false;
-            let st = if explicit {
-                session.on_user_write(io, ndiv, delay_us)
-            } else {
-                session.on_user_request(io, ndiv, delay_us)
-            };
-            return st.map(|status| HbmDeferredOutcome {
-                status,
-                backoff_reason_mask: 0,
-                requested_ndiv: ndiv,
-                write_inhibited_user_write: false,
-            });
+            if !explicit && ndiv == session.backoff.user_ndiv {
+                return None;
+            }
+            let target = effective_user_target_ndiv(ndiv, session);
+            if target == session.backoff.active_ndiv {
+                session.backoff.user_ndiv = ndiv;
+                session.backoff.ceiling_ndiv = target;
+                return None;
+            }
+            let saved_backoff = session.backoff;
+            session.backoff.user_ndiv = ndiv;
+            session.backoff.ceiling_ndiv = target;
+            session.backoff.active_ndiv = target;
+            match session.step_to_guarded(io, target, pre_write_ok, delay_us) {
+                Some(status) => {
+                    return Some(HbmDeferredOutcome {
+                        status,
+                        backoff_reason_mask: 0,
+                        requested_ndiv: ndiv,
+                        write_inhibited_user_write: false,
+                    });
+                }
+                None => {
+                    session.backoff = saved_backoff;
+                    self.pending_user_ndiv = Some(ndiv);
+                    self.pending_user_explicit = explicit;
+                    return None;
+                }
+            }
         }
         if self.pending_backoff {
-            self.pending_backoff = false;
-            let reasons = self.pending_backoff_reasons;
-            self.pending_backoff_reasons = 0;
-            let st = session.on_instability(io, delay_us);
-            return st.map(|status| HbmDeferredOutcome {
-                status,
-                backoff_reason_mask: reasons,
-                requested_ndiv: session.target_ndiv,
-                write_inhibited_user_write: false,
-            });
+            let saved_backoff = session.backoff;
+            let Some(next) = session.backoff.on_instability() else {
+                self.pending_backoff = false;
+                self.pending_backoff_reasons = 0;
+                return None;
+            };
+            match session.step_to_guarded(io, next, pre_write_ok, delay_us) {
+                Some(status) => {
+                    self.pending_backoff = false;
+                    let reasons = self.pending_backoff_reasons;
+                    self.pending_backoff_reasons = 0;
+                    return Some(HbmDeferredOutcome {
+                        status,
+                        backoff_reason_mask: reasons,
+                        requested_ndiv: session.target_ndiv,
+                        write_inhibited_user_write: false,
+                    });
+                }
+                None => {
+                    session.backoff = saved_backoff;
+                    return None;
+                }
+            }
         }
         None
+    }
+
+    /// Convenience wrapper around [`Self::poll_and_apply_quiesced`] using
+    /// [`is_gv100_pre_write_quiescent`] as the pre-write gate.
+    #[inline]
+    pub fn poll_and_apply(
+        &mut self,
+        session: &mut HbmSession,
+        io: &mut impl RegisterIo,
+        engines_idle: bool,
+        delay_us: impl FnMut(u32),
+    ) -> Option<HbmDeferredOutcome> {
+        self.poll_and_apply_quiesced(
+            session,
+            io,
+            engines_idle,
+            is_gv100_pre_write_quiescent,
+            delay_us,
+        )
     }
 }
 
@@ -3686,23 +3819,50 @@ mod tests {
 
     #[test]
     fn gv100_engines_idle_requires_zero_util_no_activity_and_zero_pgraph_status() {
+        use crate::gpu::pmu_pmgr::HwIdleSample;
+        let idle = HwIdleSample {
+            gpu_pct: 0,
+            mem_pct: 0,
+            raw_gr_busy: 0,
+            raw_fb_busy: 0,
+        };
+        let sub_1pct_fb = HwIdleSample {
+            gpu_pct: 0,
+            mem_pct: 0,
+            raw_gr_busy: 0,
+            raw_fb_busy: 50,
+        };
+        let sub_1pct_gr = HwIdleSample {
+            gpu_pct: 0,
+            mem_pct: 0,
+            raw_gr_busy: 12,
+            raw_fb_busy: 0,
+        };
+
         let mut mock = MockGv100::new(65);
-        // MockGv100 returns 0 for NV_PGRAPH_STATUS (0x400700) by default.
-        assert!(is_gv100_engines_idle(&mut mock, Some((0, 0)), false));
-        // Any RMAPI activity, non-zero GR/FB util, or unreadable counters -> busy.
-        assert!(!is_gv100_engines_idle(&mut mock, Some((0, 0)), true));
-        assert!(!is_gv100_engines_idle(&mut mock, Some((1, 0)), false));
-        assert!(!is_gv100_engines_idle(&mut mock, Some((0, 1)), false));
+        // MockGv100 returns 0 for NV_PGRAPH_STATUS (0x400700) and PMU idle counters by default.
+        assert!(is_gv100_engines_idle(&mut mock, Some(idle), false));
+        // Any RMAPI activity, sub-1% non-zero raw GR/FB count, or missing counters -> busy.
+        assert!(!is_gv100_engines_idle(&mut mock, Some(idle), true));
+        assert!(!is_gv100_engines_idle(&mut mock, Some(sub_1pct_fb), false));
+        assert!(!is_gv100_engines_idle(&mut mock, Some(sub_1pct_gr), false));
         assert!(!is_gv100_engines_idle(&mut mock, None, false));
 
         struct BusyPgraph {
             base: MockGv100,
             pgraph_status: u32,
+            fb_busy_cnt: u32,
         }
         impl RegisterIo for BusyPgraph {
             fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
                 if offset == crate::gpu::ctxsw_dump::NV_PGRAPH_STATUS {
                     return Ok(self.pgraph_status);
+                }
+                if offset
+                    == crate::gpu::pmu_pmgr::PMU_IDLE_COUNT_BASE
+                        + 2 * crate::gpu::pmu_pmgr::PMU_IDLE_STRIDE
+                {
+                    return Ok(self.fb_busy_cnt);
                 }
                 self.base.read32(offset)
             }
@@ -3713,12 +3873,16 @@ mod tests {
         let mut busy = BusyPgraph {
             base: MockGv100::new(65),
             pgraph_status: 1,
+            fb_busy_cnt: 0,
         };
-        assert!(!is_gv100_engines_idle(&mut busy, Some((0, 0)), false));
+        assert!(!is_gv100_engines_idle(&mut busy, Some(idle), false));
         busy.pgraph_status = 0xbadf_0001;
-        assert!(!is_gv100_engines_idle(&mut busy, Some((0, 0)), false));
+        assert!(!is_gv100_engines_idle(&mut busy, Some(idle), false));
         busy.pgraph_status = 0;
-        assert!(is_gv100_engines_idle(&mut busy, Some((0, 0)), false));
+        busy.fb_busy_cnt = 5;
+        assert!(!is_gv100_engines_idle(&mut busy, Some(idle), false));
+        busy.fb_busy_cnt = 0;
+        assert!(is_gv100_engines_idle(&mut busy, Some(idle), false));
     }
 
     #[test]
@@ -3742,7 +3906,17 @@ mod tests {
         assert_eq!(mock.writes, writes_after_unlock);
         assert_eq!(sess.backoff.active_ndiv, 82);
 
-        // On the first idle tick, coalesces into ONE rung step (82 -> 78) with combined reasons.
+        // If work starts mid-survey right before HBMPLL_COEFF_MC is written, pre_write_ok
+        // aborts before any PLL write, keeps session Ready, and retains the queued backoff.
+        assert!(deferred
+            .poll_and_apply_quiesced(&mut sess, &mut mock, true, |_| false, |_| {})
+            .is_none());
+        assert_eq!(mock.writes, writes_after_unlock);
+        assert_eq!(sess.state, HbmSessionState::Ready);
+        assert_eq!(sess.backoff.active_ndiv, 82);
+        assert!(deferred.pending_backoff);
+
+        // On the next idle tick, coalesces into ONE rung step (82 -> 78) with combined reasons.
         let out = deferred
             .poll_and_apply(&mut sess, &mut mock, true, |_| {})
             .expect("queued backoff should apply when idle");
@@ -3765,21 +3939,48 @@ mod tests {
     #[test]
     fn hbm_deferred_step_handles_busy_sysfs_writes_and_instability_precedence() {
         let mut mock = MockGv100::new(65);
-        let (mut sess, _) = HbmSession::begin(&mut mock, 78, |_| {});
+        let (mut sess, _) = HbmSession::begin(&mut mock, 82, |_| {});
         let writes_after_unlock = mock.writes;
 
         let mut deferred = HbmDeferredStep::new();
+        // Back off 82 -> 78 so user_ndiv=82, active_ndiv=78.
+        deferred.record_instability(&sess, HbmBackoffReason::EccSbe.bit());
+        let _ = deferred
+            .poll_and_apply(&mut sess, &mut mock, true, |_| {})
+            .unwrap();
+        assert_eq!(sess.backoff.user_ndiv, 82);
+        assert_eq!(sess.backoff.active_ndiv, 78);
+
+        // Equal-active explicit write of 78 returns false (does not drop same-tick ECC),
+        // AND updates user_ndiv=78 so a later ECC backoff to 74 is NOT undone by passive polling.
+        assert!(!deferred.record_user_write(78, &mut sess));
+        assert_eq!(sess.backoff.user_ndiv, 78);
+        deferred.record_instability(&sess, HbmBackoffReason::EccDbe.bit());
+        let out_74 = deferred
+            .poll_and_apply(&mut sess, &mut mock, true, |_| {})
+            .expect("same-tick ECC backoff must still run after equal-active write");
+        assert!(matches!(
+            out_74.status,
+            HbmUnlockStatus::Unlocked { from, to, .. } if from.ndiv() == 78 && to.ndiv() == 74
+        ));
+        assert_eq!(sess.backoff.active_ndiv, 74);
+        // Unchanged passive poll of 78 must NOT undo the 78 -> 74 backoff.
+        deferred.record_user_request(78, &mut sess);
+        assert!(deferred
+            .poll_and_apply(&mut sess, &mut mock, true, |_| {})
+            .is_none());
+        assert_eq!(sess.backoff.active_ndiv, 74);
+
         // User queues upward raise (82) while busy, then fresh DBE occurs before idle:
         // upward raise is cancelled and suppressed across subsequent passive polls until a
         // new explicit write or effective target change occurs, and converted into a one-rung
-        // backoff (78 -> 74) on idle.
-        assert!(deferred.record_user_write(82, &sess));
+        // backoff (74 -> 70) on idle.
+        assert!(deferred.record_user_write(82, &mut sess));
         assert!(deferred
             .poll_and_apply(&mut sess, &mut mock, false, |_| {})
             .is_none());
         deferred.record_instability(&sess, HbmBackoffReason::EccDbe.bit());
-        // Subsequent passive poll still sees unchanged 82; must NOT recreate the cancelled raise.
-        deferred.record_user_request(82, &sess);
+        deferred.record_user_request(82, &mut sess);
         assert!(deferred.pending_user_ndiv.is_none());
         assert!(deferred.pending_backoff);
         let out = deferred
@@ -3787,30 +3988,25 @@ mod tests {
             .expect("backoff should supersede queued upward user write after fresh DBE");
         assert!(matches!(
             out.status,
-            HbmUnlockStatus::Unlocked { from, to, .. } if from.ndiv() == 78 && to.ndiv() == 74
+            HbmUnlockStatus::Unlocked { from, to, .. } if from.ndiv() == 74 && to.ndiv() == 70
         ));
         assert_eq!(out.backoff_reason_mask, HbmBackoffReason::EccDbe.bit());
-        assert_eq!(sess.backoff.active_ndiv, 74);
+        assert_eq!(sess.backoff.active_ndiv, 70);
 
-        // Removing a queued per-BDF override (82 -> global 74) invalidates the pending target
+        // Removing a queued per-BDF override (82 -> global 70) invalidates the pending target
         // even when HbmWriteTracker reports no explicit global write.
-        assert!(deferred.record_user_write(82, &sess));
+        assert!(deferred.record_user_write(82, &mut sess));
         assert_eq!(deferred.pending_user_ndiv, Some(82));
-        deferred.record_user_request(74, &sess);
+        deferred.record_user_request(70, &mut sess);
         assert_eq!(deferred.pending_user_ndiv, None);
+        assert_eq!(sess.backoff.user_ndiv, 70);
         assert!(deferred
             .poll_and_apply(&mut sess, &mut mock, true, |_| {})
             .is_none());
 
-        // Same-target explicit rewrite (74 while active == 74) returns false so same-tick ECC
-        // instability is NOT dropped.
-        assert!(!deferred.record_user_write(74, &sess));
-        deferred.record_instability(&sess, HbmBackoffReason::EccSbe.bit());
-        assert!(deferred.pending_backoff);
-
         // User queues baseline restore (0 -> 65) while busy, then SBE occurs before idle:
         // downward/baseline user request is preserved and applied on idle.
-        assert!(deferred.record_user_write(0, &sess));
+        assert!(deferred.record_user_write(0, &mut sess));
         deferred.record_instability(&sess, HbmBackoffReason::EccSbe.bit());
         assert!(deferred
             .poll_and_apply(&mut sess, &mut mock, false, |_| {})
@@ -3820,10 +4016,10 @@ mod tests {
             .expect("downward user write should apply on idle");
         assert!(matches!(
             out2.status,
-            HbmUnlockStatus::Unlocked { from, to, .. } if from.ndiv() == 74 && to.ndiv() == 65
+            HbmUnlockStatus::Unlocked { from, to, .. } if from.ndiv() == 70 && to.ndiv() == 65
         ));
         assert_eq!(out2.backoff_reason_mask, 0);
         assert_eq!(sess.backoff.active_ndiv, 65);
-        assert_eq!(mock.writes, writes_after_unlock + 2);
+        assert_eq!(mock.writes, writes_after_unlock + 4);
     }
 }

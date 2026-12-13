@@ -3419,12 +3419,13 @@ fn run_runtime_engines(
                                         tick_aux.last_target_gpc
                                     };
                                     tick_aux.last_target_gpc = new_gpc;
-                                    let hw_util = if is_1hz_tick {
-                                        let u = pmu_pmgr::sample_hw_idle_utilization(regs);
+                                    let (hw_idle_sample, hw_util) = if is_1hz_tick {
+                                        let sample = pmu_pmgr::sample_hw_idle_counters(regs);
+                                        let u = sample.map(|s| (s.gpu_pct, s.mem_pct));
                                         tick_aux.last_hw_util = u;
-                                        u
+                                        (sample, u)
                                     } else {
-                                        tick_aux.last_hw_util
+                                        (None, tick_aux.last_hw_util)
                                     };
                                     let cur_activity_epoch =
                                         crate::rmapi_node::gpu_activity_epoch(this_gpu_id);
@@ -3455,8 +3456,9 @@ fn run_runtime_engines(
                                     // of the same NDIV value after a backoff (#260).
                                     //
                                     // Never write `HBMPLL_COEFF_MC` (`0x98BC98`) while GR or FB/HBM
-                                    // is active: queue changes and apply them on the first quiescent
-                                    // 1 Hz tick so live reclocking cannot glitch active VRAM traffic.
+                                    // is active: queue changes and apply them on the first strictly
+                                    // quiescent 1 Hz tick, re-checking activity epoch, `PGRAPH_STATUS`,
+                                    // and raw PMU busy counters right before the coefficient write.
                                     let cur_epoch =
                                         crate::rmapi_node::hbm_instability_epoch(this_gpu_id);
                                     let cur_hbm_snap = effective_v100_hbm_ndiv(regs.pci_token());
@@ -3465,7 +3467,7 @@ fn run_runtime_engines(
                                     if user_wrote_hbm {
                                         user_superseded_instability = tick_aux
                                             .hbm_deferred
-                                            .record_user_write(cur_hbm_snap.ndiv, &hbm_session);
+                                            .record_user_write(cur_hbm_snap.ndiv, &mut hbm_session);
                                         if user_superseded_instability {
                                             tick_aux.seen_instability_epoch = cur_epoch;
                                             let _ = crate::rmapi_node::take_hbm_instability_reasons(
@@ -3475,7 +3477,7 @@ fn run_runtime_engines(
                                     } else {
                                         tick_aux
                                             .hbm_deferred
-                                            .record_user_request(cur_hbm_snap.ndiv, &hbm_session);
+                                            .record_user_request(cur_hbm_snap.ndiv, &mut hbm_session);
                                     }
                                     if !user_superseded_instability
                                         && cur_epoch != tick_aux.seen_instability_epoch
@@ -3492,15 +3494,21 @@ fn run_runtime_engines(
                                     let hbm_quiescent =
                                         nv_rs_core::gpu::hbm_clock::is_gv100_engines_idle(
                                             regs,
-                                            hw_util,
+                                            hw_idle_sample,
                                             activity_seen,
                                         );
-                                    let deferred_out = tick_aux.hbm_deferred.poll_and_apply(
-                                        &mut hbm_session,
-                                        regs,
-                                        hbm_quiescent,
-                                        |us| unsafe { nv_rs_os_busy_us(us) },
-                                    );
+                                    let deferred_out =
+                                        tick_aux.hbm_deferred.poll_and_apply_quiesced(
+                                            &mut hbm_session,
+                                            regs,
+                                            hbm_quiescent,
+                                            |io| {
+                                                crate::rmapi_node::gpu_activity_epoch(this_gpu_id)
+                                                    == cur_activity_epoch
+                                                    && nv_rs_core::gpu::hbm_clock::is_gv100_pre_write_quiescent(io)
+                                            },
+                                            |us| unsafe { nv_rs_os_busy_us(us) },
+                                        );
                                     tick_aux.live_mclk_khz = hbm_session.current_khz;
                                     // A live step that did not end in a verified new clock, and a
                                     // sysfs write dropped by a write-inhibited session, are logged

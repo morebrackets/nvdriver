@@ -3969,7 +3969,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_fault(
             return 0;
         };
         let node = &mut *ptr;
-        if let Some(gpu) = node.gpus.facts_mut(gpu_id) {
+        if xid_code == nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT
+            && let Some(gpu) = node.gpus.facts_mut(gpu_id)
+        {
             gpu.props.last_mmu_fault_valid = true;
             // `_nv040797rm`: valid(bit 31) | client_type=GPC(bit 20) | access_type=WRITE(2<<16)
             // | replayable(bit 7) | fault_type=PDE(0).

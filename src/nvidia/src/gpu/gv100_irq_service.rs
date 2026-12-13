@@ -49,6 +49,17 @@ const PGRAPH_EX_SKED: u32 = 1 << 8;
 const PGRAPH_EX_FE_DEBUG: u32 = 1 << 9;
 const PGRAPH_EX_GPC: u32 = 1 << 24;
 const PGRAPH_EX_BE: u32 = 1 << 25;
+/// Non-GPC `NV_PGRAPH_EXCEPTION` (`0x400108`) HWW unit bits that represent fatal
+/// graphics-engine faults requiring Xid 13 Robust Channel recovery.
+pub const PGRAPH_EX_NON_GPC_HWW_MASK: u32 = PGRAPH_EX_FE
+    | PGRAPH_EX_MEMFMT
+    | PGRAPH_EX_PD
+    | PGRAPH_EX_SCC
+    | PGRAPH_EX_DS
+    | PGRAPH_EX_MME
+    | PGRAPH_EX_SKED;
+/// `NV_PGRAPH_PRI_FECS_CURRENT_CTX`: bit 31 = VALID, bits 27:0 = instance-block phys >> 12.
+pub const FECS_CURRENT_CTX: u32 = 0x0040_9b00;
 const PGRAPH_HWW_RESET_BIT30: u32 = 0x4000_0000;
 const PGRAPH_ECC_RESET_BIT31: u32 = 0x8000_0000;
 const FECS_ECC_STATUS: u32 = 0x0040_9678;
@@ -159,6 +170,41 @@ pub struct PgraphExceptionSummary {
     /// Compact GPC/TPC detail when `PGRAPH_EX_GPC` was set:
     /// `(gpc << 28) | (tpc << 24) | ((g_esr & 0xff) << 16) | (lrf_st & 0xffff)`.
     pub gpc_detail: u32,
+    /// Non-zero SM0/SM1 `HWW_WARP_ESR & 0xffff` error code captured on a faulting TPC.
+    pub warp_esr: u32,
+    /// Snapshot of `NV_PGRAPH_PRI_FECS_CURRENT_CTX` (`0x409b00`) before clearing.
+    pub current_ctx: u32,
+}
+
+impl PgraphExceptionSummary {
+    /// Returns the fatal NVIDIA Xid code (`Xid 13` / `GR_EXCEPTION`) when this PGRAPH
+    /// exception is an unrecoverable graphics-engine fault (non-GPC unit HWW or SM warp
+    /// exception), or `None` for benign/correctable exceptions (e.g. SM/GPC/FECS ECC SBEs).
+    pub const fn fatal_xid_code(self) -> Option<u32> {
+        if self.exception == u32::MAX {
+            return None;
+        }
+        if (self.exception & PGRAPH_EX_NON_GPC_HWW_MASK) != 0 || (self.warp_esr & 0x0000_ffff) != 0
+        {
+            Some(crate::gpu::rc_recovery::xid::GR_EXCEPTION)
+        } else {
+            None
+        }
+    }
+
+    /// Decodes the 4 KiB-aligned faulting channel instance-block address from
+    /// `NV_PGRAPH_PRI_FECS_CURRENT_CTX` (`bit 31 = VALID`, `bits 27:0 = inst_ptr >> 12`).
+    pub const fn faulting_inst_ptr(self) -> Option<u64> {
+        if self.current_ctx == u32::MAX || (self.current_ctx & 0x8000_0000) == 0 {
+            return None;
+        }
+        let ptr = self.current_ctx & 0x0fff_ffff;
+        if ptr == 0 {
+            None
+        } else {
+            Some((ptr as u64) << 12)
+        }
+    }
 }
 
 fn rmw_hww_reset_bit30(io: &mut impl RegisterIo, reg: u32) -> Result<(), NvStatus> {
@@ -194,27 +240,57 @@ pub fn clear_pgraph_exceptions(
         return Ok(PgraphExceptionSummary {
             exception: u32::MAX,
             gpc_detail: 0,
+            warp_esr: 0,
+            current_ctx: 0,
         });
     }
+    let current_ctx = if !force_all && ex != 0 && ex != u32::MAX {
+        io.read32(FECS_CURRENT_CTX)?
+    } else {
+        0
+    };
     let eff = if force_all { u32::MAX } else { ex };
     let mut gpc_detail = 0u32;
+    let mut warp_esr = 0u32;
 
     if !force_all && ex != u32::MAX && (ex & PGRAPH_EX_GPC) != 0 {
         let gpc_mask = io.read32(PGRAPH_EXCEPTION1)?;
         if gpc_mask != 0 && gpc_mask != u32::MAX {
-            let gpc = gpc_mask.trailing_zeros();
-            if gpc < 6 {
+            let mut rem = gpc_mask & 0x3f;
+            'gpc_scan: while rem != 0 {
+                let gpc = rem.trailing_zeros();
+                rem &= !(1u32 << gpc);
                 for tpc in 0..7u32 {
                     let base = 0x0050_4000 + gpc * 0x8000 + tpc * 0x800;
                     let tpc_ex = io.read32(base + 0x508)?;
                     if tpc_ex != 0 && tpc_ex != u32::MAX {
                         let lrf_st = io.read32(base + 0x358)?;
                         let g_esr = io.read32(base + 0x614)?;
-                        gpc_detail = ((gpc & 0xf) << 28)
+                        let detail = ((gpc & 0xf) << 28)
                             | ((tpc & 0xf) << 24)
                             | ((g_esr & 0xff) << 16)
                             | (lrf_st & 0xffff);
-                        break;
+                        if gpc_detail == 0 {
+                            gpc_detail = detail;
+                        }
+                        let sm0 = io.read32(base + 0x730)?;
+                        let sm1 = io.read32(base + 0x7b0)?;
+                        let w0 = if sm0 != u32::MAX {
+                            sm0 & 0x0000_ffff
+                        } else {
+                            0
+                        };
+                        let w1 = if sm1 != u32::MAX {
+                            sm1 & 0x0000_ffff
+                        } else {
+                            0
+                        };
+                        let w = if w0 != 0 { w0 } else { w1 };
+                        if w != 0 {
+                            warp_esr = w;
+                            gpc_detail = detail;
+                            break 'gpc_scan;
+                        }
                     }
                 }
             }
@@ -283,6 +359,8 @@ pub fn clear_pgraph_exceptions(
     Ok(PgraphExceptionSummary {
         exception: if ex == u32::MAX { 0 } else { ex },
         gpc_detail,
+        warp_esr,
+        current_ctx,
     })
 }
 
@@ -294,6 +372,9 @@ pub struct ServiceOutcome {
     pub sw_methods_serviced: u32,
     pub pgraph_exception: u32,
     pub pgraph_exception_detail: u32,
+    pub pgraph_warp_esr: u32,
+    pub fatal_xid: u32,
+    pub fatal_inst_ptr: u64,
     pub stuck_mask: u32,
     pub rearmed_mask: u32,
 }
@@ -421,6 +502,22 @@ impl StormGuardedServicer {
                 outcome.pgraph_exception |= summary.exception;
                 if outcome.pgraph_exception_detail == 0 {
                     outcome.pgraph_exception_detail = summary.gpc_detail;
+                }
+                if outcome.pgraph_warp_esr == 0 && summary.warp_esr != 0 {
+                    outcome.pgraph_warp_esr = summary.warp_esr;
+                    if summary.gpc_detail != 0 {
+                        outcome.pgraph_exception_detail = summary.gpc_detail;
+                    }
+                }
+                if let Some(xid) = summary.fatal_xid_code() {
+                    if outcome.fatal_xid == 0 {
+                        outcome.fatal_xid = xid;
+                    }
+                    if outcome.fatal_inst_ptr == 0 {
+                        if let Some(inst_ptr) = summary.faulting_inst_ptr() {
+                            outcome.fatal_inst_ptr = inst_ptr;
+                        }
+                    }
                 }
             }
             let other = gr_intr & !PGRAPH_INTR_SW_METHOD;
@@ -777,6 +874,9 @@ mod tests {
         assert_eq!(out.pgraph_serviced, PGRAPH_INTR_EXCEPTION);
         assert_eq!(out.pgraph_exception, PGRAPH_EX_GPC);
         assert_eq!(out.pgraph_exception_detail, 0x3020_8000);
+        assert_eq!(out.pgraph_warp_esr, 0);
+        assert_eq!(out.fatal_xid, 0);
+        assert_eq!(out.fatal_inst_ptr, 0);
         assert_eq!(out.stuck_mask, 0);
         assert_eq!(out.rearmed_mask, PMC_BIT_PGRAPH);
         assert_eq!(gpu.base.get(PMC_INTR_EN_0), PMC_BIT_PGRAPH);
@@ -1026,5 +1126,74 @@ mod tests {
         let out = svc.thread_service(&mut gpu).unwrap();
         assert_eq!(out.stuck_mask, PMC_BIT_PGRAPH);
         assert_eq!(out.rearmed_mask, 0);
+    }
+
+    #[test]
+    fn sm_warp_exception_reports_xid13_and_faulting_inst_ptr() {
+        let mut gpu = FakeGpu::new();
+        // GPC 1 TPC 2 has a benign ECC SBE while GPC 4 TPC 3 has a fatal SM1 warp exception
+        // (0x0010 = MISALIGNED_ADDR); FECS_CURRENT_CTX points to instance block 0x0007_fdf0_1000.
+        let gpc1_tpc2 = 0x0050_4000 + 0x8000 + 2 * 0x800;
+        let gpc4_tpc3 = 0x0050_4000 + 4 * 0x8000 + 3 * 0x800;
+        gpu.set(PGRAPH_INTR, PGRAPH_INTR_EXCEPTION);
+        gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+        gpu.set(PGRAPH_EXCEPTION1, (1 << 1) | (1 << 4));
+        gpu.set(FECS_CURRENT_CTX, 0x8000_0000 | 0x007f_df01);
+        gpu.set(gpc1_tpc2 + 0x508, 0x2);
+        gpu.set(gpc1_tpc2 + 0x358, 0x8000);
+        gpu.set(gpc1_tpc2 + 0x614, 0x20);
+        gpu.set(gpc4_tpc3 + 0x508, 0x2);
+        gpu.set(gpc4_tpc3 + 0x614, 0x02);
+        gpu.set(gpc4_tpc3 + 0x7b0, 0x0100_0010);
+
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+        let out = svc.thread_service(&mut gpu).unwrap();
+        assert_eq!(out.fatal_xid, crate::gpu::rc_recovery::xid::GR_EXCEPTION);
+        assert_eq!(out.fatal_inst_ptr, 0x0000_0007_fdf0_1000);
+        assert_eq!(out.pgraph_warp_esr, 0x0010);
+        assert_eq!(out.pgraph_exception_detail, 0x4302_0000);
+        assert_eq!(out.stuck_mask, 0);
+        assert_eq!(out.rearmed_mask, PMC_BIT_PGRAPH);
+    }
+
+    #[test]
+    fn non_gpc_hww_exception_reports_xid13_and_rejects_invalid_ctx() {
+        let mut gpu = FakeGpu::new();
+        gpu.set(PGRAPH_INTR, PGRAPH_INTR_EXCEPTION);
+        gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_FE | PGRAPH_EX_SKED);
+        gpu.set(0x0040_4000, 0x4);
+        gpu.set(0x0040_7020, 0x1);
+        // VALID bit (bit 31) clear -> faulting_inst_ptr() must return None (0).
+        gpu.set(FECS_CURRENT_CTX, 0x007f_df01);
+
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+        let out = svc.thread_service(&mut gpu).unwrap();
+        assert_eq!(out.fatal_xid, crate::gpu::rc_recovery::xid::GR_EXCEPTION);
+        assert_eq!(out.fatal_inst_ptr, 0);
+        assert_eq!(out.pgraph_warp_esr, 0);
+
+        // Bus-error FECS_CURRENT_CTX (0xffffffff) and zero pointer (0x8000_0000) must also yield None.
+        let bad_ff = PgraphExceptionSummary {
+            exception: PGRAPH_EX_FE,
+            gpc_detail: 0,
+            warp_esr: 0,
+            current_ctx: u32::MAX,
+        };
+        assert_eq!(bad_ff.faulting_inst_ptr(), None);
+        let zero_ptr = PgraphExceptionSummary {
+            exception: PGRAPH_EX_FE,
+            gpc_detail: 0,
+            warp_esr: 0,
+            current_ctx: 0x8000_0000,
+        };
+        assert_eq!(zero_ptr.faulting_inst_ptr(), None);
+        // Unreadable PGRAPH_EXCEPTION (0xffffffff) must not classify as fatal.
+        let unreadable = PgraphExceptionSummary {
+            exception: u32::MAX,
+            gpc_detail: 0,
+            warp_esr: 0x10,
+            current_ctx: 0x8000_1234,
+        };
+        assert_eq!(unreadable.fatal_xid_code(), None);
     }
 }

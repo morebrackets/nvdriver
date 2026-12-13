@@ -78,6 +78,15 @@ unsafe extern "C" {
     fn nv_rs_uvm_free_fault_ring(dev_ptr: *mut c_void, cpu_ptr: *mut c_void, dma_addr: u64);
     fn nv_rs_uvm_fault_poll_start();
     fn nv_rs_uvm_fault_poll_stop();
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_schedule_pgraph_rc_fault(
+        gpu_id: u32,
+        inst_ptr: u64,
+        xid_code: u32,
+        ex_mask: u32,
+        detail: u32,
+        warp_esr: u32,
+    );
     fn nv_rs_runtime_request_gr_reset(pci: *mut c_void) -> i32;
     fn nv_rs_runtime_gr_reset_in_flight(pci: *mut c_void) -> bool;
     fn nv_rs_runtime_request_hshub_update(
@@ -1508,6 +1517,19 @@ impl LiveEngine {
                         outcome.pgraph_exception_detail,
                     );
                 }
+            }
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        if outcome.fatal_xid != 0 {
+            unsafe {
+                nv_rs_rmapi_schedule_pgraph_rc_fault(
+                    self.gpu_id,
+                    outcome.fatal_inst_ptr,
+                    outcome.fatal_xid,
+                    outcome.pgraph_exception,
+                    outcome.pgraph_exception_detail,
+                    outcome.pgraph_warp_esr,
+                );
             }
         }
         if succeeded {
@@ -12608,6 +12630,17 @@ mod tests {
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_uvm_fault_poll_stop() {}
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_rmapi_schedule_pgraph_rc_fault(
+        _gpu_id: u32,
+        _inst_ptr: u64,
+        _xid_code: u32,
+        _ex_mask: u32,
+        _detail: u32,
+        _warp_esr: u32,
+    ) {
+    }
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_live_pci_irq() -> bool {

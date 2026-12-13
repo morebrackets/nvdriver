@@ -10647,9 +10647,15 @@ static bool nv_rs_rmapi_node_start_idle(int minor)
 /* The GPU is leaving. Files of its device node may still be open: they keep
  * working as files (their clients are freed at release), but the GPU is gone from the
  * table, its devices are freed here and new opens fail. */
+#ifndef NV_RS_PCI_TEST_EDU
+static void nv_rs_pgraph_rc_drain_gpu(u32 gpu_id, bool flush);
+#endif
+
 /* pdev is NULL for a platform GPU, which exports no dma-buf (it has no GSP-RM). */
 static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct pci_dev *pdev)
 {
+    u32 remove_gpu_id = (((u32)domain & 0xffffU) << 16) |
+                        ((u32)bus << 8) | (u32)slot;
     void (*release)(void *cookie) = NULL;
     void *cookie = NULL;
     struct nv_rs_gpu_owner *owner = NULL;
@@ -10671,8 +10677,7 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
     }
     /* Notify modeset/DRM consumers BEFORE tearing down GSP/DMA/RM state so
      * drm_atomic_helper_shutdown() and display channels can complete cleanly. */
-    nv_rs_modeset_unregister_gpu((((u32)domain & 0xffffU) << 16) |
-                                 ((u32)bus << 8) | (u32)slot);
+    nv_rs_modeset_unregister_gpu(remove_gpu_id);
     mutex_lock(&nv_rs_rmapi_lock);
     if (pdev)
         nv_rs_dmabuf_drop_pdev_pins(pdev);
@@ -10715,20 +10720,23 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
     }
     mutex_unlock(&nv_rs_rmapi_lock);
     if (minor >= 0) {
-        u32 remove_gpu_id = (((u32)domain & 0xffffU) << 16) |
-                            ((u32)bus << 8) | (u32)slot;
-
         nv_rs_rmapi_revoke_gpu_userd(minor, generation);
         nv_rs_rmapi_revoke_gpu_plat_io(minor, generation);
         nv_rs_rmapi_revoke_gpu_dyn_bar1(minor, generation, remove_gpu_id);
         wait_event(nv_rs_rmapi_owner_wq, nv_rs_rmapi_node_start_idle(minor));
     }
+#ifndef NV_RS_PCI_TEST_EDU
+    nv_rs_pgraph_rc_drain_gpu(remove_gpu_id, false);
+#endif
     if (owner) {
         int stop_err = nv_rs_gpu_owner_runtime_stop(owner);
         if (stop_err && dev)
             dev_warn(dev, "runtime worker teardown reported error during remove (%d)\n",
                      stop_err);
     }
+#ifndef NV_RS_PCI_TEST_EDU
+    nv_rs_pgraph_rc_drain_gpu(remove_gpu_id, true);
+#endif
     if (dev) {
 #ifndef NV_RS_PCI_TEST_EDU
         if (!pdev)
@@ -10847,7 +10855,8 @@ void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id)
     mutex_unlock(&nv_rs_rmapi_lock);
 }
 
-u32 nv_rs_rmapi_handle_rc_fault(u32 gpu_id, u64 inst_ptr, u64 fault_va, u32 xid_code)
+static u32 nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, u64 inst_ptr, u64 fault_info,
+                                          u32 xid_code, u32 warp_esr)
 {
     u32 chid = 0;
     u32 tsg_id = 0;
@@ -10862,12 +10871,146 @@ u32 nv_rs_rmapi_handle_rc_fault(u32 gpu_id, u64 inst_ptr, u64 fault_va, u32 xid_
     mutex_lock(&nv_rs_rmapi_lock);
     notified = nv_rs_rmapi_rc_recover_fault(gpu_id, inst_ptr, xid_code, &chid, &tsg_id, diag);
     mutex_unlock(&nv_rs_rmapi_lock);
-    pr_err("NVRM: Xid (PCI:%s): %u, pid=%d, name=%s, Channel %08x, TSG %u, FaultVA 0x%llx (inst=0x%llx notified=%u gr_st=0x%x ctx=0x%x eng=0x%x)\n",
-           bdf, xid_code, task_pid_nr(current), current->comm,
-           chid, tsg_id, (unsigned long long)fault_va,
-           (unsigned long long)inst_ptr, notified, diag[0], diag[1], diag[2]);
+    if (xid_code == 13u) {
+        pr_err("NVRM: Xid (PCI:%s): %u, pid=%d, name=%s, Channel %08x, TSG %u, ExDetail 0x%llx warp_esr=0x%x (inst=0x%llx notified=%u gr_st=0x%x ctx=0x%x eng=0x%x)\n",
+               bdf, xid_code, task_pid_nr(current), current->comm,
+               chid, tsg_id, (unsigned long long)fault_info, warp_esr,
+               (unsigned long long)inst_ptr, notified, diag[0], diag[1], diag[2]);
+    } else {
+        pr_err("NVRM: Xid (PCI:%s): %u, pid=%d, name=%s, Channel %08x, TSG %u, FaultVA 0x%llx (inst=0x%llx notified=%u gr_st=0x%x ctx=0x%x eng=0x%x)\n",
+               bdf, xid_code, task_pid_nr(current), current->comm,
+               chid, tsg_id, (unsigned long long)fault_info,
+               (unsigned long long)inst_ptr, notified, diag[0], diag[1], diag[2]);
+    }
     return notified;
 }
+
+u32 nv_rs_rmapi_handle_rc_fault(u32 gpu_id, u64 inst_ptr, u64 fault_va, u32 xid_code)
+{
+    return nv_rs_rmapi_handle_rc_fault_ex(gpu_id, inst_ptr, fault_va, xid_code, 0);
+}
+
+#ifndef NV_RS_PCI_TEST_EDU
+#define NV_RS_PGRAPH_RC_RING_CAP 8u
+
+struct nv_rs_pgraph_rc_req {
+    u32 gpu_id;
+    u64 inst_ptr;
+    u32 xid_code;
+    u32 ex_mask;
+    u32 detail;
+    u32 warp_esr;
+};
+
+static DEFINE_SPINLOCK(nv_rs_pgraph_rc_lock);
+static struct nv_rs_pgraph_rc_req nv_rs_pgraph_rc_ring[NV_RS_PGRAPH_RC_RING_CAP];
+static u32 nv_rs_pgraph_rc_head;
+static u32 nv_rs_pgraph_rc_count;
+static bool nv_rs_pgraph_rc_stopping;
+
+static void nv_rs_pgraph_rc_work_fn(struct work_struct *work);
+static DECLARE_WORK(nv_rs_pgraph_rc_work, nv_rs_pgraph_rc_work_fn);
+
+static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
+{
+    (void)work;
+    for (;;) {
+        struct nv_rs_pgraph_rc_req req;
+        unsigned long flags;
+        bool have_req = false;
+
+        spin_lock_irqsave(&nv_rs_pgraph_rc_lock, flags);
+        if (!nv_rs_pgraph_rc_stopping && nv_rs_pgraph_rc_count > 0) {
+            req = nv_rs_pgraph_rc_ring[nv_rs_pgraph_rc_head];
+            nv_rs_pgraph_rc_head = (nv_rs_pgraph_rc_head + 1u) % NV_RS_PGRAPH_RC_RING_CAP;
+            nv_rs_pgraph_rc_count--;
+            have_req = true;
+        }
+        spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
+
+        if (!have_req)
+            break;
+
+        if (req.inst_ptr != 0) {
+            nv_rs_rmapi_handle_rc_fault_ex(req.gpu_id, req.inst_ptr,
+                                           ((u64)req.ex_mask << 32) | (u64)req.detail,
+                                           req.xid_code, req.warp_esr);
+        } else {
+            pr_err_ratelimited(
+                "NVRM: Xid (PCI:%04x:%02x:%02x.0): %u, PGRAPH fatal exception without valid FECS_CURRENT_CTX (ex=0x%x detail=0x%x warp_esr=0x%x)\n",
+                (req.gpu_id >> 16) & 0xffffu, (req.gpu_id >> 8) & 0xffu,
+                req.gpu_id & 0xffu, req.xid_code, req.ex_mask, req.detail,
+                req.warp_esr);
+        }
+    }
+}
+
+static void nv_rs_pgraph_rc_drain_gpu(u32 gpu_id, bool flush)
+{
+    unsigned long flags;
+    struct nv_rs_pgraph_rc_req kept[NV_RS_PGRAPH_RC_RING_CAP];
+    u32 kept_count = 0;
+    u32 i;
+
+    spin_lock_irqsave(&nv_rs_pgraph_rc_lock, flags);
+    for (i = 0; i < nv_rs_pgraph_rc_count; i++) {
+        u32 idx = (nv_rs_pgraph_rc_head + i) % NV_RS_PGRAPH_RC_RING_CAP;
+        if (nv_rs_pgraph_rc_ring[idx].gpu_id != gpu_id)
+            kept[kept_count++] = nv_rs_pgraph_rc_ring[idx];
+    }
+    for (i = 0; i < kept_count; i++)
+        nv_rs_pgraph_rc_ring[i] = kept[i];
+    nv_rs_pgraph_rc_head = 0;
+    nv_rs_pgraph_rc_count = kept_count;
+    spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
+
+    if (flush)
+        flush_work(&nv_rs_pgraph_rc_work);
+}
+
+void nv_rs_rmapi_schedule_pgraph_rc_fault(u32 gpu_id, u64 inst_ptr, u32 xid_code,
+                                          u32 ex_mask, u32 detail, u32 warp_esr)
+{
+    unsigned long flags;
+    u32 i;
+    bool queued = false;
+
+    if (!xid_code)
+        return;
+
+    spin_lock_irqsave(&nv_rs_pgraph_rc_lock, flags);
+    if (!nv_rs_pgraph_rc_stopping) {
+        for (i = 0; i < nv_rs_pgraph_rc_count; i++) {
+            u32 idx = (nv_rs_pgraph_rc_head + i) % NV_RS_PGRAPH_RC_RING_CAP;
+            struct nv_rs_pgraph_rc_req *slot = &nv_rs_pgraph_rc_ring[idx];
+            if (slot->gpu_id == gpu_id && slot->inst_ptr == inst_ptr &&
+                slot->xid_code == xid_code) {
+                slot->ex_mask |= ex_mask;
+                if (!slot->detail)
+                    slot->detail = detail;
+                if (!slot->warp_esr)
+                    slot->warp_esr = warp_esr;
+                queued = true;
+                break;
+            }
+        }
+        if (!queued && nv_rs_pgraph_rc_count < NV_RS_PGRAPH_RC_RING_CAP) {
+            u32 tail = (nv_rs_pgraph_rc_head + nv_rs_pgraph_rc_count) % NV_RS_PGRAPH_RC_RING_CAP;
+            nv_rs_pgraph_rc_ring[tail].gpu_id = gpu_id;
+            nv_rs_pgraph_rc_ring[tail].inst_ptr = inst_ptr;
+            nv_rs_pgraph_rc_ring[tail].xid_code = xid_code;
+            nv_rs_pgraph_rc_ring[tail].ex_mask = ex_mask;
+            nv_rs_pgraph_rc_ring[tail].detail = detail;
+            nv_rs_pgraph_rc_ring[tail].warp_esr = warp_esr;
+            nv_rs_pgraph_rc_count++;
+            queued = true;
+        }
+        if (queued)
+            queue_work(system_unbound_wq, &nv_rs_pgraph_rc_work);
+    }
+    spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
+}
+#endif
 
 static void nv_rs_rmapi_probe_cpu_info(void *state)
 {
@@ -11091,6 +11234,15 @@ int nv_rs_rmapi_node_init(void)
     nv_rs_rmapi_pending_unmap_had_busy = false;
 #ifndef NV_RS_PCI_TEST_EDU
     smp_store_release(&nv_rs_rmapi_events_stopping, false);
+    {
+        unsigned long flags;
+
+        spin_lock_irqsave(&nv_rs_pgraph_rc_lock, flags);
+        nv_rs_pgraph_rc_stopping = false;
+        nv_rs_pgraph_rc_head = 0;
+        nv_rs_pgraph_rc_count = 0;
+        spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
+    }
 #endif
     nv_rs_rmapi_state = state;
     result = misc_register(&nv_rs_rmapi_device);
@@ -11227,6 +11379,16 @@ void nv_rs_rmapi_node_exit(void)
     smp_store_release(&nv_rs_rmapi_events_stopping, true);
     /* the GPUs (and their interrupts) are gone: no IRQ thread schedules the RM-event retry any more */
     cancel_delayed_work_sync(&nv_rs_rmapi_events_retry);
+    {
+        unsigned long flags;
+
+        spin_lock_irqsave(&nv_rs_pgraph_rc_lock, flags);
+        nv_rs_pgraph_rc_stopping = true;
+        nv_rs_pgraph_rc_head = 0;
+        nv_rs_pgraph_rc_count = 0;
+        spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
+    }
+    cancel_work_sync(&nv_rs_pgraph_rc_work);
     atomic_set(&nv_rs_rusd_stopping, 1);
     cancel_delayed_work_sync(&nv_rs_rusd_work);
 #endif

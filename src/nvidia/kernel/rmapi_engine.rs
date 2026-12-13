@@ -81,6 +81,7 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_schedule_pgraph_rc_fault(
         gpu_id: u32,
+        runtime_gen: u64,
         inst_ptr: u64,
         xid_code: u32,
         ex_mask: u32,
@@ -116,6 +117,18 @@ unsafe extern "C" {
 }
 
 static GOLDEN_SCRATCH_INST: AtomicU64 = AtomicU64::new(0);
+static NEXT_RUNTIME_GEN: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy)]
+struct PendingPgraphRcFault {
+    gpu_id: u32,
+    runtime_gen: u64,
+    inst_ptr: u64,
+    xid_code: u32,
+    ex_mask: u32,
+    detail: u32,
+    warp_esr: u32,
+}
 
 /// Returns the scratch instance block VRAM physical address and global CB layout
 /// used to recreate golden GR state after an RC `NV_PMC_ENABLE` GR reset.
@@ -281,8 +294,26 @@ unsafe extern "C" fn live_irq_thread(ctx: *mut c_void, _vector: u32) {
         if ctx.is_null() {
             return;
         }
-        let eng = &mut *ctx.cast::<LiveEngine>();
-        eng.irq_thread_service();
+        let pending = {
+            let eng = &mut *ctx.cast::<LiveEngine>();
+            eng.irq_thread_service()
+        };
+        // Schedule deferred RC recovery only AFTER `&mut LiveEngine` has been dropped so
+        // the recovery worker cannot alias the IRQ thread's mutable reference.
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(rc) = pending {
+            nv_rs_rmapi_schedule_pgraph_rc_fault(
+                rc.gpu_id,
+                rc.runtime_gen,
+                rc.inst_ptr,
+                rc.xid_code,
+                rc.ex_mask,
+                rc.detail,
+                rc.warp_esr,
+            );
+        }
+        #[cfg(nv_rs_edu_guest)]
+        let _ = pending;
     }
 }
 
@@ -880,6 +911,10 @@ pub struct LiveEngine {
     pub irq_handle: *mut c_void,
     pub bound_irq_handle: *mut c_void,
     pub bound_irq_gen: u64,
+    /// Monotonic activation generation bumped on every `activate` / `deactivate` so
+    /// deferred RC recovery work from a prior runtime activation never targets a recycled
+    /// instance-block address in a successor activation.
+    pub runtime_gen: u64,
     /// Internal GV100 Copy Engine (`0xC3B5`) VRAM scrubber & golden-ctx copier channel.
     pub scrub_ce: ScrubCeState,
     /// Packed key of the last GV100 `NV_CE_PCE2LCE_CONFIG(0..8)` map programmed after NVLink training.
@@ -1117,6 +1152,7 @@ impl LiveEngine {
             irq_handle: core::ptr::null_mut(),
             bound_irq_handle: core::ptr::null_mut(),
             bound_irq_gen: 0,
+            runtime_gen: 0,
             scrub_ce: ScrubCeState::empty(),
             ce_pce2lce_key: u64::MAX,
             ce_topo_switch_pending: false,
@@ -1462,6 +1498,41 @@ impl LiveEngine {
         self.irq_armed = false;
     }
 
+    /// Temporarily quiesces the bound Linux IRQ handle (`disable_irq` + `synchronize_irq`)
+    /// so RC recovery never accesses `LiveEngine` or PGRAPH registers concurrently with
+    /// `live_irq_top` / `live_irq_thread`. Returns `true` when the handle should be rearmed
+    /// via [`Self::rearm_irq_after_rc`] after recovery completes.
+    #[inline(never)]
+    pub fn quiesce_irq_for_rc(&mut self) -> bool {
+        if self.irq_handle.is_null() {
+            return false;
+        }
+        unsafe { nv_rs_irq_quiesce(self.irq_handle) == 0 }
+    }
+
+    /// Rearms the bound Linux IRQ handle after [`Self::quiesce_irq_for_rc`].
+    #[inline(never)]
+    pub fn rearm_irq_after_rc(&mut self) {
+        if !self.irq_handle.is_null() {
+            let _ = unsafe { nv_rs_irq_arm(self.irq_handle) };
+        }
+    }
+
+    /// Reads `(NV_PGRAPH_STATUS, NV_PGRAPH_PRI_FECS_CURRENT_CTX, NV_PFIFO_ENGINE_STATUS(0))`
+    /// without mutating scheduling or runlist state (used when deferred RC recovery finds an
+    /// unattributed instance address).
+    #[inline(never)]
+    pub fn rc_diag_snapshot(&self) -> (u32, u32, u32) {
+        if !self.active || self.pci.is_null() {
+            return (0, 0, 0);
+        }
+        (
+            self.rd32(0x40_0700),
+            self.rd32(0x40_9b00),
+            self.rd32(0x00_2640),
+        )
+    }
+
     /// Hardirq top-half entry for `StormGuardedServicer` (masks `0x1000` in `0x180`).
     /// Uses `IrqTopIo` (`nv_rs_pci_*_irq`) so hard-IRQ context never acquires `p->access`.
     #[inline(never)]
@@ -1481,9 +1552,9 @@ impl LiveEngine {
     /// explicitly to a disarmed failed-IRQ state instead of leaving PGRAPH silently masked
     /// while `irq_armed` stays true.
     #[inline(never)]
-    pub fn irq_thread_service(&mut self) {
+    fn irq_thread_service(&mut self) -> Option<PendingPgraphRcFault> {
         if !self.irq_armed || self.pci.is_null() {
-            return;
+            return None;
         }
         let mut last_err = status::OK;
         let mut outcome = ServiceOutcome::default();
@@ -1519,19 +1590,15 @@ impl LiveEngine {
                 }
             }
         }
-        #[cfg(not(nv_rs_edu_guest))]
-        if outcome.fatal_xid != 0 {
-            unsafe {
-                nv_rs_rmapi_schedule_pgraph_rc_fault(
-                    self.gpu_id,
-                    outcome.fatal_inst_ptr,
-                    outcome.fatal_xid,
-                    outcome.pgraph_exception,
-                    outcome.pgraph_exception_detail,
-                    outcome.pgraph_warp_esr,
-                );
-            }
-        }
+        let pending_rc = (outcome.fatal_xid != 0).then_some(PendingPgraphRcFault {
+            gpu_id: self.gpu_id,
+            runtime_gen: self.runtime_gen,
+            inst_ptr: outcome.fatal_inst_ptr,
+            xid_code: outcome.fatal_xid,
+            ex_mask: outcome.pgraph_exception,
+            detail: outcome.pgraph_exception_detail,
+            warp_esr: outcome.pgraph_warp_esr,
+        });
         if succeeded {
             if outcome.stuck_mask != 0 {
                 unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, outcome.stuck_mask) };
@@ -1539,7 +1606,7 @@ impl LiveEngine {
                     self.irq_armed = false;
                 }
             }
-            return;
+            return pending_rc;
         }
         let failed_mask = self.irq_servicer.active_mask;
         self.irq_servicer.stuck_mask |= failed_mask;
@@ -1557,6 +1624,7 @@ impl LiveEngine {
                 },
             );
         }
+        pending_rc
     }
 
     fn rd32(&self, offset: u64) -> u32 {
@@ -5275,6 +5343,7 @@ impl LiveEngine {
         self.vram_cursor = vram_cursor;
         self.vram_floor = vram_floor;
         self.disarm_pgraph_irq();
+        self.runtime_gen = NEXT_RUNTIME_GEN.fetch_add(1, Ordering::Relaxed);
         self.used_runlists = 0;
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
@@ -7047,6 +7116,7 @@ impl LiveEngine {
 
     #[inline(never)]
     pub fn deactivate(&mut self) -> bool {
+        self.runtime_gen = NEXT_RUNTIME_GEN.fetch_add(1, Ordering::Relaxed);
         self.scrub_ce.active = false;
         self.scrub_ce.retire_pending = false;
         self.scrub_ce.init_retry_pending = false;
@@ -8586,8 +8656,28 @@ impl LiveEngine {
                 self.wr32(0x40_0100, 0x10);
             }
             let mut ack_mask = gr_intr & !0x10;
-            if (gr_intr & 0x0020_0000) != 0 && clear_pgraph_exceptions(self, false).is_err() {
-                ack_mask &= !0x0020_0000;
+            if (gr_intr & 0x0020_0000) != 0 {
+                match clear_pgraph_exceptions(self, false) {
+                    Ok(summary) => {
+                        #[cfg(not(nv_rs_edu_guest))]
+                        if let Some(xid) = summary.fatal_xid_code() {
+                            unsafe {
+                                nv_rs_rmapi_schedule_pgraph_rc_fault(
+                                    self.gpu_id,
+                                    self.runtime_gen,
+                                    summary.faulting_inst_ptr().unwrap_or(0),
+                                    xid,
+                                    summary.exception,
+                                    summary.gpc_detail,
+                                    summary.warp_esr,
+                                );
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        ack_mask &= !0x0020_0000;
+                    }
+                }
             }
             if ack_mask != 0 {
                 self.wr32(0x40_0100, ack_mask);
@@ -12634,6 +12724,7 @@ mod tests {
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rmapi_schedule_pgraph_rc_fault(
         _gpu_id: u32,
+        _runtime_gen: u64,
         _inst_ptr: u64,
         _xid_code: u32,
         _ex_mask: u32,

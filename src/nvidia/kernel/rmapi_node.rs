@@ -2930,6 +2930,13 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
                     .release_bar1_mappings_for_gpu(&mut KernelOs, gpu_id);
             }
             let retired = deactivate_runtime_gpu(gpu_id, &mut *ptr::addr_of_mut!(LIVE_ENGINES));
+        #[cfg(all(not(nv_rs_edu_guest), not(feature = "host"), not(test)))]
+        {
+            unsafe extern "C" {
+                fn nv_rs_rmapi_purge_pgraph_rc_gpu(gpu_id: u32);
+            }
+            nv_rs_rmapi_purge_pgraph_rc_gpu(gpu_id);
+        }
             if !node_ptr.is_null() {
                 let node = &mut *node_ptr;
                 if let Some(facts) = node.gpus.facts_mut(gpu_id) {
@@ -3942,32 +3949,37 @@ pub(crate) fn gpu_locked_gpc_clocks(
 
 /// `error_notifier`. Returns the number of channels notified.
 ///
-/// # Safety
-/// Caller holds `nv_rs_rmapi_lock`. `ch_out` and `tsg_out` are optional writable pointers.
-#[unsafe(no_mangle)]
-#[inline(never)]
-pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_fault(
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn rc_recover_fault_inner(
     gpu_id: u32,
+    expected_runtime_gen: u64,
     inst_ptr: u64,
     xid_code: u32,
     ch_out: *mut u32,
     tsg_out: *mut u32,
     diag_out: *mut u32,
+    stale_out: *mut bool,
 ) -> u32 {
-    #[cfg(nv_rs_edu_guest)]
-    {
-        let _ = (gpu_id, inst_ptr, xid_code, ch_out, tsg_out, diag_out);
-        0
-    }
-    #[cfg(not(nv_rs_edu_guest))]
     unsafe {
+        if !stale_out.is_null() {
+            ptr::write(stale_out, false);
+        }
         let ptr = RMAPI_NODE_PTR;
         if ptr.is_null() || inst_ptr == 0 {
             return 0;
         }
         let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) else {
+            if expected_runtime_gen != 0 && !stale_out.is_null() {
+                ptr::write(stale_out, true);
+            }
             return 0;
         };
+        if expected_runtime_gen != 0 && eng.runtime_gen != expected_runtime_gen {
+            if !stale_out.is_null() {
+                ptr::write(stale_out, true);
+            }
+            return 0;
+        }
         let node = &mut *ptr;
         if xid_code == nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT
             && let Some(gpu) = node.gpus.facts_mut(gpu_id)
@@ -4001,14 +4013,29 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_fault(
                 inst_ptr,
             );
         }
+        // Quiesce any armed Linux IRQ handle (`disable_irq` + `synchronize_irq`) before
+        // mutating `eng` or PGRAPH/PFIFO fault state so `live_irq_thread` cannot run
+        // concurrently with RC recovery.
+        let irq_was_armed = eng.quiesce_irq_for_rc();
         // First clear PGRAPH SM HWW exceptions so FECS can preempt the faulting TSG cleanly.
         eng.rc_clear_pgraph_exceptions();
         let res = node.classes.channels.rc_recover_by_instance(
             eng, &mut os, gpu_id, inst_ptr, xid_code,
             1, // NV2080_ENGINE_TYPE_GRAPHICS (`_nv030672rm(1) == 1`)
         );
-        let rl = res.map_or(0, |(_, _, r, _)| r);
-        let (gr_st, fecs_ctx, eng_st) = eng.rc_clear_engine_faults(rl);
+        // For deferred PGRAPH faults (`expected_runtime_gen != 0`), if `inst_ptr` no longer
+        // resolves to a live channel (e.g. the channel already closed before the worker ran),
+        // do NOT disrupt shared runlist 0 scheduling; only capture diagnostic registers.
+        let (gr_st, fecs_ctx, eng_st) = if let Some((_, _, rl, _)) = res {
+            eng.rc_clear_engine_faults(rl)
+        } else if expected_runtime_gen == 0 {
+            eng.rc_clear_engine_faults(0)
+        } else {
+            eng.rc_diag_snapshot()
+        };
+        if irq_was_armed {
+            eng.rearm_irq_after_rc();
+        }
         if !diag_out.is_null() {
             ptr::write(diag_out, gr_st);
             ptr::write(diag_out.add(1), fecs_ctx);
@@ -4028,6 +4055,81 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_fault(
         } else {
             0
         }
+    }
+}
+
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock`. `ch_out`, `tsg_out`, and `diag_out` are optional writable pointers.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_fault(
+    gpu_id: u32,
+    inst_ptr: u64,
+    xid_code: u32,
+    ch_out: *mut u32,
+    tsg_out: *mut u32,
+    diag_out: *mut u32,
+) -> u32 {
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, inst_ptr, xid_code, ch_out, tsg_out, diag_out);
+        0
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        rc_recover_fault_inner(
+            gpu_id,
+            0,
+            inst_ptr,
+            xid_code,
+            ch_out,
+            tsg_out,
+            diag_out,
+            ptr::null_mut(),
+        )
+    }
+}
+
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock`. `ch_out`, `tsg_out`, `diag_out`, and `stale_out` are optional writable pointers.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_pgraph_fault(
+    gpu_id: u32,
+    runtime_gen: u64,
+    inst_ptr: u64,
+    xid_code: u32,
+    ch_out: *mut u32,
+    tsg_out: *mut u32,
+    diag_out: *mut u32,
+    stale_out: *mut bool,
+) -> u32 {
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (
+            gpu_id,
+            runtime_gen,
+            inst_ptr,
+            xid_code,
+            ch_out,
+            tsg_out,
+            diag_out,
+            stale_out,
+        );
+        0
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        rc_recover_fault_inner(
+            gpu_id,
+            runtime_gen,
+            inst_ptr,
+            xid_code,
+            ch_out,
+            tsg_out,
+            diag_out,
+            stale_out,
+        )
     }
 }
 

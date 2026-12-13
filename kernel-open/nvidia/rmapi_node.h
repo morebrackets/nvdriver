@@ -78,8 +78,9 @@ void nv_rs_rmapi_gpu_negotiate_dma(u32 gpu_id, unsigned int bits);
 bool nv_rs_rmapi_gpu_is_suspend_dma_revoked(u32 gpu_id);
 #ifndef NV_RS_PCI_TEST_EDU
 void nv_rs_rmapi_engine_events_later(void);
-void nv_rs_rmapi_schedule_pgraph_rc_fault(u32 gpu_id, u64 inst_ptr, u32 xid_code,
-                                          u32 ex_mask, u32 detail, u32 warp_esr);
+void nv_rs_rmapi_schedule_pgraph_rc_fault(u32 gpu_id, u64 runtime_gen, u64 inst_ptr,
+                                          u32 xid_code, u32 ex_mask, u32 detail, u32 warp_esr);
+void nv_rs_rmapi_purge_pgraph_rc_gpu(u32 gpu_id);
 #else
 static inline void nv_rs_rmapi_engine_events_later(void) {}
 #endif

@@ -58,9 +58,32 @@ unsafe fn nv_rs_pci_write32(pci: *mut Pci, reg: u64, value: u32) -> i32 {
 struct LiveEngine {
     active: bool,
     pci: *mut Pci,
+    gpu_id: u32,
+    runtime_gen: u64,
 }
 
-fn clear_pgraph_exceptions(_: &mut LiveEngine, _: bool) -> Result<(), NvStatus> {
+struct PgraphExceptionSummary {
+    exception: u32,
+    gpc_detail: u32,
+    warp_esr: u32,
+}
+
+impl PgraphExceptionSummary {
+    fn fatal_xid_code(&self) -> Option<u32> { None }
+    fn faulting_inst_ptr(&self) -> Option<u64> { None }
+}
+
+unsafe fn nv_rs_rmapi_schedule_pgraph_rc_fault(
+    _: u32,
+    _: u64,
+    _: u64,
+    _: u32,
+    _: u32,
+    _: u32,
+    _: u32,
+) {}
+
+fn clear_pgraph_exceptions(_: &mut LiveEngine, _: bool) -> Result<PgraphExceptionSummary, NvStatus> {
     panic!("fixture has no PGRAPH exception interrupt");
 }
 
@@ -74,7 +97,7 @@ impl LiveEngine {
 
 fn service(status: Option<u32>) -> Vec<(char, u64, u32)> {
     let mut pci = Pci { status: [status, Some(0)].into(), accesses: Vec::new() };
-    LiveEngine { active: true, pci: &mut pci }.service_interrupts();
+    LiveEngine { active: true, pci: &mut pci, gpu_id: 0, runtime_gen: 1 }.service_interrupts();
     pci.accesses
 }
 

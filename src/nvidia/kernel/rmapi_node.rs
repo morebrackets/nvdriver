@@ -3950,8 +3950,10 @@ pub(crate) fn gpu_locked_gpc_clocks(
 /// `error_notifier`. Returns the number of channels notified.
 ///
 #[cfg(not(nv_rs_edu_guest))]
+#[allow(clippy::too_many_arguments)]
 unsafe fn rc_recover_fault_inner(
     gpu_id: u32,
+    deferred: bool,
     expected_runtime_gen: u64,
     inst_ptr: u64,
     xid_code: u32,
@@ -3959,10 +3961,14 @@ unsafe fn rc_recover_fault_inner(
     tsg_out: *mut u32,
     diag_out: *mut u32,
     stale_out: *mut bool,
+    retry_out: *mut bool,
 ) -> u32 {
     unsafe {
         if !stale_out.is_null() {
             ptr::write(stale_out, false);
+        }
+        if !retry_out.is_null() {
+            ptr::write(retry_out, false);
         }
         let ptr = RMAPI_NODE_PTR;
         if ptr.is_null() || inst_ptr == 0 {
@@ -3974,48 +3980,31 @@ unsafe fn rc_recover_fault_inner(
         let irq_handle = crate::rmapi_engine::lookup_live_irq_handle(gpu_id);
         let irq_quiesced = if !irq_handle.is_null() {
             if crate::rmapi_engine::quiesce_irq_handle(irq_handle) != 0 {
+                if !retry_out.is_null() {
+                    ptr::write(retry_out, true);
+                }
                 return 0;
             }
             true
         } else {
             false
         };
-        let mut follow_up_faults = crate::rmapi_engine::FatalFaultBatch::new();
+        let mut follow_up_faults = crate::rmapi_engine::FatalFaultBatch::new(gpu_id);
         let (stale, eng_runtime_gen, res, gr_st, fecs_ctx, eng_st, pci_for_note) = {
             let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) else {
                 if irq_quiesced {
                     let _ = crate::rmapi_engine::rearm_irq_handle(irq_handle);
                 }
-                if expected_runtime_gen != 0 && !stale_out.is_null() {
+                if deferred && !stale_out.is_null() {
                     ptr::write(stale_out, true);
                 }
                 return 0;
             };
-            if expected_runtime_gen != 0 && eng.runtime_gen != expected_runtime_gen {
+            if deferred && (expected_runtime_gen == 0 || eng.runtime_gen != expected_runtime_gen) {
                 (true, eng.runtime_gen, None, 0, 0, 0, eng.pci)
             } else {
                 let cur_gen = eng.runtime_gen;
                 let node = &mut *ptr;
-                // Fallback sweep sentinel (`u64::MAX`) queued if a GPU's static RC ring
-                // saturated: resolve the currently loaded FECS context on this GPU so an
-                // active faulting channel is still recovered instead of hanging.
-                let target_inst_ptr = if inst_ptr == u64::MAX {
-                    let (gr_s, ctx_w, _) = eng.rc_diag_snapshot();
-                    let ctx_ptr = (ctx_w != u32::MAX && (ctx_w & 0x8000_0000) != 0)
-                        .then_some(u64::from(ctx_w & 0x0fff_ffff) << 12)
-                        .filter(|&p| p != 0);
-                    match ctx_ptr {
-                        Some(p)
-                            if (gr_s != 0 && gr_s != u32::MAX)
-                                && node.classes.channels.has_live_instance(gpu_id, p) =>
-                        {
-                            p
-                        }
-                        _ => 0,
-                    }
-                } else {
-                    inst_ptr
-                };
                 if xid_code == nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT
                     && let Some(gpu) = node.gpus.facts_mut(gpu_id)
                 {
@@ -4044,20 +4033,16 @@ unsafe fn rc_recover_fault_inner(
                     };
                     let _ = (&mut *ptr::addr_of_mut!(POISON_CTRL)).handle_poison_event(
                         source,
-                        Some((target_inst_ptr >> 12) as u32),
-                        target_inst_ptr,
+                        Some((inst_ptr >> 12) as u32),
+                        inst_ptr,
                     );
                 }
-                // For deferred PGRAPH faults (`expected_runtime_gen != 0`), resolve whether the
-                // faulting channel is still live BEFORE force-clearing PGRAPH ESRs or touching
-                // runlist scheduling, so a late worker for an already-closed or retiring channel
-                // never swallows another live channel's exception or disrupts shared runlist 0.
-                let deferred_miss = target_inst_ptr == 0
-                    || (expected_runtime_gen != 0
-                        && !node
-                            .classes
-                            .channels
-                            .has_live_instance(gpu_id, target_inst_ptr));
+                // For deferred PGRAPH faults, resolve whether the faulting channel is still
+                // live BEFORE force-clearing PGRAPH ESRs or touching runlist scheduling, so
+                // a late worker for an already-closed or retiring channel never swallows
+                // another live channel's exception or disrupts shared runlist 0.
+                let deferred_miss =
+                    deferred && !node.classes.channels.has_live_instance(gpu_id, inst_ptr);
                 let (res, (gr_st, fecs_ctx, eng_st)) = if deferred_miss {
                     let diag = eng.rc_diag_snapshot();
                     if irq_quiesced {
@@ -4067,9 +4052,9 @@ unsafe fn rc_recover_fault_inner(
                 } else {
                     // First clear PGRAPH SM HWW exceptions so FECS can preempt the faulting TSG cleanly,
                     // forwarding any distinct context's pending fatal fault into `follow_up_faults`.
-                    eng.rc_clear_pgraph_exceptions_into(target_inst_ptr, Some(&mut follow_up_faults));
+                    eng.rc_clear_pgraph_exceptions_into(inst_ptr, Some(&mut follow_up_faults));
                     let res = node.classes.channels.rc_recover_by_instance(
-                        eng, &mut os, gpu_id, target_inst_ptr, xid_code,
+                        eng, &mut os, gpu_id, inst_ptr, xid_code,
                         1, // NV2080_ENGINE_TYPE_GRAPHICS (`_nv030672rm(1) == 1`)
                     );
                     let cancel_mmu = xid_code != nv_rs_core::gpu::rc_recovery::xid::GR_EXCEPTION;
@@ -4077,14 +4062,14 @@ unsafe fn rc_recover_fault_inner(
                         eng.rc_clear_engine_faults(
                             rl,
                             cancel_mmu,
-                            target_inst_ptr,
+                            inst_ptr,
                             Some(&mut follow_up_faults),
                         )
                     } else {
                         eng.rc_clear_engine_faults(
                             0,
                             cancel_mmu,
-                            target_inst_ptr,
+                            inst_ptr,
                             Some(&mut follow_up_faults),
                         )
                     };
@@ -4156,6 +4141,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_fault(
     unsafe {
         rc_recover_fault_inner(
             gpu_id,
+            false,
             0,
             inst_ptr,
             xid_code,
@@ -4163,14 +4149,17 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_fault(
             tsg_out,
             diag_out,
             ptr::null_mut(),
+            ptr::null_mut(),
         )
     }
 }
 
 /// # Safety
-/// Caller holds `nv_rs_rmapi_lock`. `ch_out`, `tsg_out`, `diag_out`, and `stale_out` are optional writable pointers.
+/// Caller holds `nv_rs_rmapi_lock`. `ch_out`, `tsg_out`, `diag_out`, `stale_out`, and `retry_out`
+/// are optional writable pointers.
 #[unsafe(no_mangle)]
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_pgraph_fault(
     gpu_id: u32,
     runtime_gen: u64,
@@ -4180,6 +4169,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_pgraph_fault(
     tsg_out: *mut u32,
     diag_out: *mut u32,
     stale_out: *mut bool,
+    retry_out: *mut bool,
 ) -> u32 {
     #[cfg(nv_rs_edu_guest)]
     {
@@ -4192,6 +4182,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_pgraph_fault(
             tsg_out,
             diag_out,
             stale_out,
+            retry_out,
         );
         0
     }
@@ -4199,6 +4190,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_pgraph_fault(
     unsafe {
         rc_recover_fault_inner(
             gpu_id,
+            true,
             runtime_gen,
             inst_ptr,
             xid_code,
@@ -4206,6 +4198,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_pgraph_fault(
             tsg_out,
             diag_out,
             stale_out,
+            retry_out,
         )
     }
 }

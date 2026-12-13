@@ -62,6 +62,7 @@ struct LiveEngine {
     runtime_gen: u64,
 }
 
+#[derive(Default)]
 struct PgraphExceptionSummary {
     exception: u32,
     gpc_detail: u32,
@@ -73,6 +74,8 @@ impl PgraphExceptionSummary {
     fn faulting_inst_ptr(&self) -> Option<u64> { None }
 }
 
+unsafe fn nv_rs_rmapi_pgraph_rc_free_slots(_: u32) -> u32 { 64 }
+
 unsafe fn nv_rs_rmapi_schedule_pgraph_rc_fault(
     _: u32,
     _: u64,
@@ -83,7 +86,11 @@ unsafe fn nv_rs_rmapi_schedule_pgraph_rc_fault(
     _: u32,
 ) {}
 
-fn clear_pgraph_exceptions(_: &mut LiveEngine, _: bool) -> Result<PgraphExceptionSummary, NvStatus> {
+fn clear_pgraph_exceptions_into(
+    _: &mut LiveEngine,
+    _: bool,
+    _: &mut PgraphExceptionSummary,
+) -> Result<(), NvStatus> {
     panic!("fixture has no PGRAPH exception interrupt");
 }
 

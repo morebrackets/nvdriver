@@ -12,8 +12,8 @@ use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
 use nv_rs_core::gpu::gr_global_buffers;
 use nv_rs_core::gpu::gv100_irq_service::{
-    clear_pgraph_exceptions, clear_pgraph_exceptions_into, FatalFaultSink, PgraphExceptionSummary,
-    ServiceOutcome, StormGuardedServicer, PMC_BIT_PGRAPH, PMC_INTR_EN_SET_0, XVE_EOI,
+    clear_pgraph_exceptions_into, FatalFaultSink, PgraphExceptionSummary, ServiceOutcome,
+    StormGuardedServicer, PMC_BIT_PGRAPH, PMC_INTR_EN_SET_0, XVE_EOI,
 };
 use nv_rs_core::gpu::legacy_hal::{
     self,
@@ -79,6 +79,8 @@ unsafe extern "C" {
     fn nv_rs_uvm_fault_poll_start();
     fn nv_rs_uvm_fault_poll_stop();
     #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_pgraph_rc_free_slots(gpu_id: u32) -> u32;
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_schedule_pgraph_rc_fault(
         gpu_id: u32,
         runtime_gen: u64,
@@ -132,23 +134,43 @@ struct FatalPgraphFault {
 
 /// Bounded per-pass fatal fault collector backed by `MaybeUninit` so unused slots
 /// never emit `memset`/`memcpy` libcalls in kernel-object builds. Callers check
-/// [`Self::is_full`] before clearing another hardware exception so no cleared fault
-/// is ever dropped.
+/// [`FatalFaultSink::can_accept`] before clearing another hardware exception so no
+/// cleared fault is ever dropped when either this batch or the per-GPU deferred RC
+/// ring is full.
 pub(crate) struct FatalFaultBatch {
     faults: [core::mem::MaybeUninit<FatalPgraphFault>; MAX_FATAL_FAULTS_PER_SERVICE],
+    gpu_id: u32,
     count: u8,
 }
 
 impl FatalFaultBatch {
-    pub(crate) const fn new() -> Self {
+    pub(crate) const fn new(gpu_id: u32) -> Self {
         Self {
             faults: [const { core::mem::MaybeUninit::uninit() }; MAX_FATAL_FAULTS_PER_SERVICE],
+            gpu_id,
             count: 0,
         }
     }
 
+    pub(crate) fn set_gpu_id(&mut self, gpu_id: u32) {
+        self.gpu_id = gpu_id;
+    }
+
     pub(crate) fn is_full(&self) -> bool {
         usize::from(self.count) >= MAX_FATAL_FAULTS_PER_SERVICE
+    }
+
+    pub(crate) fn record_distinct(
+        &mut self,
+        summary: PgraphExceptionSummary,
+        skip_inst_ptr: u64,
+    ) {
+        if let Some(xid) = summary.fatal_xid_code() {
+            let captured_inst = summary.faulting_inst_ptr().unwrap_or(0);
+            if captured_inst == 0 || captured_inst != skip_inst_ptr {
+                self.record(summary, xid);
+            }
+        }
     }
 
     pub(crate) fn record(&mut self, summary: PgraphExceptionSummary, xid_code: u32) {
@@ -199,7 +221,17 @@ impl FatalFaultBatch {
 
 impl FatalFaultSink for FatalFaultBatch {
     fn can_accept(&self) -> bool {
-        !self.is_full()
+        if self.is_full() {
+            return false;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        if self.gpu_id != 0 {
+            let free = unsafe { nv_rs_rmapi_pgraph_rc_free_slots(self.gpu_id) } as usize;
+            if usize::from(self.count) >= free {
+                return false;
+            }
+        }
+        true
     }
 
     fn record(&mut self, summary: PgraphExceptionSummary, xid_code: u32) {
@@ -469,7 +501,7 @@ unsafe extern "C" fn live_irq_thread(ctx: *mut c_void, _vector: u32) {
         if ctx.is_null() {
             return;
         }
-        let mut batch = FatalFaultBatch::new();
+        let mut batch = FatalFaultBatch::new(0);
         let (gpu_id, runtime_gen) = {
             let eng = &mut *ctx.cast::<LiveEngine>();
             eng.irq_thread_service(&mut batch)
@@ -1608,6 +1640,7 @@ impl LiveEngine {
         let mut servicer = StormGuardedServicer::new(PMC_BIT_PGRAPH);
         let _ = StormGuardedServicer::mask_all(self);
         if let Some(batch) = follow_up {
+            batch.set_gpu_id(self.gpu_id);
             let mut outcome = ServiceOutcome::default();
             let _ = servicer.thread_service_into_with_sink(self, &mut outcome, batch);
         } else {
@@ -1700,6 +1733,7 @@ impl LiveEngine {
         }
         let mut servicer = StormGuardedServicer::new(PMC_BIT_PGRAPH);
         let _ = StormGuardedServicer::mask_all(self);
+        batch.set_gpu_id(self.gpu_id);
         let mut outcome = ServiceOutcome::default();
         let _ = servicer.thread_service_into_with_sink(self, &mut outcome, batch);
         self.irq_servicer = servicer;
@@ -1746,6 +1780,7 @@ impl LiveEngine {
         if !self.irq_armed || self.pci.is_null() {
             return (0, 0);
         }
+        batch.set_gpu_id(self.gpu_id);
         let mut last_err = status::OK;
         let mut outcome = ServiceOutcome::default();
         let mut succeeded = false;
@@ -8352,6 +8387,7 @@ impl LiveEngine {
             }
         }
         self.reset_mig_and_pmu_defaults(true);
+        self.runtime_gen = NEXT_RUNTIME_GEN.fetch_add(1, Ordering::Relaxed);
         self.used_runlists = 0;
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
@@ -8559,19 +8595,20 @@ impl LiveEngine {
     pub fn rc_clear_pgraph_exceptions_into(
         &mut self,
         skip_inst_ptr: u64,
-        follow_up: Option<&mut FatalFaultBatch>,
+        mut follow_up: Option<&mut FatalFaultBatch>,
     ) -> bool {
         if !self.active || self.pci.is_null() {
             return false;
         }
-        let mut summary = PgraphExceptionSummary::default();
-        let mut ok = clear_pgraph_exceptions_into(self, true, &mut summary).is_ok();
-        if let Some(batch) = follow_up {
-            if let Some(xid) = summary.fatal_xid_code() {
-                let captured_inst = summary.faulting_inst_ptr().unwrap_or(0);
-                if captured_inst == 0 || captured_inst != skip_inst_ptr {
-                    batch.record(summary, xid);
-                }
+        if let Some(batch) = follow_up.as_deref_mut() {
+            batch.set_gpu_id(self.gpu_id);
+        }
+        let mut ok = false;
+        if follow_up.as_deref().is_none_or(|b| b.can_accept()) {
+            let mut summary = PgraphExceptionSummary::default();
+            ok = clear_pgraph_exceptions_into(self, true, &mut summary).is_ok();
+            if let Some(batch) = follow_up.as_deref_mut() {
+                batch.record_distinct(summary, skip_inst_ptr);
             }
         }
         // Acknowledge PGRAPH_INTR and ensure PGRAPH_FIFO is enabled.
@@ -8589,7 +8626,27 @@ impl LiveEngine {
                 ok = false;
                 break;
             }
-            if self.pci_write32_checked(0x40_0100, gr_intr).is_err() {
+            let mut ack_mask = gr_intr;
+            if (gr_intr & 0x0020_0000) != 0 {
+                if !follow_up.as_deref().is_none_or(|b| b.can_accept()) {
+                    ack_mask &= !0x0020_0000;
+                    ok = false;
+                } else {
+                    let mut iter_summary = PgraphExceptionSummary::default();
+                    let iter_res = clear_pgraph_exceptions_into(self, false, &mut iter_summary);
+                    if let Some(batch) = follow_up.as_deref_mut() {
+                        batch.record_distinct(iter_summary, skip_inst_ptr);
+                    }
+                    if iter_res.is_err() {
+                        ack_mask &= !0x0020_0000;
+                        ok = false;
+                    }
+                }
+            }
+            if ack_mask == 0 {
+                break;
+            }
+            if self.pci_write32_checked(0x40_0100, ack_mask).is_err() {
                 ok = false;
                 break;
             }
@@ -8727,9 +8784,9 @@ impl LiveEngine {
                     let _ = self.rd32(clk_reg);
                 }
             }
+            self.rc_clear_pgraph_exceptions_into(skip_inst_ptr, follow_up);
             let cur_ctx = self.rd32(0x40_9b00);
             self.wr32(0x40_9b00, cur_ctx & 0x7fff_ffff);
-            self.rc_clear_pgraph_exceptions_into(skip_inst_ptr, follow_up);
         }
 
         // 5. Clear PFIFO engine fault state (`_nv028142rm`: `0x2a30 + eng*4 = 0`;
@@ -8877,30 +8934,39 @@ impl LiveEngine {
             }
             let mut ack_mask = gr_intr & !0x10;
             if (gr_intr & 0x0020_0000) != 0 {
-                match clear_pgraph_exceptions(self, false) {
-                    Ok(summary) => {
-                        #[cfg(not(nv_rs_edu_guest))]
-                        if let Some(xid) = summary.fatal_xid_code() {
-                            unsafe {
-                                nv_rs_rmapi_schedule_pgraph_rc_fault(
-                                    self.gpu_id,
-                                    self.runtime_gen,
-                                    summary.faulting_inst_ptr().unwrap_or(0),
-                                    xid,
-                                    summary.exception,
-                                    summary.gpc_detail,
-                                    summary.warp_esr,
-                                );
-                            }
+                #[cfg(not(nv_rs_edu_guest))]
+                let has_capacity =
+                    self.gpu_id == 0 || unsafe { nv_rs_rmapi_pgraph_rc_free_slots(self.gpu_id) } > 0;
+                #[cfg(nv_rs_edu_guest)]
+                let has_capacity = true;
+                if !has_capacity {
+                    ack_mask &= !0x0020_0000;
+                } else {
+                    let mut summary = PgraphExceptionSummary::default();
+                    let clear_res = clear_pgraph_exceptions_into(self, false, &mut summary);
+                    #[cfg(not(nv_rs_edu_guest))]
+                    if let Some(xid) = summary.fatal_xid_code() {
+                        unsafe {
+                            nv_rs_rmapi_schedule_pgraph_rc_fault(
+                                self.gpu_id,
+                                self.runtime_gen,
+                                summary.faulting_inst_ptr().unwrap_or(0),
+                                xid,
+                                summary.exception,
+                                summary.gpc_detail,
+                                summary.warp_esr,
+                            );
                         }
                     }
-                    Err(_) => {
+                    if clear_res.is_err() {
                         ack_mask &= !0x0020_0000;
                     }
                 }
             }
             if ack_mask != 0 {
                 self.wr32(0x40_0100, ack_mask);
+            } else if (gr_intr & 0x10) == 0 {
+                break;
             }
             let ctl = self.rd32(0x40_0500);
             if (ctl & 1) == 0 {
@@ -12938,6 +13004,11 @@ mod tests {
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_uvm_fault_poll_stop() {}
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_rmapi_pgraph_rc_free_slots(_gpu_id: u32) -> u32 {
+        64
+    }
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rmapi_schedule_pgraph_rc_fault(

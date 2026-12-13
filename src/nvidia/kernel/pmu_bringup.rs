@@ -3515,26 +3515,24 @@ fn run_runtime_engines(
                                             regs,
                                             hbm_quiescent,
                                             |io, phase| {
-                                                let quiescent =
-                                                    crate::rmapi_node::gpu_activity_epoch(
-                                                        this_gpu_id,
-                                                    ) == cur_activity_epoch
-                                                        && nv_rs_core::gpu::hbm_clock::is_gv100_pre_write_quiescent(io);
-                                                if !quiescent {
+                                                // Revalidate operator policy and instability epoch
+                                                // BEFORE the final quiescence check so any lock wait
+                                                // while copying `v100_hbm_ndiv_map` cannot reopen a
+                                                // window for GPU activity before `HBMPLL_COEFF_MC`.
+                                                if matches!(
+                                                    phase,
+                                                    nv_rs_core::gpu::hbm_clock::HbmWritePhase::Target
+                                                ) && (crate::rmapi_node::hbm_instability_epoch(
+                                                    this_gpu_id,
+                                                ) != cur_epoch
+                                                    || effective_v100_hbm_ndiv(pci_token)
+                                                        != cur_hbm_snap)
+                                                {
                                                     return false;
                                                 }
-                                                match phase {
-                                                    nv_rs_core::gpu::hbm_clock::HbmWritePhase::Rollback => {
-                                                        true
-                                                    }
-                                                    nv_rs_core::gpu::hbm_clock::HbmWritePhase::Target => {
-                                                        crate::rmapi_node::hbm_instability_epoch(
-                                                            this_gpu_id,
-                                                        ) == cur_epoch
-                                                            && effective_v100_hbm_ndiv(pci_token)
-                                                                == cur_hbm_snap
-                                                    }
-                                                }
+                                                crate::rmapi_node::gpu_activity_epoch(this_gpu_id)
+                                                    == cur_activity_epoch
+                                                    && nv_rs_core::gpu::hbm_clock::is_gv100_pre_write_quiescent(io)
                                             },
                                             |us| unsafe { nv_rs_os_busy_us(us) },
                                         );

@@ -2557,6 +2557,13 @@ pub(crate) unsafe fn update_live_telemetry(
             if let Some(khz) = live_mclk_khz {
                 f.live_mclk_khz = khz;
                 f.live_mclk_observed = true;
+            } else if boot_id.boot0_arch == 0x140 && boot_id.boot0_impl == 0 {
+                // GV100 passes `mclk_khz == 0` when `HbmSession` is in `ClockUnknown` /
+                // `SurveyFailed` (e.g. awaiting deferred rollback): invalidate the stored
+                // frequency so neither `GpuFacts` nor `nv_rs_hwmon_update` re-publishes a
+                // stale unverified memory clock.
+                f.live_mclk_khz = 0;
+                f.live_mclk_observed = false;
             }
         }
         if let Some(uv) = hw_volt_uv {

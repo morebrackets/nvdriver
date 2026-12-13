@@ -627,6 +627,12 @@ fn set_gv100_hbm_ndiv_guarded<R: RegisterIo>(
                 &mut delay_us,
             ) {
                 Ok(_) => Some((HbmUnlockStatus::FailedRolledBack, refused, None)),
+                // Pre-write canary refusal never wrote the target to `HBMPLL_COEFF_MC`:
+                // if resumed traffic blocks the unnecessary rollback, preserve the known
+                // unchanged clock (`SurveyFailed`) and do not schedule deferred rollback.
+                Err(ProgramCoeffErr::PreWriteBusy) if refused.is_some() => {
+                    Some((HbmUnlockStatus::FailedRolledBack, refused, None))
+                }
                 Err(ProgramCoeffErr::PreWriteBusy) => Some((
                     HbmUnlockStatus::FailedUnverified { from },
                     refused,
@@ -1554,7 +1560,9 @@ impl HbmDeferredStep {
                     |io| pre_write_ok(io, HbmWritePhase::Rollback),
                     delay_us,
                 ) {
-                    self.pending_rollback = None;
+                    if session.state == HbmSessionState::RolledBack {
+                        self.pending_rollback = None;
+                    }
                     return Some(HbmDeferredOutcome {
                         status,
                         backoff_reason_mask: 0,
@@ -4257,6 +4265,24 @@ mod tests {
         assert!(out_inhibited.write_inhibited_user_write);
         assert_eq!(deferred.pending_rollback, Some(from_coeff));
 
+        // If the first quiescent rollback retry also fails lock/readback, keep
+        // pending_rollback armed so a subsequent quiet tick can still restore `from`.
+        let out_retry_fail = deferred
+            .poll_and_apply_quiesced(
+                &mut sess,
+                &mut mock,
+                true,
+                |_, phase| matches!(phase, HbmWritePhase::Rollback),
+                |_| {},
+            )
+            .expect("failed rollback retry should report FailedUnverified");
+        assert!(matches!(
+            out_retry_fail.status,
+            HbmUnlockStatus::FailedUnverified { from } if from == from_coeff
+        ));
+        assert_eq!(sess.state, HbmSessionState::ClockUnknown);
+        assert_eq!(deferred.pending_rollback, Some(from_coeff));
+
         // On a later quiescent tick once the PLL settles, pending_rollback restores `from`
         // and transitions ClockUnknown -> RolledBack (staying write-inhibited with verified khz).
         mock.fail_next_write = false;
@@ -4275,6 +4301,33 @@ mod tests {
         assert_eq!(sess.backoff.active_ndiv, 74);
         assert_eq!(deferred.pending_rollback, None);
         assert!(sess.write_inhibited());
+    }
+
+    #[test]
+    fn hbm_deferred_step_canary_refusal_before_write_never_schedules_deferred_rollback() {
+        // PMC_BOOT_0 reads: 1-2 begin survey, 3-4 step survey, 5 pre-write canary (fails once).
+        let mut gpu = MockGlitchGv100::new(PMC_BOOT_0, 5, 6, u32::MAX);
+        let (mut sess, _) = HbmSession::begin(&mut gpu, 0, |_| {});
+        let mut deferred = HbmDeferredStep::new();
+        assert!(deferred.record_user_write(80, &mut sess));
+
+        // Even if traffic resumes and vetoes Rollback after the pre-write canary failure,
+        // the target was never written: keep the unchanged verified clock (`SurveyFailed`)
+        // and do NOT queue deferred rollback.
+        let out = deferred
+            .poll_and_apply_quiesced(
+                &mut sess,
+                &mut gpu,
+                true,
+                |_, phase| matches!(phase, HbmWritePhase::Target),
+                |_| {},
+            )
+            .expect("canary failure should return FailedRolledBack / SurveyFailed");
+        assert_eq!(out.status, HbmUnlockStatus::FailedRolledBack);
+        assert_eq!(sess.state, HbmSessionState::SurveyFailed);
+        assert_eq!(sess.current_khz, 877_500);
+        assert_eq!(gpu.gpu.gpu.writes, 0);
+        assert_eq!(deferred.pending_rollback, None);
     }
 
     #[test]

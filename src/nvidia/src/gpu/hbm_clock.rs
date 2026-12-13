@@ -542,37 +542,63 @@ fn set_gv100_hbm_ndiv_noted(
     set_gv100_hbm_ndiv_noted_with_fallback(io, target_ndiv, None, delay_us)
 }
 
+/// Phase of a guarded live `HBMPLL_COEFF_MC` write.
+///
+/// Both phases require strict GPU quiescence (`NV_PGRAPH_STATUS == 0`, zero raw GR/FB busy
+/// cycles, no RMAPI activity). Callers may additionally gate [`HbmWritePhase::Target`] on
+/// unchanged operator policy and instability epoch so a stale raise never commits after a
+/// concurrent sysfs replacement or memory fault, while allowing [`HbmWritePhase::Rollback`]
+/// to restore the known-good previous coefficient whenever the GPU is quiescent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HbmWritePhase {
+    Target,
+    Rollback,
+}
+
 /// Like [`set_gv100_hbm_ndiv_noted_with_fallback`], returning `None` if `pre_write_ok`
-/// rejects the write immediately before `HBMPLL_COEFF_MC` (`0x98BC98`) is touched.
+/// rejects the target write immediately before `HBMPLL_COEFF_MC` (`0x98BC98`) is touched.
+/// The third tuple element is `Some(from)` when a failed target write could not roll back
+/// immediately because live GPU traffic arrived during the lock poll, allowing the caller
+/// to retry verified rollback on the next quiescent tick.
 fn set_gv100_hbm_ndiv_guarded<R: RegisterIo>(
     io: &mut R,
     target_ndiv: u8,
     fallback_mask: Option<u16>,
-    mut pre_write_ok: impl FnMut(&mut R) -> bool,
+    mut pre_write_ok: impl FnMut(&mut R, HbmWritePhase) -> bool,
     mut delay_us: impl FnMut(u32),
-) -> Option<(HbmUnlockStatus, Option<HbmSurveyFault>)> {
+) -> Option<(HbmUnlockStatus, Option<HbmSurveyFault>, Option<HbmCoeff>)> {
     if target_ndiv == 0 {
-        return Some((HbmUnlockStatus::Skipped, None));
+        return Some((HbmUnlockStatus::Skipped, None, None));
     }
     let target = target_ndiv.clamp(MIN_STOCK_NDIV, MAX_SAFE_NDIV);
     let (from, enabled) = match survey_gv100_hbm_checked_with_mask_fallback(io, fallback_mask) {
         Ok(surveyed) => surveyed,
-        Err(fault) => return Some((HbmUnlockStatus::FailedRolledBack, Some(fault))),
+        Err(fault) => return Some((HbmUnlockStatus::FailedRolledBack, Some(fault), None)),
     };
     if from.mdiv() != STOCK_MDIV
         || from.pldiv() != STOCK_PLDIV
         || from.ndiv() < MIN_STOCK_NDIV
         || from.ndiv() > MAX_SAFE_NDIV
     {
-        return Some((HbmUnlockStatus::Skipped, None));
+        return Some((HbmUnlockStatus::Skipped, None, None));
     }
     if from.ndiv() == target {
-        return Some((HbmUnlockStatus::AlreadyAtOrAbove { current: from }, None));
+        return Some((
+            HbmUnlockStatus::AlreadyAtOrAbove { current: from },
+            None,
+            None,
+        ));
     }
     let to = from.with_ndiv(target);
     let write_fallback = fallback_mask.map(|_| enabled);
-    match program_coeff_guarded(io, to, write_fallback, &mut pre_write_ok, &mut delay_us) {
-        Ok(lock_us) => Some((HbmUnlockStatus::Unlocked { from, to, lock_us }, None)),
+    match program_coeff_guarded(
+        io,
+        to,
+        write_fallback,
+        |io| pre_write_ok(io, HbmWritePhase::Target),
+        &mut delay_us,
+    ) {
+        Ok(lock_us) => Some((HbmUnlockStatus::Unlocked { from, to, lock_us }, None, None)),
         Err(ProgramCoeffErr::PreWriteBusy) => None,
         // Fresh-mask refusal before the target write: nothing was written to HBMPLL_COEFF_MC,
         // so skip rollback instead of issuing an unnecessary write that could fail.
@@ -582,20 +608,31 @@ fn set_gv100_hbm_ndiv_guarded<R: RegisterIo>(
                 HbmSurveyFaultKind::FbpaCountUnusable | HbmSurveyFaultKind::FbioFuseUnusable
             ) =>
         {
-            Some((HbmUnlockStatus::FailedRolledBack, Some(refused)))
+            Some((HbmUnlockStatus::FailedRolledBack, Some(refused), None))
         }
-        // Keep the rollback write under the same `pre_write_ok` quiescence gate so a
-        // lock/readback failure cannot issue an unguarded rollback write into live traffic;
-        // if activity arrived meanwhile, report `FailedUnverified` (retaining `from` for
-        // teardown restore) without writing `HBMPLL_COEFF_MC`.
+        // Keep the rollback write under the quiescence gate so a lock/readback failure
+        // never writes `HBMPLL_COEFF_MC` into live traffic; if activity arrived during the
+        // lock poll, report `FailedUnverified` AND return `Some(from)` so the deferred
+        // controller retries verified rollback on the next strictly quiescent tick.
         Err(err) => {
             let refused = match err {
                 ProgramCoeffErr::Survey(f) => Some(f),
                 ProgramCoeffErr::PreWriteBusy | ProgramCoeffErr::WriteOrLock => None,
             };
-            match program_coeff_guarded(io, from, Some(enabled), &mut pre_write_ok, &mut delay_us) {
-                Ok(_) => Some((HbmUnlockStatus::FailedRolledBack, refused)),
-                Err(_) => Some((HbmUnlockStatus::FailedUnverified { from }, refused)),
+            match program_coeff_guarded(
+                io,
+                from,
+                Some(enabled),
+                |io| pre_write_ok(io, HbmWritePhase::Rollback),
+                &mut delay_us,
+            ) {
+                Ok(_) => Some((HbmUnlockStatus::FailedRolledBack, refused, None)),
+                Err(ProgramCoeffErr::PreWriteBusy) => Some((
+                    HbmUnlockStatus::FailedUnverified { from },
+                    refused,
+                    Some(from),
+                )),
+                Err(_) => Some((HbmUnlockStatus::FailedUnverified { from }, refused, None)),
             }
         }
     }
@@ -611,8 +648,10 @@ fn set_gv100_hbm_ndiv_noted_with_fallback(
     fallback_mask: Option<u16>,
     delay_us: impl FnMut(u32),
 ) -> (HbmUnlockStatus, Option<HbmSurveyFault>) {
-    set_gv100_hbm_ndiv_guarded(io, target_ndiv, fallback_mask, |_| true, delay_us)
-        .unwrap_or((HbmUnlockStatus::Skipped, None))
+    set_gv100_hbm_ndiv_guarded(io, target_ndiv, fallback_mask, |_, _| true, delay_us)
+        .map_or((HbmUnlockStatus::Skipped, None), |(st, fault, _)| {
+            (st, fault)
+        })
 }
 
 /// Stock GV100 Tesla V100 HBM2 NDIV (`65` = 877.5 MHz at 27 MHz XTAL / 2).
@@ -1050,21 +1089,21 @@ impl HbmSession {
         target_ndiv: u8,
         delay_us: impl FnMut(u32),
     ) -> HbmUnlockStatus {
-        self.step_to_guarded(io, target_ndiv, |_| true, delay_us)
-            .unwrap_or(HbmUnlockStatus::Skipped)
+        self.step_to_guarded(io, target_ndiv, |_, _| true, delay_us)
+            .map_or(HbmUnlockStatus::Skipped, |(st, _)| st)
     }
 
     /// Like [`Self::step_to`], returning `None` without mutating session state if
-    /// `pre_write_ok` rejects the write right before `HBMPLL_COEFF_MC` (`0x98BC98`).
+    /// `pre_write_ok` rejects the target write right before `HBMPLL_COEFF_MC` (`0x98BC98`).
     fn step_to_guarded<R: RegisterIo>(
         &mut self,
         io: &mut R,
         target_ndiv: u8,
-        pre_write_ok: impl FnMut(&mut R) -> bool,
+        pre_write_ok: impl FnMut(&mut R, HbmWritePhase) -> bool,
         mut delay_us: impl FnMut(u32),
-    ) -> Option<HbmUnlockStatus> {
+    ) -> Option<(HbmUnlockStatus, Option<HbmCoeff>)> {
         if self.write_inhibited() {
-            return Some(HbmUnlockStatus::Skipped);
+            return Some((HbmUnlockStatus::Skipped, None));
         }
         // Downward safety steps (live ECC backoff or sysfs return to baseline) fall back to
         // the cached static silicon floorsweep mask on a transient fuse-read glitch so an
@@ -1078,7 +1117,7 @@ impl HbmSession {
                 None
             }
         });
-        let (st, fault) = set_gv100_hbm_ndiv_guarded(
+        let (st, fault, deferred_rollback) = set_gv100_hbm_ndiv_guarded(
             io,
             target_ndiv,
             downward_fallback,
@@ -1126,7 +1165,68 @@ impl HbmSession {
             }
             HbmUnlockStatus::Skipped => {}
         }
-        Some(st)
+        Some((st, deferred_rollback))
+    }
+
+    /// Retries a deferred rollback to `from` on a later strictly quiescent tick after an
+    /// earlier lock/readback failure could not roll back immediately due to live traffic.
+    ///
+    /// Returns `None` if `pre_write_ok` still observes traffic right before writing
+    /// `HBMPLL_COEFF_MC` (caller keeps retrying on later quiet ticks). On verified restore,
+    /// transitions `ClockUnknown -> RolledBack` with verified `current_khz` while keeping
+    /// writes inhibited.
+    fn retry_quiesced_rollback<R: RegisterIo>(
+        &mut self,
+        io: &mut R,
+        from: HbmCoeff,
+        mut pre_write_ok: impl FnMut(&mut R) -> bool,
+        mut delay_us: impl FnMut(u32),
+    ) -> Option<HbmUnlockStatus> {
+        match program_coeff_guarded(
+            io,
+            from,
+            self.enabled_fbpa_mask,
+            &mut pre_write_ok,
+            &mut delay_us,
+        ) {
+            Err(ProgramCoeffErr::PreWriteBusy) => None,
+            Ok(_) => {
+                self.target_ndiv = from.ndiv();
+                match survey_gv100_hbm_with_fallback(io, self.enabled_fbpa_mask) {
+                    Ok(cur) if cur.ndiv() == from.ndiv() => {
+                        self.state = HbmSessionState::RolledBack;
+                        self.current_khz = cur.khz();
+                        self.backoff.active_ndiv = cur.ndiv();
+                        self.survey_fault = None;
+                        Some(HbmUnlockStatus::FailedRolledBack)
+                    }
+                    Ok(_) => {
+                        self.state = HbmSessionState::ClockUnknown;
+                        self.current_khz = 0;
+                        self.survey_fault = None;
+                        Some(HbmUnlockStatus::FailedUnverified { from })
+                    }
+                    Err(lost) => {
+                        self.state = HbmSessionState::ClockUnknown;
+                        self.current_khz = 0;
+                        self.survey_fault = Some(lost);
+                        Some(HbmUnlockStatus::FailedRolledBack)
+                    }
+                }
+            }
+            Err(ProgramCoeffErr::Survey(fault)) => {
+                self.state = HbmSessionState::ClockUnknown;
+                self.current_khz = 0;
+                self.survey_fault = Some(fault);
+                Some(HbmUnlockStatus::FailedUnverified { from })
+            }
+            Err(ProgramCoeffErr::WriteOrLock) => {
+                self.state = HbmSessionState::ClockUnknown;
+                self.current_khz = 0;
+                self.survey_fault = None;
+                Some(HbmUnlockStatus::FailedUnverified { from })
+            }
+        }
     }
 
     /// Steps down one rung on instability (CE timeout / ECC error / RC fault).
@@ -1278,6 +1378,10 @@ pub struct HbmDeferredStep {
     pub suppressed_effective_ndiv: Option<u8>,
     pub pending_backoff: bool,
     pub pending_backoff_reasons: u32,
+    /// Previous known-good coefficient awaiting verified rollback on the next strictly
+    /// quiescent tick after an earlier target-write lock/readback failure could not roll
+    /// back immediately because live GPU traffic arrived during the lock poll.
+    pub pending_rollback: Option<HbmCoeff>,
 }
 
 #[inline]
@@ -1304,6 +1408,7 @@ impl HbmDeferredStep {
             suppressed_effective_ndiv: None,
             pending_backoff: false,
             pending_backoff_reasons: 0,
+            pending_rollback: None,
         }
     }
 
@@ -1434,9 +1539,32 @@ impl HbmDeferredStep {
         session: &mut HbmSession,
         io: &mut R,
         engines_idle: bool,
-        pre_write_ok: impl FnMut(&mut R) -> bool,
+        mut pre_write_ok: impl FnMut(&mut R, HbmWritePhase) -> bool,
         delay_us: impl FnMut(u32),
     ) -> Option<HbmDeferredOutcome> {
+        // Priority 1: complete a deferred rollback from an earlier lock/readback failure
+        // whose immediate rollback was blocked by live traffic, even though the session is
+        // write-inhibited (`ClockUnknown`). Verified rollback transitions to `RolledBack`
+        // (keeping writes inhibited) and restores known `current_khz`.
+        if let Some(rollback_coeff) = self.pending_rollback {
+            if engines_idle {
+                if let Some(status) = session.retry_quiesced_rollback(
+                    io,
+                    rollback_coeff,
+                    |io| pre_write_ok(io, HbmWritePhase::Rollback),
+                    delay_us,
+                ) {
+                    self.pending_rollback = None;
+                    return Some(HbmDeferredOutcome {
+                        status,
+                        backoff_reason_mask: 0,
+                        requested_ndiv: rollback_coeff.ndiv(),
+                        write_inhibited_user_write: false,
+                    });
+                }
+                return None;
+            }
+        }
         if session.write_inhibited() {
             let pending_user = self.pending_user_ndiv.take();
             let explicit = self.pending_user_explicit;
@@ -1476,7 +1604,10 @@ impl HbmDeferredStep {
             session.backoff.ceiling_ndiv = target;
             session.backoff.active_ndiv = target;
             match session.step_to_guarded(io, target, pre_write_ok, delay_us) {
-                Some(status) => {
+                Some((status, deferred_rollback)) => {
+                    if let Some(rb) = deferred_rollback {
+                        self.pending_rollback = Some(rb);
+                    }
                     // If a pending ECC backoff was retained alongside a strong downward
                     // user decrease (e.g. 0 -> 65), clear it once the hardware step lands
                     // at or below the required safety rung.
@@ -1513,7 +1644,10 @@ impl HbmDeferredStep {
                 return None;
             };
             match session.step_to_guarded(io, next, pre_write_ok, delay_us) {
-                Some(status) => {
+                Some((status, deferred_rollback)) => {
+                    if let Some(rb) = deferred_rollback {
+                        self.pending_rollback = Some(rb);
+                    }
                     self.pending_backoff = false;
                     let reasons = self.pending_backoff_reasons;
                     self.pending_backoff_reasons = 0;
@@ -1547,7 +1681,7 @@ impl HbmDeferredStep {
             session,
             io,
             engines_idle,
-            is_gv100_pre_write_quiescent,
+            |io, _| is_gv100_pre_write_quiescent(io),
             delay_us,
         )
     }
@@ -3939,7 +4073,7 @@ mod tests {
         // If work starts mid-survey right before HBMPLL_COEFF_MC is written, pre_write_ok
         // aborts before any PLL write, keeps session Ready, and retains the queued backoff.
         assert!(deferred
-            .poll_and_apply_quiesced(&mut sess, &mut mock, true, |_| false, |_| {})
+            .poll_and_apply_quiesced(&mut sess, &mut mock, true, |_, _| false, |_| {})
             .is_none());
         assert_eq!(mock.writes, writes_after_unlock);
         assert_eq!(sess.state, HbmSessionState::Ready);
@@ -4060,5 +4194,142 @@ mod tests {
         assert!(!deferred.pending_backoff);
         assert_eq!(sess.backoff.active_ndiv, 65);
         assert_eq!(mock.writes, writes_after_unlock + 4);
+    }
+
+    #[test]
+    fn hbm_deferred_step_recovers_deferred_rollback_on_later_quiescent_tick() {
+        struct LockFailOnTargetWrite {
+            base: MockGv100,
+            fail_next_write: bool,
+        }
+        impl RegisterIo for LockFailOnTargetWrite {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.base.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == HBMPLL_COEFF_MC {
+                    self.base.cfg = if self.fail_next_write {
+                        [0; FBPA_COUNT]
+                    } else {
+                        [CFG_PLL_LOCK; FBPA_COUNT]
+                    };
+                }
+                self.base.write32(offset, value)
+            }
+        }
+        let mut mock = LockFailOnTargetWrite {
+            base: MockGv100::new(65),
+            fail_next_write: false,
+        };
+        let (mut sess, st) = HbmSession::begin(&mut mock, 74, |_| {});
+        assert!(matches!(st, HbmUnlockStatus::Unlocked { .. }));
+        let from_coeff = HbmCoeff(mock.base.coeff[0]);
+        assert_eq!(from_coeff.ndiv(), 74);
+
+        let mut deferred = HbmDeferredStep::new();
+        // Queue a raise to 82, but simulate lock timeout on the target write AND live GPU
+        // traffic arriving during the lock poll so the immediate rollback is refused.
+        assert!(deferred.record_user_write(82, &mut sess));
+        mock.fail_next_write = true;
+        let out_unverified = deferred
+            .poll_and_apply_quiesced(
+                &mut sess,
+                &mut mock,
+                true,
+                |_, phase| matches!(phase, HbmWritePhase::Target),
+                |_| {},
+            )
+            .expect("target lock failure with busy rollback reports FailedUnverified");
+        assert!(matches!(
+            out_unverified.status,
+            HbmUnlockStatus::FailedUnverified { from } if from == from_coeff
+        ));
+        assert_eq!(sess.state, HbmSessionState::ClockUnknown);
+        assert_eq!(sess.current_khz, 0);
+        assert_eq!(deferred.pending_rollback, Some(from_coeff));
+
+        // While GPU stays busy, an explicit sysfs write reports WriteInhibited WITHOUT
+        // discarding pending_rollback.
+        assert!(!deferred.record_user_write(70, &mut sess));
+        let out_inhibited = deferred
+            .poll_and_apply_quiesced(&mut sess, &mut mock, false, |_, _| false, |_| {})
+            .expect("explicit write while ClockUnknown reports WriteInhibited");
+        assert!(out_inhibited.write_inhibited_user_write);
+        assert_eq!(deferred.pending_rollback, Some(from_coeff));
+
+        // On a later quiescent tick once the PLL settles, pending_rollback restores `from`
+        // and transitions ClockUnknown -> RolledBack (staying write-inhibited with verified khz).
+        mock.fail_next_write = false;
+        let out_recovered = deferred
+            .poll_and_apply_quiesced(
+                &mut sess,
+                &mut mock,
+                true,
+                |_, phase| matches!(phase, HbmWritePhase::Rollback),
+                |_| {},
+            )
+            .expect("deferred rollback should restore and verify previous clock when idle");
+        assert_eq!(out_recovered.status, HbmUnlockStatus::FailedRolledBack);
+        assert_eq!(sess.state, HbmSessionState::RolledBack);
+        assert_eq!(sess.current_khz, from_coeff.khz());
+        assert_eq!(sess.backoff.active_ndiv, 74);
+        assert_eq!(deferred.pending_rollback, None);
+        assert!(sess.write_inhibited());
+    }
+
+    #[test]
+    fn hbm_deferred_step_allows_immediate_rollback_when_target_gate_changes() {
+        let mut mock = MockGv100::new(65);
+        let (mut sess, _) = HbmSession::begin(&mut mock, 74, |_| {});
+        let mut deferred = HbmDeferredStep::new();
+        assert!(deferred.record_user_write(82, &mut sess));
+        // Target write fails lock after writing 82; meanwhile operator changed sysfs or an
+        // instability arrived so `Target` would now return false, yet GPU is still quiescent
+        // so `Rollback` returns true and rolls back immediately without entering ClockUnknown.
+        struct FailOnlyFirstWrite {
+            base: MockGv100,
+            writes_seen: u32,
+        }
+        impl RegisterIo for FailOnlyFirstWrite {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.base.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == HBMPLL_COEFF_MC {
+                    self.writes_seen += 1;
+                    self.base.cfg = if self.writes_seen == 1 {
+                        [0; FBPA_COUNT]
+                    } else {
+                        [CFG_PLL_LOCK; FBPA_COUNT]
+                    };
+                }
+                self.base.write32(offset, value)
+            }
+        }
+        let mut flaky = FailOnlyFirstWrite {
+            base: mock,
+            writes_seen: 0,
+        };
+        let mut target_valid = true;
+        let out = deferred
+            .poll_and_apply_quiesced(
+                &mut sess,
+                &mut flaky,
+                true,
+                |_, phase| match phase {
+                    HbmWritePhase::Target => {
+                        let ok = target_valid;
+                        target_valid = false; // policy/instability changed right after target check
+                        ok
+                    }
+                    HbmWritePhase::Rollback => true, // GPU still quiescent
+                },
+                |_| {},
+            )
+            .expect("immediate rollback should succeed when GPU stays quiescent");
+        assert_eq!(out.status, HbmUnlockStatus::FailedRolledBack);
+        assert_eq!(sess.state, HbmSessionState::RolledBack);
+        assert_eq!(sess.backoff.active_ndiv, 74);
+        assert_eq!(deferred.pending_rollback, None);
     }
 }

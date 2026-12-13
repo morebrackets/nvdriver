@@ -3472,7 +3472,8 @@ fn run_runtime_engines(
                                     // and raw PMU busy counters right before the coefficient write.
                                     let cur_epoch =
                                         crate::rmapi_node::hbm_instability_epoch(this_gpu_id);
-                                    let cur_hbm_snap = effective_v100_hbm_ndiv(regs.pci_token());
+                                    let pci_token = regs.pci_token();
+                                    let cur_hbm_snap = effective_v100_hbm_ndiv(pci_token);
                                     let user_wrote_hbm = hbm_write_tracker.observe(cur_hbm_snap);
                                     let mut user_superseded_instability = false;
                                     if user_wrote_hbm {
@@ -3513,10 +3514,27 @@ fn run_runtime_engines(
                                             &mut hbm_session,
                                             regs,
                                             hbm_quiescent,
-                                            |io| {
-                                                crate::rmapi_node::gpu_activity_epoch(this_gpu_id)
-                                                    == cur_activity_epoch
-                                                    && nv_rs_core::gpu::hbm_clock::is_gv100_pre_write_quiescent(io)
+                                            |io, phase| {
+                                                let quiescent =
+                                                    crate::rmapi_node::gpu_activity_epoch(
+                                                        this_gpu_id,
+                                                    ) == cur_activity_epoch
+                                                        && nv_rs_core::gpu::hbm_clock::is_gv100_pre_write_quiescent(io);
+                                                if !quiescent {
+                                                    return false;
+                                                }
+                                                match phase {
+                                                    nv_rs_core::gpu::hbm_clock::HbmWritePhase::Rollback => {
+                                                        true
+                                                    }
+                                                    nv_rs_core::gpu::hbm_clock::HbmWritePhase::Target => {
+                                                        crate::rmapi_node::hbm_instability_epoch(
+                                                            this_gpu_id,
+                                                        ) == cur_epoch
+                                                            && effective_v100_hbm_ndiv(pci_token)
+                                                                == cur_hbm_snap
+                                                    }
+                                                }
                                             },
                                             |us| unsafe { nv_rs_os_busy_us(us) },
                                         );

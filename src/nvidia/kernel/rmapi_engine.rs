@@ -12,8 +12,9 @@ use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
 use nv_rs_core::gpu::gr_global_buffers;
 use nv_rs_core::gpu::gv100_irq_service::{
-    clear_pgraph_exceptions_into, FatalFaultSink, PgraphExceptionSummary, ServiceOutcome,
-    StormGuardedServicer, PMC_BIT_PGRAPH, PMC_INTR_EN_SET_0, XVE_EOI,
+    clear_pgraph_exceptions_forced_capturing, clear_pgraph_exceptions_into, FatalFaultSink,
+    PgraphExceptionSummary, ServiceOutcome, StormGuardedServicer, PMC_BIT_PGRAPH,
+    PMC_INTR_EN_SET_0, XVE_EOI,
 };
 use nv_rs_core::gpu::legacy_hal::{
     self,
@@ -8667,25 +8668,16 @@ impl LiveEngine {
             let mut summary = PgraphExceptionSummary::default();
             ok = clear_pgraph_exceptions_into(self, true, &mut summary).is_ok();
         } else if follow_up.as_deref_mut().is_some_and(|b| b.can_accept()) {
-            // When follow-up capture is required, read and clear strictly (`force_all = false`)
-            // first so a transient `PGRAPH_EXCEPTION1` / warp-ESR read failure preserves the
-            // pending hardware exception instead of zeroing its evidence. Only issue the
-            // forced sticky-ESR sweep once strict capture confirms no pending exception.
+            // Forced sticky-ESR sweep with strict snapshot capture: if any exception is
+            // pending, all required snapshot reads must succeed before clearing ESRs.
             let mut summary = PgraphExceptionSummary::default();
-            let strict_res = clear_pgraph_exceptions_into(self, false, &mut summary);
+            let sweep_res = clear_pgraph_exceptions_forced_capturing(self, &mut summary);
             if let Some(batch) = follow_up.as_deref_mut() {
                 batch.record_distinct(summary, skip_inst_ptr);
             }
-            if strict_res.is_err() {
+            if sweep_res.is_err() {
                 capture_refused = true;
                 ok = false;
-            } else if summary.exception == 0 {
-                let mut sweep_summary = PgraphExceptionSummary::default();
-                let sweep_res = clear_pgraph_exceptions_into(self, true, &mut sweep_summary);
-                if let Some(batch) = follow_up.as_deref_mut() {
-                    batch.record_distinct(sweep_summary, skip_inst_ptr);
-                }
-                ok = sweep_res.is_ok();
             }
         } else {
             capture_refused = true;

@@ -224,22 +224,46 @@ pub fn clear_pgraph_exceptions_into(
     force_all: bool,
     out: &mut PgraphExceptionSummary,
 ) -> Result<(), NvStatus> {
+    clear_pgraph_exceptions_impl(io, force_all, !force_all, out)
+}
+
+/// Forced sticky-ESR sweep that still requires strict snapshot reads whenever a pending
+/// hardware exception is observed (`PGRAPH_EXCEPTION != 0`), refusing destructive ESR
+/// clears if `PGRAPH_EXCEPTION` or any required snapshot register fails to read.
+#[inline(never)]
+pub fn clear_pgraph_exceptions_forced_capturing(
+    io: &mut impl RegisterIo,
+    out: &mut PgraphExceptionSummary,
+) -> Result<(), NvStatus> {
+    clear_pgraph_exceptions_impl(io, true, true, out)
+}
+
+fn clear_pgraph_exceptions_impl(
+    io: &mut impl RegisterIo,
+    force_all: bool,
+    strict_capture: bool,
+    out: &mut PgraphExceptionSummary,
+) -> Result<(), NvStatus> {
     *out = PgraphExceptionSummary::default();
-    let ex = if force_all {
-        // In forced RC recovery, every exception source register is cleared
-        // unconditionally regardless of the summary word; do not let a failed
-        // summary read abort the forced clears.
+    let ex = if !strict_capture {
+        // In tolerant forced cleanup (no follow-up capture), every exception source
+        // register is cleared unconditionally regardless of the summary word; do not
+        // let a failed summary read abort the forced clears.
         io.read32(PGRAPH_EXCEPTION).unwrap_or(0)
     } else {
         io.read32(PGRAPH_EXCEPTION)?
     };
-    if !force_all && ex == u32::MAX {
+    if strict_capture && ex == u32::MAX {
         out.exception = u32::MAX;
-        return Ok(());
+        return if force_all {
+            Err(NvStatus(0x0000_0065))
+        } else {
+            Ok(())
+        };
     }
     out.exception = if ex == u32::MAX { 0 } else { ex };
     if ex != 0 && ex != u32::MAX {
-        out.current_ctx = if force_all {
+        out.current_ctx = if !strict_capture {
             io.read32(FECS_CURRENT_CTX).unwrap_or(0)
         } else {
             io.read32(FECS_CURRENT_CTX)?
@@ -248,7 +272,7 @@ pub fn clear_pgraph_exceptions_into(
     let eff = if force_all { u32::MAX } else { ex };
 
     if ex != u32::MAX && (ex & PGRAPH_EX_GPC) != 0 {
-        let gpc_mask = if force_all {
+        let gpc_mask = if !strict_capture {
             io.read32(PGRAPH_EXCEPTION1).unwrap_or(0)
         } else {
             let v = io.read32(PGRAPH_EXCEPTION1)?;
@@ -264,7 +288,7 @@ pub fn clear_pgraph_exceptions_into(
                 rem &= !(1u32 << gpc);
                 for tpc in 0..7u32 {
                     let base = 0x0050_4000 + gpc * 0x8000 + tpc * 0x800;
-                    let tpc_ex = if force_all {
+                    let tpc_ex = if !strict_capture {
                         io.read32(base + 0x508).unwrap_or(0)
                     } else {
                         let v = io.read32(base + 0x508)?;
@@ -274,12 +298,12 @@ pub fn clear_pgraph_exceptions_into(
                         v
                     };
                     if tpc_ex != 0 && tpc_ex != u32::MAX {
-                        let lrf_st = if force_all {
+                        let lrf_st = if !strict_capture {
                             io.read32(base + 0x358).unwrap_or(0)
                         } else {
                             io.read32(base + 0x358)?
                         };
-                        let g_esr = if force_all {
+                        let g_esr = if !strict_capture {
                             io.read32(base + 0x614).unwrap_or(0)
                         } else {
                             io.read32(base + 0x614)?
@@ -291,7 +315,7 @@ pub fn clear_pgraph_exceptions_into(
                         if out.gpc_detail == 0 {
                             out.gpc_detail = detail;
                         }
-                        let sm0 = if force_all {
+                        let sm0 = if !strict_capture {
                             io.read32(base + 0x730).unwrap_or(0)
                         } else {
                             let v = io.read32(base + 0x730)?;
@@ -300,7 +324,7 @@ pub fn clear_pgraph_exceptions_into(
                             }
                             v
                         };
-                        let sm1 = if force_all {
+                        let sm1 = if !strict_capture {
                             io.read32(base + 0x7b0).unwrap_or(0)
                         } else {
                             let v = io.read32(base + 0x7b0)?;

@@ -6352,9 +6352,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                     {
                         if cmd == 0x2080_1702 {
                             // Service pending PFIFO/PGRAPH interrupts only AFTER full RMAPI
-                            // client/object/class/param validation succeeded in `execute_full`.
-                            (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
-                                .service_interrupts_for_gpu(gid);
+                            // client/object/class/param validation succeeded in `execute_full`,
+                            // quiescing any live IRQ handle so polling never aliases the IRQ thread.
+                            nv_rs_rmapi_service_interrupts_for_gpu(gid);
                         } else if cmd == 0x2080_e61e {
                             if let Some(f) = (&mut *node).gpus.facts_mut(gid) {
                                 set_gpu_power_limit_mw(gid, f.power_limit_mw);

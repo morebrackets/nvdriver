@@ -88,6 +88,8 @@ unsafe extern "C" {
     fn nv_rs_rmapi_node_trylock() -> i32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_node_unlock();
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     fn nv_rs_v100_hbm_ndiv() -> u32;
     fn nv_rs_v100_hbm_ndiv_gen() -> u32;
     fn nv_rs_v100_hbm_ndiv_map_gen() -> u32;
@@ -208,6 +210,9 @@ const NOTE_MAP_STATUS: u32 = 0x504d_001a;
 const NOTE_CLOCK_KHZ: u32 = 0x504d_001b;
 /// OBJFUSE+150: status in bits 15:0, its byte in bit 16.
 const NOTE_FUSE_150: u32 = 0x504d_001c;
+/// Failed to restore `NV_PFIFO_SCHED_DISABLE` (`0x2630`) after pausing it for an HBM step.
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_HBM_PFIFO_RESTORE_FAIL: u32 = 0x504d_001d;
 /// PMU Load: status, state word, and argument words +0 and +0x28.
 const NOTE_LOAD_STATUS: u32 = 0x504d_0020;
 const NOTE_LOAD_STATE: u32 = 0x504d_0021;
@@ -3131,6 +3136,7 @@ fn run_runtime_engines(
                                     prev_ecc_dbe: u64,
                                     last_hw_util: Option<(u32, u32)>,
                                     hbm_deferred: nv_rs_core::gpu::hbm_clock::HbmDeferredStep,
+                                    pending_pfifo_sched_restore: Option<u32>,
                                     saved_idle_pcie_gen: Option<
                                         nv_rs_core::gpu::pcie_bif::PcieSpeed,
                                     >,
@@ -3164,6 +3170,7 @@ fn run_runtime_engines(
                                     last_hw_util: None,
                                     hbm_deferred: nv_rs_core::gpu::hbm_clock::HbmDeferredStep::new(
                                     ),
+                                    pending_pfifo_sched_restore: None,
                                     saved_idle_pcie_gen: io
                                         .registers
                                         .retained_gv100_idle_pcie_gen(),
@@ -3513,22 +3520,86 @@ fn run_runtime_engines(
                                             hw_idle_sample,
                                             hbm_activity_seen,
                                         );
+                                    let try_restore_pfifo_sched =
+                                        |io: &mut LockedGpuRegisters,
+                                         pending: &mut Option<u32>,
+                                         state: nv_rs_core::gpu::hbm_clock::HbmSessionState| {
+                                            let Some(prev) = *pending else {
+                                                return;
+                                            };
+                                            if state
+                                                == nv_rs_core::gpu::hbm_clock::HbmSessionState::ClockUnknown
+                                            {
+                                                return;
+                                            }
+                                            let restored = io.write32(0x2630, prev).is_ok()
+                                                && matches!(
+                                                    io.read32(0x2630),
+                                                    Ok(v) if !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) && v == prev
+                                                );
+                                            if restored {
+                                                *pending = None;
+                                            } else {
+                                                unsafe {
+                                                    nv_rs_bringup_note(
+                                                        pci_token,
+                                                        NOTE_HBM_PFIFO_RESTORE_FAIL,
+                                                        prev,
+                                                    );
+                                                }
+                                            }
+                                        };
+                                    // Retry any previously failed PFIFO scheduler restore once the
+                                    // HBM clock is verified (not `ClockUnknown`).
+                                    try_restore_pfifo_sched(
+                                        regs,
+                                        &mut tick_aux.pending_pfifo_sched_restore,
+                                        hbm_session.state,
+                                    );
                                     // Hold RMAPI admission (`nv_rs_rmapi_node_trylock`) and pause
                                     // PFIFO runlist scheduling (`NV_PFIFO_SCHED_DISABLE = 0x2630`)
                                     // across the survey + PLL write + lock + readback window so
                                     // neither RMAPI work nor direct userspace doorbells can start
                                     // VRAM traffic while `HBMPLL_COEFF_MC` is being reprogrammed.
+                                    // If a step leaves the PLL in `ClockUnknown`, keep PFIFO
+                                    // paused until a subsequent quiesced rollback verifies the clock.
+                                    let can_start_hw_step =
+                                        tick_aux.pending_pfifo_sched_restore.is_none()
+                                            || hbm_session.state
+                                                == nv_rs_core::gpu::hbm_clock::HbmSessionState::ClockUnknown;
                                     let deferred_out = if tick_aux
                                         .hbm_deferred
                                         .has_pending_hw_step(&hbm_session)
                                     {
-                                        if hbm_quiescent
+                                        if can_start_hw_step
+                                            && hbm_quiescent
                                             && unsafe { nv_rs_rmapi_node_trylock() } != 0
                                         {
-                                            let saved_sched = regs.read32(0x2630).ok();
-                                            let paused = matches!(saved_sched, Some(v) if v != u32::MAX)
-                                                && regs.write32(0x2630, u32::MAX).is_ok()
-                                                && regs.read32(0x2630).is_ok();
+                                            let paused = if tick_aux
+                                                .pending_pfifo_sched_restore
+                                                .is_some()
+                                            {
+                                                regs.write32(0x2630, u32::MAX).is_ok()
+                                                    && regs.read32(0x2630) == Ok(u32::MAX)
+                                            } else {
+                                                let saved_sched = regs
+                                                    .read32(0x2630)
+                                                    .ok()
+                                                    .filter(|&v| {
+                                                        !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v)
+                                                    });
+                                                if let Some(prev) = saved_sched {
+                                                    if regs.write32(0x2630, u32::MAX).is_ok() {
+                                                        tick_aux.pending_pfifo_sched_restore =
+                                                            Some(prev);
+                                                        regs.read32(0x2630) == Ok(u32::MAX)
+                                                    } else {
+                                                        false
+                                                    }
+                                                } else {
+                                                    false
+                                                }
+                                            };
                                             let out = if paused {
                                                 tick_aux.hbm_deferred.poll_and_apply_quiesced(
                                                     &mut hbm_session,
@@ -3556,12 +3627,11 @@ fn run_runtime_engines(
                                             } else {
                                                 None
                                             };
-                                            if let Some(prev) = saved_sched {
-                                                if prev != u32::MAX {
-                                                    let _ = regs.write32(0x2630, prev);
-                                                    let _ = regs.read32(0x2630);
-                                                }
-                                            }
+                                            try_restore_pfifo_sched(
+                                                regs,
+                                                &mut tick_aux.pending_pfifo_sched_restore,
+                                                hbm_session.state,
+                                            );
                                             unsafe { nv_rs_rmapi_node_unlock() };
                                             out
                                         } else {
@@ -4712,6 +4782,14 @@ fn run_runtime_engines(
                                             nv_rs_core::gpu::hbm_clock::HbmOutcome::ClockUnknown,
                                             base.ndiv(),
                                         );
+                                    }
+                                }
+                                if let Some(prev) = tick_aux.pending_pfifo_sched_restore {
+                                    if hbm_session.state
+                                        != nv_rs_core::gpu::hbm_clock::HbmSessionState::ClockUnknown
+                                    {
+                                        let _ = io.registers.write32(0x2630, prev);
+                                        let _ = io.registers.read32(0x2630);
                                     }
                                 }
                                 #[cfg(not(nv_rs_edu_guest))]

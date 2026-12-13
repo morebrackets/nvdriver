@@ -3702,6 +3702,23 @@ pub(crate) fn set_hbm_sched_pause_mask(gpu_id: u32, mask: u32) {
     }
 }
 
+/// Transfers scheduler-restoration ownership of `bits` into HBM's `sched_pause_mask`
+/// (e.g., when an engine retires during an active HBM unknown-clock guard and cannot clear
+/// guard-protected bits itself). Returns `true` when `bits == 0` or the bits were recorded.
+#[inline]
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn or_hbm_sched_pause_mask(gpu_id: u32, bits: u32) -> bool {
+    if bits == 0 {
+        return true;
+    }
+    if let Some(slot) = hbm_instability_slot(gpu_id, true) {
+        slot.sched_pause_mask.fetch_or(bits, Ordering::AcqRel);
+        true
+    } else {
+        false
+    }
+}
+
 #[inline]
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn set_hbm_sched_guard_mask(gpu_id: u32, mask: u32) {
@@ -4773,11 +4790,28 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         // and the control files' attachments of it, which a GPU added later at this address would inherit
         (&mut *node).forget_attachments(gpu_id);
         reset_gpu_power_limit_slot(gpu_id);
-        reset_hbm_instability_slot(gpu_id);
         match (&mut *node).gpus.remove(gpu_id) {
             Ok(()) => 0,
             Err(error) => error,
         }
+    }
+}
+
+/// Reclaims a removed GPU's retained HBM instability/PFIFO-pause slot ONLY AFTER
+/// `nv_rs_gpu_owner_runtime_stop` has completed its teardown baseline/PFIFO restore.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` and `node` is either null or the live RMAPI node.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_hbm_slot_reclaim(node: *mut Node, gpu_id: u32) {
+    unsafe {
+        if gpu_id == 0 {
+            return;
+        }
+        if valid(node) && (&*node).gpus.facts(gpu_id).is_some() {
+            return;
+        }
+        reset_hbm_instability_slot(gpu_id);
     }
 }
 

@@ -1572,10 +1572,25 @@ impl LiveEngine {
         }
     }
 
-    /// Clears `mask & !self.hbm_sched_held()` in `NV_PFIFO_SCHED_DISABLE` (`0x2630`),
-    /// returning `true` when no non-HBM bits needed clearing or the checked write succeeded.
+    /// Clears `mask & !self.hbm_sched_held()` in `NV_PFIFO_SCHED_DISABLE` (`0x2630`) during
+    /// engine deactivation. Any runlist bits in `mask` that cannot be cleared only because of
+    /// HBM's unknown-clock guard (not yet in HBM's `sched_pause_mask`, and not genuinely
+    /// pre-disabled in RC's `pending_sched_orig_mask`) are handed off to HBM's
+    /// `sched_pause_mask` so HBM baseline recovery restores them after this engine retires.
     fn clear_sched_disable_mask(&self, mask: u32) -> bool {
-        let clear_mask = mask & !self.hbm_sched_held();
+        let hbm_held = self.hbm_sched_held();
+        let hbm_owned = self.hbm_sched_pause_owned();
+        let guard_only = mask & hbm_held & !hbm_owned;
+        let rc_pre_disabled =
+            self.scrub_ce.pending_sched_restore_mask & self.scrub_ce.pending_sched_orig_mask;
+        let handoff = guard_only & !rc_pre_disabled;
+        #[cfg(not(nv_rs_edu_guest))]
+        if handoff != 0 && !crate::rmapi_node::or_hbm_sched_pause_mask(self.gpu_id, handoff) {
+            return false;
+        }
+        #[cfg(nv_rs_edu_guest)]
+        let _ = handoff;
+        let clear_mask = mask & !hbm_held;
         if clear_mask == 0 {
             return true;
         }
@@ -7169,7 +7184,7 @@ impl LiveEngine {
                         scheduler_clean = if runlist_clean {
                             self.clear_sched_disable_mask(self.used_runlists)
                         } else {
-                            (self.used_runlists & !self.hbm_sched_held()) == 0
+                            false
                         };
                     }
                     _ => {

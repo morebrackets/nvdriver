@@ -172,6 +172,7 @@ extern int nv_rs_rmapi_copy_fault(u32 escape, u8 *top, size_t top_length, bool o
 extern int nv_rs_rmapi_close(void *node, u64 owner);
 extern u32 nv_rs_rmapi_rc_recover_fault(u32 gpu_id, u64 inst_ptr, u32 xid_code,
                                         u32 *ch_out, u32 *tsg_out, u32 *diag_out);
+extern void nv_rs_rmapi_hbm_slot_reclaim(void *node, u32 gpu_id);
 extern bool nv_rs_modeset_register_gpu(u32 gpu_id, u32 domain, u8 bus, u8 slot, u8 function,
                                        void *os_device_ptr);
 extern bool nv_rs_modeset_unregister_gpu(u32 gpu_id);
@@ -10728,6 +10729,13 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         if (stop_err && dev)
             dev_warn(dev, "runtime worker teardown reported error during remove (%d)\n",
                      stop_err);
+    }
+    {
+        u32 reclaim_gpu_id = (((u32)domain & 0xffffU) << 16) |
+                             ((u32)bus << 8) | (u32)slot;
+        mutex_lock(&nv_rs_rmapi_lock);
+        nv_rs_rmapi_hbm_slot_reclaim(nv_rs_rmapi_state, reclaim_gpu_id);
+        mutex_unlock(&nv_rs_rmapi_lock);
     }
     if (dev) {
 #ifndef NV_RS_PCI_TEST_EDU

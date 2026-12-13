@@ -1446,6 +1446,24 @@ impl HbmDeferredStep {
     pub fn record_user_write(&mut self, requested_ndiv: u8, session: &mut HbmSession) -> bool {
         self.suppressed_effective_ndiv = None;
         if session.write_inhibited() {
+            // If an earlier unverified PLL step exhausted its bounded automatic deferred
+            // rollback budget and left the session in `ClockUnknown` (holding PFIFO paused),
+            // allow an explicit operator baseline request (`0` or `baseline.ndiv()`) to
+            // rearm a fresh bounded rollback recovery pass so the held scheduler can be
+            // recovered once the transient fault clears.
+            if session.state == HbmSessionState::ClockUnknown
+                && self.pending_rollback.is_none()
+                && let Some(base) = session.baseline
+            {
+                let effective = effective_user_target_ndiv(requested_ndiv, session);
+                if requested_ndiv == 0 || effective == base.ndiv() {
+                    self.pending_rollback = Some(base);
+                    self.pending_rollback_retries = 0;
+                    self.pending_user_ndiv = None;
+                    self.pending_user_explicit = false;
+                    return false;
+                }
+            }
             self.pending_user_ndiv = Some(requested_ndiv);
             self.pending_user_explicit = true;
             return false;
@@ -4615,5 +4633,62 @@ mod tests {
         assert_eq!(failed_sess.current_khz, 0);
         assert!(!failed_sess.is_clock_verified(true));
         assert!(failed_sess.is_clock_verified(false));
+
+        // Exhausting automatic deferred rollback retries leaves ClockUnknown, and an
+        // explicit operator baseline request (`0`) rearms bounded recovery once the fault clears.
+        struct FailForNWrites {
+            base: MockGv100,
+            writes: usize,
+            fail_until: usize,
+        }
+        impl RegisterIo for FailForNWrites {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.base.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == HBMPLL_COEFF_MC {
+                    self.writes += 1;
+                    self.base.cfg = if self.writes <= self.fail_until {
+                        [0; FBPA_COUNT]
+                    } else {
+                        [CFG_PLL_LOCK; FBPA_COUNT]
+                    };
+                }
+                self.base.write32(offset, value)
+            }
+        }
+        let mut recover_io = FailForNWrites {
+            base: MockGv100::new(65),
+            writes: 0,
+            fail_until: 5, // target + immediate rollback + 3 automatic deferred retries
+        };
+        let (mut sess2, _) = HbmSession::begin(&mut recover_io.base, 74, |_| {});
+        let mut def2 = HbmDeferredStep::new();
+        assert!(def2.record_user_write(82, &mut sess2));
+        // Initial target + immediate rollback fail -> ClockUnknown with pending_rollback.
+        let _ = def2
+            .poll_and_apply_quiesced(&mut sess2, &mut recover_io, true, |_, _| true, |_| {})
+            .expect("initial step fails unverified");
+        assert_eq!(sess2.state, HbmSessionState::ClockUnknown);
+        assert!(def2.pending_rollback.is_some());
+        for _ in 0..MAX_DEFERRED_ROLLBACK_RETRIES {
+            let _ = def2
+                .poll_and_apply_quiesced(&mut sess2, &mut recover_io, true, |_, _| true, |_| {})
+                .expect("deferred rollback retry");
+        }
+        assert_eq!(sess2.state, HbmSessionState::ClockUnknown);
+        assert_eq!(def2.pending_rollback, None);
+        // Non-baseline write stays write-inhibited and does not rearm rollback.
+        assert!(!def2.record_user_write(82, &mut sess2));
+        assert_eq!(def2.pending_rollback, None);
+        // Explicit baseline request (`0`) rearms rollback recovery and clears ClockUnknown.
+        assert!(!def2.record_user_write(0, &mut sess2));
+        assert_eq!(def2.pending_rollback, sess2.baseline);
+        let recovered = def2
+            .poll_and_apply_quiesced(&mut sess2, &mut recover_io, true, |_, _| true, |_| {})
+            .expect("rearmed baseline recovery should run");
+        assert_eq!(recovered.status, HbmUnlockStatus::FailedRolledBack);
+        assert_eq!(sess2.state, HbmSessionState::RolledBack);
+        assert_eq!(def2.pending_rollback, None);
     }
 }

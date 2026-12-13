@@ -3617,11 +3617,32 @@ impl HbmInstabilitySlot {
 const HBM_INSTABILITY_SLOTS: usize = 16;
 static HBM_INSTABILITY_EPOCHS: [HbmInstabilitySlot; HBM_INSTABILITY_SLOTS] =
     [const { HbmInstabilitySlot::empty() }; HBM_INSTABILITY_SLOTS];
+static HBM_SLOT_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+struct HbmSlotGuard;
+
+impl Drop for HbmSlotGuard {
+    fn drop(&mut self) {
+        HBM_SLOT_LOCK.store(false, Ordering::Release);
+    }
+}
+
+#[inline]
+fn lock_hbm_slots() -> HbmSlotGuard {
+    while HBM_SLOT_LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+    HbmSlotGuard
+}
 
 fn hbm_instability_slot(gpu_id: u32, allocate: bool) -> Option<&'static HbmInstabilitySlot> {
     if gpu_id == 0 {
         return None;
     }
+    let _guard = lock_hbm_slots();
     for slot in &HBM_INSTABILITY_EPOCHS {
         if slot.gpu_id.load(Ordering::Acquire) == gpu_id {
             return Some(slot);
@@ -3631,12 +3652,8 @@ fn hbm_instability_slot(gpu_id: u32, allocate: bool) -> Option<&'static HbmInsta
         return None;
     }
     for slot in &HBM_INSTABILITY_EPOCHS {
-        if slot
-            .gpu_id
-            .compare_exchange(0, gpu_id, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-            || slot.gpu_id.load(Ordering::Acquire) == gpu_id
-        {
+        if slot.gpu_id.load(Ordering::Acquire) == 0 {
+            slot.gpu_id.store(gpu_id, Ordering::Release);
             return Some(slot);
         }
     }
@@ -3644,13 +3661,20 @@ fn hbm_instability_slot(gpu_id: u32, allocate: bool) -> Option<&'static HbmInsta
 }
 
 fn reset_hbm_instability_slot(gpu_id: u32) {
-    if let Some(slot) = hbm_instability_slot(gpu_id, false) {
-        slot.epoch.store(0, Ordering::Relaxed);
-        slot.reason_mask.store(0, Ordering::Relaxed);
-        slot.sched_pause_mask.store(0, Ordering::Relaxed);
-        slot.sched_guard_mask.store(0, Ordering::Relaxed);
-        slot.clock_unknown.store(false, Ordering::Relaxed);
-        slot.gpu_id.store(0, Ordering::Release);
+    if gpu_id == 0 {
+        return;
+    }
+    let _guard = lock_hbm_slots();
+    for slot in &HBM_INSTABILITY_EPOCHS {
+        if slot.gpu_id.load(Ordering::Acquire) == gpu_id {
+            slot.epoch.store(0, Ordering::Relaxed);
+            slot.reason_mask.store(0, Ordering::Relaxed);
+            slot.sched_pause_mask.store(0, Ordering::Relaxed);
+            slot.sched_guard_mask.store(0, Ordering::Relaxed);
+            slot.clock_unknown.store(false, Ordering::Relaxed);
+            slot.gpu_id.store(0, Ordering::Release);
+            return;
+        }
     }
 }
 

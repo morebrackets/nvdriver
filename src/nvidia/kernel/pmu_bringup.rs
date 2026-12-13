@@ -3542,25 +3542,16 @@ fn run_runtime_engines(
                                     let pci_token = regs.pci_token();
                                     let cur_hbm_snap = effective_v100_hbm_ndiv(pci_token);
                                     let user_wrote_hbm = hbm_write_tracker.observe(cur_hbm_snap);
-                                    let mut user_superseded_instability = false;
                                     if user_wrote_hbm {
-                                        user_superseded_instability = tick_aux
+                                        let _ = tick_aux
                                             .hbm_deferred
                                             .record_user_write(cur_hbm_snap.ndiv, &mut hbm_session);
-                                        if user_superseded_instability {
-                                            tick_aux.seen_instability_epoch = cur_epoch;
-                                            let _ = crate::rmapi_node::take_hbm_instability_reasons(
-                                                this_gpu_id,
-                                            );
-                                        }
                                     } else {
                                         tick_aux
                                             .hbm_deferred
                                             .record_user_request(cur_hbm_snap.ndiv, &mut hbm_session);
                                     }
-                                    if !user_superseded_instability
-                                        && cur_epoch != tick_aux.seen_instability_epoch
-                                    {
+                                    if cur_epoch != tick_aux.seen_instability_epoch {
                                         tick_aux.seen_instability_epoch = cur_epoch;
                                         let reasons =
                                             crate::rmapi_node::take_hbm_instability_reasons(

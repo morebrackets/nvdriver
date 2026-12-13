@@ -1114,7 +1114,7 @@ impl HbmSession {
                 None
             }
         });
-        let (st, fault, deferred_rollback) = set_gv100_hbm_ndiv_guarded(
+        let (st, fault, mut deferred_rollback) = set_gv100_hbm_ndiv_guarded(
             io,
             target_ndiv,
             downward_fallback,
@@ -1149,6 +1149,9 @@ impl HbmSession {
                         self.current_khz = 0;
                         if fault.is_none() {
                             self.survey_fault = Some(lost);
+                            if deferred_rollback.is_none() {
+                                deferred_rollback = self.baseline;
+                            }
                         }
                     }
                 }
@@ -1434,7 +1437,9 @@ impl HbmDeferredStep {
     pub const fn has_pending_hw_step(&self, session: &HbmSession) -> bool {
         self.pending_rollback.is_some()
             || (!session.write_inhibited()
-                && (self.pending_user_ndiv.is_some() || self.pending_backoff))
+                && (self.pending_user_ndiv.is_some()
+                    || (self.pending_backoff
+                        && next_lower_hbm_ndiv(session.backoff.active_ndiv).is_some())))
     }
 
     /// Queues an explicit sysfs write to `v100_hbm_ndiv` / `v100_hbm_ndiv_map`.
@@ -1652,6 +1657,13 @@ impl HbmDeferredStep {
                 }
             }
             return None;
+        }
+        if self.pending_backoff
+            && self.pending_user_ndiv.is_none()
+            && next_lower_hbm_ndiv(session.backoff.active_ndiv).is_none()
+        {
+            self.pending_backoff = false;
+            self.pending_backoff_reasons = 0;
         }
         if !engines_idle {
             return None;

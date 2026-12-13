@@ -893,6 +893,9 @@ pub struct LiveEngine {
     /// hardware topology switch committed. Retried without repeating the hardware switch once
     /// each bit clears from `scrub_ce.pending_sched_restore_mask`.
     pub ce_topo_async_sched_restore_mask: u32,
+    /// Bitmask of async CE runlists (bits 6..=12) disabled by the latest committed CE
+    /// topology so HBM pause release never re-enables an unexposed CE runlist.
+    pub ce_topo_unexposed_async_mask: u32,
     /// Bitmask of preempted client/UVM/GR runlists whose post-switch resubmission was deferred
     /// alongside a channel RC scheduler hold; promoted to `ce_topo_resubmit_mask` once their
     /// deferred scheduler restoration is confirmed.
@@ -1122,6 +1125,7 @@ impl LiveEngine {
             ce_topo_resubmit_mask: 0,
             ce_topo_gr0_sched_restore: None,
             ce_topo_async_sched_restore_mask: 0,
+            ce_topo_unexposed_async_mask: 0,
             ce_topo_deferred_resubmit_mask: 0,
             ce_topo_restart_scrub: false,
             bar1_ext_pdb: 0,
@@ -5306,6 +5310,7 @@ impl LiveEngine {
         self.ce_topo_resubmit_mask = 0;
         self.ce_topo_gr0_sched_restore = None;
         self.ce_topo_async_sched_restore_mask = 0;
+        self.ce_topo_unexposed_async_mask = 0;
         self.ce_topo_deferred_resubmit_mask = 0;
         self.ce_topo_restart_scrub = false;
         // VRAM window is reset below; previously allocated scrubber backing and pending
@@ -11017,7 +11022,9 @@ impl LiveEnginePool {
         let Some(eng) = self.engines.iter().find(|e| e.active && e.gpu_id == gpu_id) else {
             return 0;
         };
-        let mut mask = eng.scrub_ce.pending_sched_restore_mask | eng.ce_topo_async_sched_restore_mask;
+        let mut mask = eng.scrub_ce.pending_sched_restore_mask
+            | eng.ce_topo_async_sched_restore_mask
+            | eng.ce_topo_unexposed_async_mask;
         if eng.ce_topo_hw_dirty {
             // Async CE runlists 6..=12 (`GV100_ASYNC_CE_RUNLIST_MASK`).
             mask |= 0x1fc0;
@@ -11329,6 +11336,8 @@ impl LiveEnginePool {
                                         };
                                         let deferred_mask = deferred_async | deferred_gr0;
                                         eng.ce_topo_async_sched_restore_mask = deferred_async;
+                                        eng.ce_topo_unexposed_async_mask =
+                                            GV100_ASYNC_CE_RUNLIST_MASK & !exposed_async;
                                         if (rc_held & 1) == 0 {
                                             eng.ce_topo_gr0_sched_restore = None;
                                         }
@@ -11482,7 +11491,13 @@ impl LiveEnginePool {
                     eng.ce_topo_resubmit_mask = remaining;
                 }
                 if !eng.ce_topo_hw_dirty && eng.ce_topo_restart_scrub {
-                    if !eng.scrub_ce.retire_pending || eng.stop_scrub_ce(runlists) {
+                    let scrub_bit = 1u32 << SCRUB_RUNLIST;
+                    let scrub_held = ((eng.scrub_ce.pending_sched_restore_mask
+                        | eng.hbm_sched_held())
+                        & scrub_bit)
+                        != 0;
+                    if !scrub_held && (!eng.scrub_ce.retire_pending || eng.stop_scrub_ce(runlists))
+                    {
                         eng.init_scrub_ce(runlists);
                         if eng.scrub_ce.active {
                             eng.ce_topo_restart_scrub = false;

@@ -619,7 +619,10 @@ fn set_gv100_hbm_ndiv_guarded<R: RegisterIo>(
                 |io| pre_write_ok(io, HbmWritePhase::Rollback),
                 &mut delay_us,
             ) {
-                Ok(_) => Some((HbmUnlockStatus::FailedRolledBack, None, None)),
+                // Return `Some(from)` alongside `FailedRolledBack` so `step_to_guarded` can
+                // queue the exact pre-step coefficient (not `self.baseline`) if the follow-up
+                // session survey fails and transitions to `ClockUnknown`.
+                Ok(_) => Some((HbmUnlockStatus::FailedRolledBack, None, Some(from))),
                 Err(_) => Some((HbmUnlockStatus::FailedUnverified { from }, None, Some(from))),
             }
         }
@@ -1048,6 +1051,33 @@ impl HbmSession {
             && (!inherited_clock_unknown || self.current_khz != 0)
     }
 
+    /// Re-surveys the HBM2 PLL when a fresh runtime inherited `ClockUnknown` from a prior
+    /// runtime teardown and its startup survey failed (`SurveyFailed`, `current_khz == 0`).
+    /// Performs read-only survey checks; once the transient fault clears, populates
+    /// `baseline`/`current_khz` while keeping writes inhibited (`RolledBack`) so the caller
+    /// can release any retained PFIFO pause.
+    pub fn resurvey_inherited_unknown(&mut self, io: &mut impl RegisterIo) -> bool {
+        if self.state != HbmSessionState::SurveyFailed || self.current_khz != 0 {
+            return false;
+        }
+        match survey_gv100_hbm_checked_with_mask(io) {
+            Ok((cur, enabled_mask)) => {
+                self.state = HbmSessionState::RolledBack;
+                self.baseline = Some(cur);
+                self.current_khz = cur.khz();
+                self.backoff.active_ndiv = cur.ndiv();
+                self.backoff.ceiling_ndiv = cur.ndiv();
+                self.survey_fault = None;
+                self.enabled_fbpa_mask = Some(enabled_mask);
+                true
+            }
+            Err(fault) => {
+                self.survey_fault = Some(fault);
+                false
+            }
+        }
+    }
+
     /// Classifies `status` — as just returned by [`HbmSession::begin`], [`HbmSession::step_to`]
     /// or one of the `on_*` steps of this session — for the kernel log. `Disabled` is
     /// reserved for a start or step whose effective target was zero: a refused baseline
@@ -1114,7 +1144,7 @@ impl HbmSession {
                 None
             }
         });
-        let (st, fault, mut deferred_rollback) = set_gv100_hbm_ndiv_guarded(
+        let (st, fault, deferred_rollback) = set_gv100_hbm_ndiv_guarded(
             io,
             target_ndiv,
             downward_fallback,
@@ -1149,9 +1179,6 @@ impl HbmSession {
                         self.current_khz = 0;
                         if fault.is_none() {
                             self.survey_fault = Some(lost);
-                            if deferred_rollback.is_none() {
-                                deferred_rollback = self.baseline;
-                            }
                         }
                     }
                 }
@@ -1165,7 +1192,12 @@ impl HbmSession {
             }
             HbmUnlockStatus::Skipped => {}
         }
-        Some((st, deferred_rollback))
+        let queued_rollback = if self.state == HbmSessionState::ClockUnknown {
+            deferred_rollback
+        } else {
+            None
+        };
+        Some((st, queued_rollback))
     }
 
     /// Retries a deferred rollback to `from` on a later strictly quiescent tick after an
@@ -1457,7 +1489,6 @@ impl HbmDeferredStep {
             // rearm a fresh bounded rollback recovery pass so the held scheduler can be
             // recovered once the transient fault clears.
             if session.state == HbmSessionState::ClockUnknown
-                && self.pending_rollback.is_none()
                 && let Some(base) = session.baseline
             {
                 let effective = effective_user_target_ndiv(requested_ndiv, session);

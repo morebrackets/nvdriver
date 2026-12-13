@@ -3569,6 +3569,11 @@ fn run_runtime_engines(
                                         );
                                     let inherited_clock_unknown =
                                         crate::rmapi_node::hbm_clock_unknown(this_gpu_id);
+                                    if inherited_clock_unknown
+                                        && !hbm_session.is_clock_verified(true)
+                                    {
+                                        let _ = hbm_session.resurvey_inherited_unknown(regs);
+                                    }
                                     let clock_verified =
                                         hbm_session.is_clock_verified(inherited_clock_unknown);
                                     crate::rmapi_node::set_hbm_clock_unknown(

@@ -648,11 +648,17 @@ pub(crate) unsafe fn pcie_p2p_allowed(_gpu_a: u32, _gpu_b: u32) -> bool {
 /// Returns `true` when P2P transport is permitted between `gpu_a` and `gpu_b` — either via
 /// reciprocal active NVLink 2.0 links or via allowed raw-BAR PCIe P2P.
 #[cfg(not(nv_rs_edu_guest))]
-unsafe fn p2p_transport_allowed(gpu_a: u32, gpu_b: u32) -> bool {
+pub(crate) unsafe fn p2p_transport_allowed(gpu_a: u32, gpu_b: u32) -> bool {
     unsafe {
         (nvlink_link_count(gpu_a, gpu_b) > 0 && nvlink_link_count(gpu_b, gpu_a) > 0)
             || pcie_p2p_allowed(gpu_a, gpu_b)
     }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[allow(dead_code)]
+pub(crate) unsafe fn p2p_transport_allowed(_gpu_a: u32, _gpu_b: u32) -> bool {
+    false
 }
 
 /// Ensures the GV100 hardware PCIe P2P Mailbox is programmed between `local_gpu` and

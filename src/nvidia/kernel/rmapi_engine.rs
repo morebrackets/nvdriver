@@ -12237,6 +12237,9 @@ impl Engine for LiveEnginePool {
         bar0_b: u64,
         bar1_b: u64,
     ) -> Option<(u8, u8)> {
+        if !unsafe { crate::rmapi_node::p2p_transport_allowed(gpu_a, gpu_b) } {
+            return None;
+        }
         self.setup_p2p_mailbox(gpu_a, bar0_a, bar1_a, gpu_b, bar0_b, bar1_b)
     }
 

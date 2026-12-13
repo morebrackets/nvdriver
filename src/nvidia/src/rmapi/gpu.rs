@@ -7980,6 +7980,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             return status::INVALID_ARGUMENT;
         }
         let (gpu_a, gpu_b) = (entry_a.gpu_id, entry_b.gpu_id);
+        if gpu_a != gpu_b
+            && !crate::rmapi::client::SystemView::has_reciprocal_nvlink(&*self.gpus, gpu_a, gpu_b)
+            && !self.gpus.pcie_p2p_allowed_pair(gpu_a, gpu_b)
+        {
+            return status::NOT_SUPPORTED;
+        }
         let dup = self.classes.p2p_links.iter().flatten().any(|link| {
             link.client == object.client
                 && ((link.gpu_a == gpu_a && link.gpu_b == gpu_b)

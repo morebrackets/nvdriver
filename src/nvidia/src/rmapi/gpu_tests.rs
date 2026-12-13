@@ -2039,6 +2039,26 @@ fn nv50_p2p_alloc_and_free_matches_nv049876rm() {
         alloc(&mut node, client, client, 0x5002, CLASS_P2P, &mut rev).0,
         0
     );
+
+    // When either GPU sits behind a translating IOMMU (or force_p2p == 0) with no
+    // reciprocal NVLink, NV50_P2P allocation fails with NOT_SUPPORTED instead of
+    // programming raw-BAR PCIe mailbox addresses.
+    assert_eq!(free(&mut node, client, client, 0x5002), 0);
+    let gpu1_id = crate::inventory::CardInventory::card(&node.gpus, 1)
+        .unwrap()
+        .info
+        .gpu_id;
+    node.gpus.set_translating_iommu(gpu1_id, true);
+    assert_eq!(
+        alloc(&mut node, client, client, 0x5003, CLASS_P2P, &mut rev).0,
+        status::NOT_SUPPORTED.0
+    );
+    node.gpus.set_translating_iommu(gpu1_id, false);
+    node.gpus.force_p2p = 0;
+    assert_eq!(
+        alloc(&mut node, client, client, 0x5004, CLASS_P2P, &mut rev).0,
+        status::NOT_SUPPORTED.0
+    );
 }
 
 #[test]

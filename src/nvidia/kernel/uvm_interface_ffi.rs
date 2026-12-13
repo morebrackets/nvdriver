@@ -3939,7 +3939,13 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_p2p_caps(
         let (peer_a, peer_b, nvlink_links, pcie_ok) =
             match (iface.device_hw_ids(dev_a), iface.device_hw_ids(dev_b)) {
                 (Some((g_a, _)), Some((g_b, _))) if g_a != 0 && g_b != 0 && g_a != g_b => {
-                    let nvl = crate::rmapi_node::nvlink_link_count(g_a, g_b);
+                    let nvl_ab = crate::rmapi_node::nvlink_link_count(g_a, g_b);
+                    let nvl_ba = crate::rmapi_node::nvlink_link_count(g_b, g_a);
+                    let nvl = if nvl_ab > 0 && nvl_ba > 0 {
+                        nvl_ab.min(nvl_ba)
+                    } else {
+                        0
+                    };
                     let ok = crate::rmapi_node::pcie_p2p_allowed(g_a, g_b);
                     match crate::rmapi_node::p2p_peer_ids(g_a, g_b) {
                         Some((pa, pb)) => (u32::from(pa), u32::from(pb), nvl, ok),

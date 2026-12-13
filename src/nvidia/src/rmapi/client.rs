@@ -767,6 +767,12 @@ pub trait SystemView {
     fn pcie_p2p_allowed(&self, _gpu_a: u32, _gpu_b: u32) -> bool {
         (self.force_p2p() & FORCE_P2P_DEFAULT) != 0
     }
+    /// Whether `gpu_a` and `gpu_b` have active NVLink links in both directions.
+    fn has_reciprocal_nvlink(&self, gpu_a: u32, gpu_b: u32) -> bool {
+        gpu_a != gpu_b
+            && self.nvlink_link_mask(gpu_a, gpu_b) != 0
+            && self.nvlink_link_mask(gpu_b, gpu_a) != 0
+    }
     /// 6-bit mask of active NVLink links from `local_gpu` to `remote_gpu` (0 if PCIe-only).
     fn nvlink_link_mask(&self, _local_gpu: u32, _remote_gpu: u32) -> u8 {
         0
@@ -1017,7 +1023,7 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
             for b in 0..raw_count {
                 let id_b = get(params, 4 * b);
                 if id_a != id_b {
-                    let nvl = system.nvlink_link_mask(id_a, id_b) != 0;
+                    let nvl = system.has_reciprocal_nvlink(id_a, id_b);
                     if !nvl {
                         all_nvlink = false;
                         if !system.pcie_p2p_allowed(id_a, id_b) {
@@ -1074,7 +1080,7 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
                 for b in 0..raw_count {
                     let id_b = get(params, 4 * b);
                     if id_a != id_b
-                        && (system.nvlink_link_mask(id_a, id_b) != 0
+                        && (system.has_reciprocal_nvlink(id_a, id_b)
                             || system.pcie_p2p_allowed(id_a, id_b))
                     {
                         put(params, 0x9c + 4 * (a * MAX_GPUS + b), 0);
@@ -1319,7 +1325,11 @@ pub fn p2p_caps_matrix(system: &dyn SystemView, params: &mut [u8]) -> NvStatus {
             if id_a == id_b {
                 put(params, 72 + 4 * idx, 0x67);
             } else {
-                let nvl_mask = system.nvlink_link_mask(id_a, id_b);
+                let nvl_mask = if system.has_reciprocal_nvlink(id_a, id_b) {
+                    system.nvlink_link_mask(id_a, id_b)
+                } else {
+                    0
+                };
                 if nvl_mask != 0 {
                     // Active GV100 NVLink 2.0 peer: READ | WRITE | NVLINK | ATOMICS (0x1b).
                     // Dual-V100 NV6 (6 links to 1 peer, #165): LCE 4 has 5 PCEs (`0x10`).

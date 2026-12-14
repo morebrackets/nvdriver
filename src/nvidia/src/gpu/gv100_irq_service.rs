@@ -294,8 +294,13 @@ fn clear_pgraph_exceptions_impl(
         out.current_ctx = if !strict_capture {
             io.read32(FECS_CURRENT_CTX).unwrap_or(0)
         } else {
-            io.read32(FECS_CURRENT_CTX)
-                .map_err(PgraphClearPhaseError::CaptureFailed)?
+            let v = io
+                .read32(FECS_CURRENT_CTX)
+                .map_err(PgraphClearPhaseError::CaptureFailed)?;
+            if v == u32::MAX {
+                return Err(PgraphClearPhaseError::CaptureFailed(NvStatus(0x0000_0065)));
+            }
+            v
         };
     }
     let eff = if force_all { u32::MAX } else { ex };
@@ -1608,5 +1613,21 @@ mod tests {
             Err(PgraphClearPhaseError::CaptureFailed(NvStatus(0x28)))
         );
         assert_eq!(gpu2.writes, 0);
+
+        // 4. All-ones FECS_CURRENT_CTX (PRI error word) -> CaptureFailed and zero destructive writes.
+        let mut gpu3 = PhaseGpu {
+            base: FakeGpu::new(),
+            fail_read_reg: None,
+            fail_write_reg: None,
+            writes: 0,
+        };
+        gpu3.base.set(PGRAPH_EXCEPTION, PGRAPH_EX_FE);
+        gpu3.base.set(FECS_CURRENT_CTX, u32::MAX);
+        let mut s3 = PgraphExceptionSummary::default();
+        assert_eq!(
+            clear_pgraph_exceptions_capturing(&mut gpu3, true, &mut s3),
+            Err(PgraphClearPhaseError::CaptureFailed(NvStatus(0x0000_0065)))
+        );
+        assert_eq!(gpu3.writes, 0);
     }
 }

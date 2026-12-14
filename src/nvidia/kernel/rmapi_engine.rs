@@ -372,7 +372,6 @@ struct LiveIrqContext {
     active_mask: AtomicU32,
     stuck_mask: AtomicU32,
     total_serviced: AtomicU32,
-    rearm_after_gr_reset: AtomicBool,
 }
 
 impl LiveIrqContext {
@@ -385,7 +384,6 @@ impl LiveIrqContext {
             active_mask: AtomicU32::new(PMC_BIT_PGRAPH),
             stuck_mask: AtomicU32::new(0),
             total_serviced: AtomicU32::new(0),
-            rearm_after_gr_reset: AtomicBool::new(false),
         }
     }
 
@@ -495,12 +493,13 @@ impl LiveIrqContext {
                 }
             }
             // If `live_irq_mask` raced concurrently with `thread_service_into_with_sink`
-            // during `nv_rs_irq_quiesce`, re-mask PMC before returning so `synchronize_irq`
-            // guarantees hardware stays masked even if we wrote `PMC_INTR_EN_SET_0` after
-            // `live_irq_mask` wrote `PMC_INTR_EN_CLEAR_0`.
+            // during `nv_rs_irq_quiesce`, re-mask only the stall bank (`PMC_INTR_EN_CLEAR_0`)
+            // before returning so `synchronize_irq` guarantees stall interrupts stay masked
+            // without disabling healthy non-stall completion interrupts on PGRAPH quarantine
+            // (the chained mask callback handles non-stall quiesce independently).
             if !self.armed.load(Ordering::SeqCst) {
                 let mut top_io = IrqTopIo(pci);
-                let _ = StormGuardedServicer::mask_all(&mut top_io);
+                let _ = StormGuardedServicer::mask_stall(&mut top_io, base_servicer.active_mask);
             }
             return (gpu_id, runtime_gen);
         }
@@ -543,10 +542,15 @@ impl RegisterIo for IrqCheckedIo {
 
 /// Per-GPU active Linux IRQ handle table protected independently of `&mut LiveEngine`,
 /// allowing RC recovery to call `nv_rs_irq_quiesce` / `nv_rs_irq_arm` without holding a
-/// concurrent `&mut LiveEngine` borrow.
+/// concurrent `&mut LiveEngine` borrow, and tracking deferred GR0-reset rearm for both
+/// live-PGRAPH and polling-only cold non-stall IRQs.
 static LIVE_IRQ_GPU: [AtomicU32; MAX_LIVE_GPUS] = [const { AtomicU32::new(0) }; MAX_LIVE_GPUS];
+static LIVE_IRQ_PCI: [AtomicPtr<c_void>; MAX_LIVE_GPUS] =
+    [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_LIVE_GPUS];
 static LIVE_IRQ_HANDLE: [AtomicPtr<c_void>; MAX_LIVE_GPUS] =
     [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_LIVE_GPUS];
+static LIVE_IRQ_REARM_AFTER_GR_RESET: [AtomicBool; MAX_LIVE_GPUS] =
+    [const { AtomicBool::new(false) }; MAX_LIVE_GPUS];
 
 pub(crate) fn is_gr_reset_in_flight(pci: *mut c_void) -> bool {
     if pci.is_null() {
@@ -560,10 +564,11 @@ pub(crate) fn mark_irq_rearm_after_gr_reset(gpu_id: u32) {
     if gpu_id == 0 {
         return;
     }
-    for ctx in &LIVE_IRQ_CONTEXTS {
-        if ctx.gpu_id.load(Ordering::Acquire) == gpu_id && !ctx.pci.load(Ordering::Acquire).is_null()
+    for i in 0..MAX_LIVE_GPUS {
+        if LIVE_IRQ_GPU[i].load(Ordering::Acquire) == gpu_id
+            && !LIVE_IRQ_HANDLE[i].load(Ordering::Acquire).is_null()
         {
-            ctx.rearm_after_gr_reset.store(true, Ordering::SeqCst);
+            LIVE_IRQ_REARM_AFTER_GR_RESET[i].store(true, Ordering::SeqCst);
             return;
         }
     }
@@ -574,10 +579,9 @@ pub(crate) fn take_irq_rearm_after_gr_reset(gpu_id: u32) -> bool {
     if gpu_id == 0 {
         return false;
     }
-    for ctx in &LIVE_IRQ_CONTEXTS {
-        if ctx.gpu_id.load(Ordering::Acquire) == gpu_id && !ctx.pci.load(Ordering::Acquire).is_null()
-        {
-            return ctx.rearm_after_gr_reset.swap(false, Ordering::AcqRel);
+    for i in 0..MAX_LIVE_GPUS {
+        if LIVE_IRQ_GPU[i].load(Ordering::Acquire) == gpu_id {
+            return LIVE_IRQ_REARM_AFTER_GR_RESET[i].swap(false, Ordering::AcqRel);
         }
     }
     false
@@ -593,11 +597,11 @@ pub(crate) fn notify_gr_reset_complete(pci: *mut c_void) {
         return;
     }
     fence(Ordering::SeqCst);
-    for ctx in &LIVE_IRQ_CONTEXTS {
-        if ctx.pci.load(Ordering::Acquire) == pci
-            && ctx.rearm_after_gr_reset.load(Ordering::Acquire)
+    for i in 0..MAX_LIVE_GPUS {
+        if LIVE_IRQ_PCI[i].load(Ordering::Acquire) == pci
+            && LIVE_IRQ_REARM_AFTER_GR_RESET[i].load(Ordering::Acquire)
         {
-            let gpu_id = ctx.gpu_id.load(Ordering::Acquire);
+            let gpu_id = LIVE_IRQ_GPU[i].load(Ordering::Acquire);
             if gpu_id != 0 {
                 unsafe { nv_rs_rmapi_pgraph_rc_request_poll(gpu_id) };
             }
@@ -606,15 +610,20 @@ pub(crate) fn notify_gr_reset_complete(pci: *mut c_void) {
     }
 }
 
-fn register_live_irq_handle(gpu_id: u32, handle: *mut c_void) {
+fn register_live_irq_handle(gpu_id: u32, pci: *mut c_void, handle: *mut c_void) {
     if gpu_id == 0 {
         return;
     }
     for i in 0..MAX_LIVE_GPUS {
         if LIVE_IRQ_GPU[i].load(Ordering::Acquire) == gpu_id {
-            LIVE_IRQ_HANDLE[i].store(handle, Ordering::Release);
+            LIVE_IRQ_REARM_AFTER_GR_RESET[i].store(false, Ordering::Release);
             if handle.is_null() {
+                LIVE_IRQ_PCI[i].store(core::ptr::null_mut(), Ordering::Release);
+                LIVE_IRQ_HANDLE[i].store(core::ptr::null_mut(), Ordering::Release);
                 LIVE_IRQ_GPU[i].store(0, Ordering::Release);
+            } else {
+                LIVE_IRQ_HANDLE[i].store(handle, Ordering::Release);
+                LIVE_IRQ_PCI[i].store(pci, Ordering::Release);
             }
             return;
         }
@@ -627,7 +636,9 @@ fn register_live_irq_handle(gpu_id: u32, handle: *mut c_void) {
             .compare_exchange(0, gpu_id, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
+            LIVE_IRQ_REARM_AFTER_GR_RESET[i].store(false, Ordering::Release);
             LIVE_IRQ_HANDLE[i].store(handle, Ordering::Release);
+            LIVE_IRQ_PCI[i].store(pci, Ordering::Release);
             return;
         }
     }
@@ -1940,7 +1951,7 @@ impl LiveEngine {
                 && unsafe { crate::ga10x_events::gv100_alone(raw, self.pci, self.gpu_id) } == 0
             {
                 self.irq_handle = raw;
-                register_live_irq_handle(self.gpu_id, raw);
+                register_live_irq_handle(self.gpu_id, self.pci, raw);
             }
             return;
         }
@@ -2003,7 +2014,7 @@ impl LiveEngine {
                     self.bound_irq_handle = raw;
                     self.bound_irq_gen = r#gen;
                     self.irq_handle = raw;
-                    register_live_irq_handle(self.gpu_id, raw);
+                    register_live_irq_handle(self.gpu_id, self.pci, raw);
                     let arm_err = unsafe { nv_rs_irq_arm(raw) };
                     if arm_err != 0 {
                         unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, arm_err as u32) };
@@ -2029,10 +2040,7 @@ impl LiveEngine {
     /// Disarms all PMC interrupts and quiesces the bound Linux IRQ handle before teardown.
     #[inline(never)]
     pub fn disarm_pgraph_irq(&mut self) {
-        register_live_irq_handle(self.gpu_id, core::ptr::null_mut());
-        if let Some(irq_ctx) = self.live_irq_ctx() {
-            irq_ctx.rearm_after_gr_reset.store(false, Ordering::Release);
-        }
+        register_live_irq_handle(self.gpu_id, core::ptr::null_mut(), core::ptr::null_mut());
         if !self.irq_handle.is_null() {
             let handle = self.irq_handle;
             self.irq_handle = core::ptr::null_mut();

@@ -4234,11 +4234,14 @@ unsafe fn rc_recover_fault_inner(
                         .classes
                         .channels
                         .can_reset_shared_gr0_for_instance(gpu_id, inst_ptr);
-                    // First clear PGRAPH SM HWW exceptions so FECS can preempt the faulting TSG cleanly,
-                    // forwarding any distinct context's pending fatal fault into `follow_up_faults`
-                    // (skip PGRAPH access while the runtime kthread owns an in-flight GR0 reset).
+                    // First clear only currently asserted PGRAPH SM HWW exceptions (`force_all = false`)
+                    // so FECS can preempt the faulting TSG cleanly without erasing unrelated concurrent
+                    // contexts' ESRs via unconditional broadcast clears, forwarding any distinct
+                    // context's pending fatal fault into `follow_up_faults` (skip PGRAPH access while
+                    // the runtime kthread owns an in-flight GR0 reset).
                     if !pre_reset_in_flight {
                         let _ = eng.rc_clear_pgraph_exceptions_into(
+                            false,
                             inst_ptr,
                             Some(&mut follow_up_faults),
                         );
@@ -4300,7 +4303,7 @@ unsafe fn rc_recover_fault_inner(
                 // servicer refresh + IRQ rearm until `nv_rs_runtime_gr_reset_complete` wakes
                 // the deferred PGRAPH worker. Re-check after setting the flag so a reset that
                 // completed right before the store still schedules the wakeup.
-                crate::rmapi_engine::mark_irq_rearm_after_gr_reset(gpu_id);
+                crate::rmapi_engine::mark_irq_rearm_after_gr_reset(gpu_id, pci_for_note);
                 if !crate::rmapi_engine::is_gr_reset_in_flight(pci_for_note) {
                     crate::rmapi_engine::notify_gr_reset_complete(pci_for_note);
                 }
@@ -4448,6 +4451,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
                 .map_or(core::ptr::null_mut(), |e| e.pci)
         };
         if !pci_precheck.is_null() && crate::rmapi_engine::is_gr_reset_in_flight(pci_precheck) {
+            // Do not silently drop `0x2080_1702` / deferred poll requests while the runtime
+            // kthread owns GR0: record a deferred poll and replay as soon as GR0 reset ends.
+            crate::rmapi_engine::mark_poll_after_gr_reset(gpu_id, pci_precheck);
+            if !crate::rmapi_engine::is_gr_reset_in_flight(pci_precheck) {
+                crate::rmapi_engine::notify_gr_reset_complete(pci_precheck);
+            }
             return;
         }
         let irq_handle = crate::rmapi_engine::lookup_live_irq_handle(gpu_id);

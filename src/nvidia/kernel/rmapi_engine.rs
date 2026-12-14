@@ -542,15 +542,23 @@ impl RegisterIo for IrqCheckedIo {
 
 /// Per-GPU active Linux IRQ handle table protected independently of `&mut LiveEngine`,
 /// allowing RC recovery to call `nv_rs_irq_quiesce` / `nv_rs_irq_arm` without holding a
-/// concurrent `&mut LiveEngine` borrow, and tracking deferred GR0-reset rearm for both
-/// live-PGRAPH and polling-only cold non-stall IRQs.
+/// concurrent `&mut LiveEngine` borrow.
 static LIVE_IRQ_GPU: [AtomicU32; MAX_LIVE_GPUS] = [const { AtomicU32::new(0) }; MAX_LIVE_GPUS];
-static LIVE_IRQ_PCI: [AtomicPtr<c_void>; MAX_LIVE_GPUS] =
-    [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_LIVE_GPUS];
 static LIVE_IRQ_HANDLE: [AtomicPtr<c_void>; MAX_LIVE_GPUS] =
     [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_LIVE_GPUS];
-static LIVE_IRQ_REARM_AFTER_GR_RESET: [AtomicBool; MAX_LIVE_GPUS] =
-    [const { AtomicBool::new(false) }; MAX_LIVE_GPUS];
+
+/// Deferred post-GR0-reset work tracked by `(gpu_id, pci)` independently of whether a
+/// live or cold IRQ handle is registered, so both deferred IRQ refresh/rearm AND
+/// `0x2080_1702` polling requests replay once `nv_rs_runtime_gr_reset_complete` finishes.
+#[cfg(not(nv_rs_edu_guest))]
+const GR_RESET_DEFER_POLL: u32 = 1 << 0;
+#[cfg(not(nv_rs_edu_guest))]
+const GR_RESET_DEFER_IRQ_REARM: u32 = 1 << 1;
+static GR_RESET_DEFER_GPU: [AtomicU32; MAX_LIVE_GPUS] = [const { AtomicU32::new(0) }; MAX_LIVE_GPUS];
+static GR_RESET_DEFER_PCI: [AtomicPtr<c_void>; MAX_LIVE_GPUS] =
+    [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_LIVE_GPUS];
+static GR_RESET_DEFER_FLAGS: [AtomicU32; MAX_LIVE_GPUS] =
+    [const { AtomicU32::new(0) }; MAX_LIVE_GPUS];
 
 pub(crate) fn is_gr_reset_in_flight(pci: *mut c_void) -> bool {
     if pci.is_null() {
@@ -560,18 +568,37 @@ pub(crate) fn is_gr_reset_in_flight(pci: *mut c_void) -> bool {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) fn mark_irq_rearm_after_gr_reset(gpu_id: u32) {
-    if gpu_id == 0 {
+fn mark_gr_reset_deferred(gpu_id: u32, pci: *mut c_void, bits: u32) {
+    if gpu_id == 0 || pci.is_null() || bits == 0 {
         return;
     }
     for i in 0..MAX_LIVE_GPUS {
-        if LIVE_IRQ_GPU[i].load(Ordering::Acquire) == gpu_id
-            && !LIVE_IRQ_HANDLE[i].load(Ordering::Acquire).is_null()
-        {
-            LIVE_IRQ_REARM_AFTER_GR_RESET[i].store(true, Ordering::SeqCst);
+        if GR_RESET_DEFER_GPU[i].load(Ordering::Acquire) == gpu_id {
+            GR_RESET_DEFER_PCI[i].store(pci, Ordering::Release);
+            GR_RESET_DEFER_FLAGS[i].fetch_or(bits, Ordering::SeqCst);
             return;
         }
     }
+    for i in 0..MAX_LIVE_GPUS {
+        if GR_RESET_DEFER_GPU[i]
+            .compare_exchange(0, gpu_id, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            GR_RESET_DEFER_PCI[i].store(pci, Ordering::Release);
+            GR_RESET_DEFER_FLAGS[i].fetch_or(bits, Ordering::SeqCst);
+            return;
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn mark_irq_rearm_after_gr_reset(gpu_id: u32, pci: *mut c_void) {
+    mark_gr_reset_deferred(gpu_id, pci, GR_RESET_DEFER_POLL | GR_RESET_DEFER_IRQ_REARM);
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn mark_poll_after_gr_reset(gpu_id: u32, pci: *mut c_void) {
+    mark_gr_reset_deferred(gpu_id, pci, GR_RESET_DEFER_POLL);
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -580,17 +607,31 @@ pub(crate) fn take_irq_rearm_after_gr_reset(gpu_id: u32) -> bool {
         return false;
     }
     for i in 0..MAX_LIVE_GPUS {
-        if LIVE_IRQ_GPU[i].load(Ordering::Acquire) == gpu_id {
-            return LIVE_IRQ_REARM_AFTER_GR_RESET[i].swap(false, Ordering::AcqRel);
+        if GR_RESET_DEFER_GPU[i].load(Ordering::Acquire) == gpu_id {
+            let prev = GR_RESET_DEFER_FLAGS[i].swap(0, Ordering::AcqRel);
+            return (prev & GR_RESET_DEFER_IRQ_REARM) != 0;
         }
     }
     false
 }
 
-/// Called after `nv_rs_runtime_gr_reset_complete(pci, rc)` (and after storing
-/// `rearm_after_gr_reset` if the reset had already completed) to wake the deferred
-/// PGRAPH worker so it refreshes the PGRAPH IRQ servicer and rearms the quiesced
-/// Linux IRQ handle without touching any sleeping lock on the runtime kthread.
+fn clear_gr_reset_deferred(gpu_id: u32) {
+    if gpu_id == 0 {
+        return;
+    }
+    for i in 0..MAX_LIVE_GPUS {
+        if GR_RESET_DEFER_GPU[i].load(Ordering::Acquire) == gpu_id {
+            GR_RESET_DEFER_FLAGS[i].store(0, Ordering::Release);
+            GR_RESET_DEFER_PCI[i].store(core::ptr::null_mut(), Ordering::Release);
+            GR_RESET_DEFER_GPU[i].store(0, Ordering::Release);
+            return;
+        }
+    }
+}
+
+/// Called after `nv_rs_runtime_gr_reset_complete(pci, rc)` (and after recording a
+/// deferred poll/rearm if the reset had already completed) to wake the deferred
+/// PGRAPH worker without touching any sleeping lock on the runtime kthread.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn notify_gr_reset_complete(pci: *mut c_void) {
     if pci.is_null() {
@@ -598,10 +639,10 @@ pub(crate) fn notify_gr_reset_complete(pci: *mut c_void) {
     }
     fence(Ordering::SeqCst);
     for i in 0..MAX_LIVE_GPUS {
-        if LIVE_IRQ_PCI[i].load(Ordering::Acquire) == pci
-            && LIVE_IRQ_REARM_AFTER_GR_RESET[i].load(Ordering::Acquire)
+        if GR_RESET_DEFER_PCI[i].load(Ordering::Acquire) == pci
+            && GR_RESET_DEFER_FLAGS[i].load(Ordering::Acquire) != 0
         {
-            let gpu_id = LIVE_IRQ_GPU[i].load(Ordering::Acquire);
+            let gpu_id = GR_RESET_DEFER_GPU[i].load(Ordering::Acquire);
             if gpu_id != 0 {
                 unsafe { nv_rs_rmapi_pgraph_rc_request_poll(gpu_id) };
             }
@@ -610,20 +651,15 @@ pub(crate) fn notify_gr_reset_complete(pci: *mut c_void) {
     }
 }
 
-fn register_live_irq_handle(gpu_id: u32, pci: *mut c_void, handle: *mut c_void) {
+fn register_live_irq_handle(gpu_id: u32, handle: *mut c_void) {
     if gpu_id == 0 {
         return;
     }
     for i in 0..MAX_LIVE_GPUS {
         if LIVE_IRQ_GPU[i].load(Ordering::Acquire) == gpu_id {
-            LIVE_IRQ_REARM_AFTER_GR_RESET[i].store(false, Ordering::Release);
+            LIVE_IRQ_HANDLE[i].store(handle, Ordering::Release);
             if handle.is_null() {
-                LIVE_IRQ_PCI[i].store(core::ptr::null_mut(), Ordering::Release);
-                LIVE_IRQ_HANDLE[i].store(core::ptr::null_mut(), Ordering::Release);
                 LIVE_IRQ_GPU[i].store(0, Ordering::Release);
-            } else {
-                LIVE_IRQ_HANDLE[i].store(handle, Ordering::Release);
-                LIVE_IRQ_PCI[i].store(pci, Ordering::Release);
             }
             return;
         }
@@ -636,9 +672,7 @@ fn register_live_irq_handle(gpu_id: u32, pci: *mut c_void, handle: *mut c_void) 
             .compare_exchange(0, gpu_id, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
-            LIVE_IRQ_REARM_AFTER_GR_RESET[i].store(false, Ordering::Release);
             LIVE_IRQ_HANDLE[i].store(handle, Ordering::Release);
-            LIVE_IRQ_PCI[i].store(pci, Ordering::Release);
             return;
         }
     }
@@ -1951,7 +1985,7 @@ impl LiveEngine {
                 && unsafe { crate::ga10x_events::gv100_alone(raw, self.pci, self.gpu_id) } == 0
             {
                 self.irq_handle = raw;
-                register_live_irq_handle(self.gpu_id, self.pci, raw);
+                register_live_irq_handle(self.gpu_id, raw);
             }
             return;
         }
@@ -2014,7 +2048,7 @@ impl LiveEngine {
                     self.bound_irq_handle = raw;
                     self.bound_irq_gen = r#gen;
                     self.irq_handle = raw;
-                    register_live_irq_handle(self.gpu_id, self.pci, raw);
+                    register_live_irq_handle(self.gpu_id, raw);
                     let arm_err = unsafe { nv_rs_irq_arm(raw) };
                     if arm_err != 0 {
                         unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, arm_err as u32) };
@@ -2040,7 +2074,8 @@ impl LiveEngine {
     /// Disarms all PMC interrupts and quiesces the bound Linux IRQ handle before teardown.
     #[inline(never)]
     pub fn disarm_pgraph_irq(&mut self) {
-        register_live_irq_handle(self.gpu_id, core::ptr::null_mut(), core::ptr::null_mut());
+        register_live_irq_handle(self.gpu_id, core::ptr::null_mut());
+        clear_gr_reset_deferred(self.gpu_id);
         if !self.irq_handle.is_null() {
             let handle = self.irq_handle;
             self.irq_handle = core::ptr::null_mut();
@@ -8929,9 +8964,13 @@ impl LiveEngine {
     /// When `follow_up` is provided, any fatal exception captured for a DIFFERENT faulting
     /// context (`inst_ptr != skip_inst_ptr`) is recorded into `follow_up` before clearing so
     /// recovering one channel never silently swallows another channel's pending Xid 13.
+    /// When `force_all` is `false`, clears ONLY the exception sources asserted in the
+    /// strict `PGRAPH_EXCEPTION` snapshot so concurrent contexts on shared GR0 never have
+    /// newly raised warp ESRs erased by unconditional broadcast clears.
     #[inline(never)]
     pub fn rc_clear_pgraph_exceptions_into(
         &mut self,
+        force_all: bool,
         skip_inst_ptr: u64,
         mut follow_up: Option<&mut FatalFaultBatch>,
     ) -> PgraphClearStatus {
@@ -8945,13 +8984,13 @@ impl LiveEngine {
         let mut capture_refused = false;
         if follow_up.is_none() {
             let mut summary = PgraphExceptionSummary::default();
-            ok = clear_pgraph_exceptions_into(self, true, &mut summary).is_ok();
+            ok = clear_pgraph_exceptions_into(self, force_all, &mut summary).is_ok();
         } else if follow_up.as_deref_mut().is_some_and(|b| b.can_accept()) {
-            // Forced sticky-ESR sweep with strict snapshot capture: separate capture
-            // failures (incomplete snapshot -> refuse destructive reset) from cleanup
-            // write failures (snapshot complete -> keep GR0 reset gate available).
+            // Strict-capture PGRAPH exception sweep: separate capture failures
+            // (incomplete snapshot -> refuse destructive reset) from cleanup write
+            // failures (snapshot complete -> keep GR0 reset gate available).
             let mut summary = PgraphExceptionSummary::default();
-            match clear_pgraph_exceptions_capturing(self, true, &mut summary) {
+            match clear_pgraph_exceptions_capturing(self, force_all, &mut summary) {
                 Ok(()) => {
                     if let Some(batch) = follow_up.as_deref_mut() {
                         batch.record_distinct(summary, skip_inst_ptr);
@@ -9055,7 +9094,7 @@ impl LiveEngine {
 
     #[inline(never)]
     pub fn rc_clear_pgraph_exceptions(&mut self) -> bool {
-        self.rc_clear_pgraph_exceptions_into(0, None) == PgraphClearStatus::Cleared
+        self.rc_clear_pgraph_exceptions_into(true, 0, None) == PgraphClearStatus::Cleared
     }
 
     /// Clears post-fault PFIFO/PGRAPH (and, when `cancel_mmu_faults` is true, HUB MMU)
@@ -9121,7 +9160,11 @@ impl LiveEngine {
         let pre_clear = if gr_reset_in_flight {
             PgraphClearStatus::IoError
         } else {
-            self.rc_clear_pgraph_exceptions_into(skip_inst_ptr, follow_up.as_deref_mut())
+            self.rc_clear_pgraph_exceptions_into(
+                allow_gr0_reset,
+                skip_inst_ptr,
+                follow_up.as_deref_mut(),
+            )
         };
 
         // 3. Isolate the faulted engine in PFIFO (`_nv028316rm` -> `_nv028297rm`):
@@ -9188,7 +9231,8 @@ impl LiveEngine {
                         let _ = self.rd32(clk_reg);
                     }
                 }
-                let post_clear = self.rc_clear_pgraph_exceptions_into(skip_inst_ptr, follow_up);
+                let post_clear =
+                    self.rc_clear_pgraph_exceptions_into(true, skip_inst_ptr, follow_up);
                 if post_clear != PgraphClearStatus::CaptureRefused {
                     let cur_ctx = self.rd32(0x40_9b00);
                     self.wr32(0x40_9b00, cur_ctx & 0x7fff_ffff);

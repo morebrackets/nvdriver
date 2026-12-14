@@ -1254,6 +1254,8 @@ pub(crate) fn run_runtime_hold(
                     1 => {
                         let ok = on_gr_reset(io.registers);
                         nv_rs_runtime_gr_reset_complete(pci, if ok { 0 } else { -5 });
+                        #[cfg(not(nv_rs_edu_guest))]
+                        crate::rmapi_engine::notify_gr_reset_complete(pci);
                     }
                     3 => {
                         let mut cfg = [0u32; 4];

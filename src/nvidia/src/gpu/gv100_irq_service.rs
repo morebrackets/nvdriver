@@ -215,6 +215,26 @@ fn rmw_hww_reset_bit30(io: &mut impl RegisterIo, reg: u32) -> Result<(), NvStatu
     Ok(())
 }
 
+/// Phase-distinguished error returned by [`clear_pgraph_exceptions_capturing`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PgraphClearPhaseError {
+    /// Snapshot capture was incomplete (`PGRAPH_EXCEPTION` or a required context/ESR
+    /// read failed or returned `0xffff_ffff`); no destructive ESR clear writes ran.
+    CaptureFailed(NvStatus),
+    /// Snapshot capture completed cleanly (and `out` is authoritative), but a subsequent
+    /// ESR clear/reset register operation failed.
+    CleanupFailed(NvStatus),
+}
+
+impl PgraphClearPhaseError {
+    #[inline]
+    pub const fn status(self) -> NvStatus {
+        match self {
+            Self::CaptureFailed(s) | Self::CleanupFailed(s) => s,
+        }
+    }
+}
+
 /// Variant of [`clear_pgraph_exceptions`] that writes the captured exception summary
 /// into `out` BEFORE issuing any fallible register clear writes, so callers still receive
 /// the fatal context/ESR snapshot even if a later clear write returns an I/O error.
@@ -224,26 +244,33 @@ pub fn clear_pgraph_exceptions_into(
     force_all: bool,
     out: &mut PgraphExceptionSummary,
 ) -> Result<(), NvStatus> {
-    clear_pgraph_exceptions_impl(io, force_all, !force_all, out)
+    clear_pgraph_exceptions_impl(io, force_all, !force_all, false, out)
+        .map_err(PgraphClearPhaseError::status)
 }
 
-/// Forced sticky-ESR sweep that still requires strict snapshot reads whenever a pending
-/// hardware exception is observed (`PGRAPH_EXCEPTION != 0`), refusing destructive ESR
-/// clears if `PGRAPH_EXCEPTION` or any required snapshot register fails to read.
+/// Strict-capture PGRAPH exception sweep that separates snapshot capture errors
+/// ([`PgraphClearPhaseError::CaptureFailed`]) from post-snapshot ESR cleanup errors
+/// ([`PgraphClearPhaseError::CleanupFailed`]).
+///
+/// When `force_all` is true, sticky ESRs are swept unconditionally after the snapshot
+/// reads complete cleanly; if `PGRAPH_EXCEPTION` or any required snapshot register fails
+/// to read or returns `0xffff_ffff`, returns `CaptureFailed` without zeroing any ESRs.
 #[inline(never)]
-pub fn clear_pgraph_exceptions_forced_capturing(
+pub fn clear_pgraph_exceptions_capturing(
     io: &mut impl RegisterIo,
+    force_all: bool,
     out: &mut PgraphExceptionSummary,
-) -> Result<(), NvStatus> {
-    clear_pgraph_exceptions_impl(io, true, true, out)
+) -> Result<(), PgraphClearPhaseError> {
+    clear_pgraph_exceptions_impl(io, force_all, true, true, out)
 }
 
 fn clear_pgraph_exceptions_impl(
     io: &mut impl RegisterIo,
     force_all: bool,
     strict_capture: bool,
+    reject_all_ones_summary: bool,
     out: &mut PgraphExceptionSummary,
-) -> Result<(), NvStatus> {
+) -> Result<(), PgraphClearPhaseError> {
     *out = PgraphExceptionSummary::default();
     let ex = if !strict_capture {
         // In tolerant forced cleanup (no follow-up capture), every exception source
@@ -251,12 +278,13 @@ fn clear_pgraph_exceptions_impl(
         // let a failed summary read abort the forced clears.
         io.read32(PGRAPH_EXCEPTION).unwrap_or(0)
     } else {
-        io.read32(PGRAPH_EXCEPTION)?
+        io.read32(PGRAPH_EXCEPTION)
+            .map_err(PgraphClearPhaseError::CaptureFailed)?
     };
     if strict_capture && ex == u32::MAX {
         out.exception = u32::MAX;
-        return if force_all {
-            Err(NvStatus(0x0000_0065))
+        return if reject_all_ones_summary {
+            Err(PgraphClearPhaseError::CaptureFailed(NvStatus(0x0000_0065)))
         } else {
             Ok(())
         };
@@ -266,7 +294,8 @@ fn clear_pgraph_exceptions_impl(
         out.current_ctx = if !strict_capture {
             io.read32(FECS_CURRENT_CTX).unwrap_or(0)
         } else {
-            io.read32(FECS_CURRENT_CTX)?
+            io.read32(FECS_CURRENT_CTX)
+                .map_err(PgraphClearPhaseError::CaptureFailed)?
         };
     }
     let eff = if force_all { u32::MAX } else { ex };
@@ -275,9 +304,11 @@ fn clear_pgraph_exceptions_impl(
         let gpc_mask = if !strict_capture {
             io.read32(PGRAPH_EXCEPTION1).unwrap_or(0)
         } else {
-            let v = io.read32(PGRAPH_EXCEPTION1)?;
+            let v = io
+                .read32(PGRAPH_EXCEPTION1)
+                .map_err(PgraphClearPhaseError::CaptureFailed)?;
             if v == u32::MAX {
-                return Err(NvStatus(0x0000_0065));
+                return Err(PgraphClearPhaseError::CaptureFailed(NvStatus(0x0000_0065)));
             }
             v
         };
@@ -291,9 +322,13 @@ fn clear_pgraph_exceptions_impl(
                     let tpc_ex = if !strict_capture {
                         io.read32(base + 0x508).unwrap_or(0)
                     } else {
-                        let v = io.read32(base + 0x508)?;
+                        let v = io
+                            .read32(base + 0x508)
+                            .map_err(PgraphClearPhaseError::CaptureFailed)?;
                         if v == u32::MAX {
-                            return Err(NvStatus(0x0000_0065));
+                            return Err(PgraphClearPhaseError::CaptureFailed(NvStatus(
+                                0x0000_0065,
+                            )));
                         }
                         v
                     };
@@ -301,12 +336,14 @@ fn clear_pgraph_exceptions_impl(
                         let lrf_st = if !strict_capture {
                             io.read32(base + 0x358).unwrap_or(0)
                         } else {
-                            io.read32(base + 0x358)?
+                            io.read32(base + 0x358)
+                                .map_err(PgraphClearPhaseError::CaptureFailed)?
                         };
                         let g_esr = if !strict_capture {
                             io.read32(base + 0x614).unwrap_or(0)
                         } else {
-                            io.read32(base + 0x614)?
+                            io.read32(base + 0x614)
+                                .map_err(PgraphClearPhaseError::CaptureFailed)?
                         };
                         let detail = ((gpc & 0xf) << 28)
                             | ((tpc & 0xf) << 24)
@@ -318,18 +355,26 @@ fn clear_pgraph_exceptions_impl(
                         let sm0 = if !strict_capture {
                             io.read32(base + 0x730).unwrap_or(0)
                         } else {
-                            let v = io.read32(base + 0x730)?;
+                            let v = io
+                                .read32(base + 0x730)
+                                .map_err(PgraphClearPhaseError::CaptureFailed)?;
                             if v == u32::MAX {
-                                return Err(NvStatus(0x0000_0065));
+                                return Err(PgraphClearPhaseError::CaptureFailed(NvStatus(
+                                    0x0000_0065,
+                                )));
                             }
                             v
                         };
                         let sm1 = if !strict_capture {
                             io.read32(base + 0x7b0).unwrap_or(0)
                         } else {
-                            let v = io.read32(base + 0x7b0)?;
+                            let v = io
+                                .read32(base + 0x7b0)
+                                .map_err(PgraphClearPhaseError::CaptureFailed)?;
                             if v == u32::MAX {
-                                return Err(NvStatus(0x0000_0065));
+                                return Err(PgraphClearPhaseError::CaptureFailed(NvStatus(
+                                    0x0000_0065,
+                                )));
                             }
                             v
                         };
@@ -368,50 +413,65 @@ fn clear_pgraph_exceptions_impl(
     ];
     for (bit, reg) in UNIT_ESRS {
         if (eff & bit) != 0 {
-            rmw_hww_reset_bit30(io, reg)?;
+            rmw_hww_reset_bit30(io, reg).map_err(PgraphClearPhaseError::CleanupFailed)?;
         }
     }
 
     // FECS Falcon ECC status (`_nv032018rm`, bit 31 = RESET).
     if force_all {
-        io.write32(FECS_ECC_STATUS, PGRAPH_ECC_RESET_BIT31)?;
+        io.write32(FECS_ECC_STATUS, PGRAPH_ECC_RESET_BIT31)
+            .map_err(PgraphClearPhaseError::CleanupFailed)?;
     } else {
-        let fecs_ecc = io.read32(FECS_ECC_STATUS)?;
+        let fecs_ecc = io
+            .read32(FECS_ECC_STATUS)
+            .map_err(PgraphClearPhaseError::CleanupFailed)?;
         if fecs_ecc != 0 && fecs_ecc != u32::MAX {
-            io.write32(FECS_ECC_STATUS, PGRAPH_ECC_RESET_BIT31)?;
+            io.write32(FECS_ECC_STATUS, PGRAPH_ECC_RESET_BIT31)
+                .map_err(PgraphClearPhaseError::CleanupFailed)?;
         }
     }
 
     if (eff & PGRAPH_EX_GPC) != 0 {
         // Broadcast TPC SM ECC status registers (LRF, L1_DATA, L1_TAG, CBU, ICACHE).
         for reg in BCAST_SM_ECC_STATUS_REGS {
-            io.write32(reg, PGRAPH_HWW_RESET_BIT30)?;
+            io.write32(reg, PGRAPH_HWW_RESET_BIT30)
+                .map_err(PgraphClearPhaseError::CleanupFailed)?;
         }
         // Broadcast GPC ECC status registers (GCC L1.5, GPCMMU L1TLB, GPCCS).
         for reg in BCAST_GPC_ECC_BIT30_REGS {
-            io.write32(reg, PGRAPH_HWW_RESET_BIT30)?;
+            io.write32(reg, PGRAPH_HWW_RESET_BIT30)
+                .map_err(PgraphClearPhaseError::CleanupFailed)?;
         }
-        io.write32(BCAST_GPCCS_ECC_STATUS, PGRAPH_ECC_RESET_BIT31)?;
+        io.write32(BCAST_GPCCS_ECC_STATUS, PGRAPH_ECC_RESET_BIT31)
+            .map_err(PgraphClearPhaseError::CleanupFailed)?;
 
         // Broadcast TPC (`0x419800`): SM0/SM1 HWW warp & global ESRs + TPC SM global ESR
         // (`_nv032293rm`) and TPC TEX/PE HWW ESR (`_nv032405rm`).
-        io.write32(0x0041_9f30, 0)?;
-        io.write32(0x0041_9fb0, 0)?;
-        io.write32(0x0041_9f34, u32::MAX)?;
-        io.write32(0x0041_9fb4, u32::MAX)?;
-        io.write32(0x0041_9e14, u32::MAX)?;
-        io.write32(0x0041_9c30, 0x403f_0000)?;
+        io.write32(0x0041_9f30, 0)
+            .map_err(PgraphClearPhaseError::CleanupFailed)?;
+        io.write32(0x0041_9fb0, 0)
+            .map_err(PgraphClearPhaseError::CleanupFailed)?;
+        io.write32(0x0041_9f34, u32::MAX)
+            .map_err(PgraphClearPhaseError::CleanupFailed)?;
+        io.write32(0x0041_9fb4, u32::MAX)
+            .map_err(PgraphClearPhaseError::CleanupFailed)?;
+        io.write32(0x0041_9e14, u32::MAX)
+            .map_err(PgraphClearPhaseError::CleanupFailed)?;
+        io.write32(0x0041_9c30, 0x403f_0000)
+            .map_err(PgraphClearPhaseError::CleanupFailed)?;
 
         // Broadcast GPC HWW ESRs (`_nv032269rm` / `gr_load_sequence::unit_enables`).
         for reg in [0x0041_8900u32, 0x0041_8824, 0x0041_9028, 0x0041_8420] {
-            rmw_hww_reset_bit30(io, reg)?;
+            rmw_hww_reset_bit30(io, reg).map_err(PgraphClearPhaseError::CleanupFailed)?;
         }
     }
 
     if (eff & PGRAPH_EX_BE) != 0 {
         // Broadcast BE/ROP HWW ESRs (`gr_load_sequence::ltc_enables` / `_nv032247rm`).
-        io.write32(0x0040_8944, PGRAPH_HWW_RESET_BIT30)?;
-        io.write32(0x0040_8870, PGRAPH_HWW_RESET_BIT30)?;
+        io.write32(0x0040_8944, PGRAPH_HWW_RESET_BIT30)
+            .map_err(PgraphClearPhaseError::CleanupFailed)?;
+        io.write32(0x0040_8870, PGRAPH_HWW_RESET_BIT30)
+            .map_err(PgraphClearPhaseError::CleanupFailed)?;
     }
 
     Ok(())
@@ -1477,5 +1537,76 @@ mod tests {
         assert_eq!(svc2.stuck_mask, 0);
         assert_eq!(svc2.active_mask, PMC_BIT_PGRAPH);
         assert_eq!(full_gpu.get(PGRAPH_INTR), PGRAPH_INTR_EXCEPTION);
+    }
+
+    #[test]
+    fn clear_pgraph_exceptions_capturing_separates_capture_and_cleanup_errors() {
+        struct PhaseGpu {
+            base: FakeGpu,
+            fail_read_reg: Option<u32>,
+            fail_write_reg: Option<u32>,
+            writes: usize,
+        }
+        impl RegisterIo for PhaseGpu {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if self.fail_read_reg == Some(offset) {
+                    return Err(NvStatus(0x28));
+                }
+                self.base.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.writes += 1;
+                if self.fail_write_reg == Some(offset) {
+                    return Err(NvStatus(0x28));
+                }
+                self.base.write32(offset, value)
+            }
+        }
+
+        // 1. PGRAPH_EXCEPTION == 0 with failing BE cleanup write -> CleanupFailed, not CaptureFailed.
+        let mut gpu0 = PhaseGpu {
+            base: FakeGpu::new(),
+            fail_read_reg: None,
+            fail_write_reg: Some(0x0040_8944),
+            writes: 0,
+        };
+        let mut s0 = PgraphExceptionSummary::default();
+        assert_eq!(
+            clear_pgraph_exceptions_capturing(&mut gpu0, true, &mut s0),
+            Err(PgraphClearPhaseError::CleanupFailed(NvStatus(0x28)))
+        );
+        assert_eq!(s0.exception, 0);
+
+        // 2. PGRAPH_EXCEPTION != 0 with complete snapshot and failing BE write -> CleanupFailed with summary populated.
+        let mut gpu1 = PhaseGpu {
+            base: FakeGpu::new(),
+            fail_read_reg: None,
+            fail_write_reg: Some(0x0040_8944),
+            writes: 0,
+        };
+        gpu1.base.set(PGRAPH_EXCEPTION, PGRAPH_EX_FE);
+        gpu1.base.set(FECS_CURRENT_CTX, 0x8000_0770);
+        let mut s1 = PgraphExceptionSummary::default();
+        assert_eq!(
+            clear_pgraph_exceptions_capturing(&mut gpu1, true, &mut s1),
+            Err(PgraphClearPhaseError::CleanupFailed(NvStatus(0x28)))
+        );
+        assert_eq!(s1.exception, PGRAPH_EX_FE);
+        assert_eq!(s1.faulting_inst_ptr(), Some(0x0077_0000));
+
+        // 3. Failing snapshot read -> CaptureFailed and zero destructive writes.
+        let mut gpu2 = PhaseGpu {
+            base: FakeGpu::new(),
+            fail_read_reg: Some(FECS_CURRENT_CTX),
+            fail_write_reg: None,
+            writes: 0,
+        };
+        gpu2.base.set(PGRAPH_EXCEPTION, PGRAPH_EX_FE);
+        let mut s2 = PgraphExceptionSummary::default();
+        assert_eq!(
+            clear_pgraph_exceptions_capturing(&mut gpu2, true, &mut s2),
+            Err(PgraphClearPhaseError::CaptureFailed(NvStatus(0x28)))
+        );
+        assert_eq!(gpu2.writes, 0);
     }
 }

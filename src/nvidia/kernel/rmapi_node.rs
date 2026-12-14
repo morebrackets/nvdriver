@@ -3674,6 +3674,18 @@ fn reset_hbm_instability_slot(gpu_id: u32) {
     let _guard = lock_hbm_slots();
     for slot in &HBM_INSTABILITY_EPOCHS {
         if slot.gpu_id.load(Ordering::Acquire) == gpu_id {
+            // Preserve the slot whenever teardown left the HBM clock unverified or
+            // PFIFO scheduler bits unrestored: without a verified restore or hardware
+            // reset between removal and re-probe, the next probe must inherit these
+            // guards and resurvey/restore before permitting workloads or reclocking.
+            if slot.clock_unknown.load(Ordering::Acquire)
+                || slot.sched_pause_mask.load(Ordering::Acquire) != 0
+                || slot.sched_guard_mask.load(Ordering::Acquire) != 0
+            {
+                slot.epoch.store(0, Ordering::Relaxed);
+                slot.reason_mask.store(0, Ordering::Relaxed);
+                return;
+            }
             slot.epoch.store(0, Ordering::Relaxed);
             slot.reason_mask.store(0, Ordering::Relaxed);
             slot.sched_pause_mask.store(0, Ordering::Relaxed);
@@ -4136,7 +4148,16 @@ unsafe fn rc_recover_fault_inner(
             false
         };
         let mut follow_up_faults = crate::rmapi_engine::FatalFaultBatch::new(gpu_id);
-        let (stale, eng_runtime_gen, res, gr_st, fecs_ctx, eng_st, pci_for_note) = {
+        let (
+            stale,
+            eng_runtime_gen,
+            res,
+            gr_st,
+            fecs_ctx,
+            eng_st,
+            gr_reset_in_flight,
+            pci_for_note,
+        ) = {
             let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) else {
                 if irq_quiesced {
                     let _ = crate::rmapi_engine::rearm_irq_handle(irq_handle);
@@ -4146,8 +4167,18 @@ unsafe fn rc_recover_fault_inner(
                 }
                 return 0;
             };
+            let pre_reset_in_flight = crate::rmapi_engine::is_gr_reset_in_flight(eng.pci);
             if deferred && (expected_runtime_gen == 0 || eng.runtime_gen != expected_runtime_gen) {
-                (true, eng.runtime_gen, None, 0, 0, 0, eng.pci)
+                (
+                    true,
+                    eng.runtime_gen,
+                    None,
+                    0,
+                    0,
+                    0,
+                    pre_reset_in_flight,
+                    eng.pci,
+                )
             } else {
                 let cur_gen = eng.runtime_gen;
                 let node = &mut *ptr;
@@ -4189,12 +4220,12 @@ unsafe fn rc_recover_fault_inner(
                 // another live channel's exception or disrupts shared runlist 0.
                 let deferred_miss =
                     deferred && !node.classes.channels.has_live_instance(gpu_id, inst_ptr);
-                let (res, (gr_st, fecs_ctx, eng_st)) = if deferred_miss {
-                    let diag = eng.rc_diag_snapshot();
-                    if irq_quiesced {
+                let (res, (gr_st, fecs_ctx, eng_st, gr_in_flight)) = if deferred_miss {
+                    let (gr, fecs, eng_s) = eng.rc_diag_snapshot(pre_reset_in_flight);
+                    if !pre_reset_in_flight && irq_quiesced {
                         eng.refresh_pgraph_irq_servicer(true, &mut follow_up_faults);
                     }
-                    (None, diag)
+                    (None, (gr, fecs, eng_s, pre_reset_in_flight))
                 } else {
                     // Check shared-GR0 occupancy BEFORE recovering the faulting channel so
                     // destructive GR0 reset / FECS ctxsw recovery never disrupts another TSG
@@ -4204,11 +4235,14 @@ unsafe fn rc_recover_fault_inner(
                         .channels
                         .can_reset_shared_gr0_for_instance(gpu_id, inst_ptr);
                     // First clear PGRAPH SM HWW exceptions so FECS can preempt the faulting TSG cleanly,
-                    // forwarding any distinct context's pending fatal fault into `follow_up_faults`.
-                    let _ = eng.rc_clear_pgraph_exceptions_into(
-                        inst_ptr,
-                        Some(&mut follow_up_faults),
-                    );
+                    // forwarding any distinct context's pending fatal fault into `follow_up_faults`
+                    // (skip PGRAPH access while the runtime kthread owns an in-flight GR0 reset).
+                    if !pre_reset_in_flight {
+                        let _ = eng.rc_clear_pgraph_exceptions_into(
+                            inst_ptr,
+                            Some(&mut follow_up_faults),
+                        );
+                    }
                     let res = node.classes.channels.rc_recover_by_instance(
                         eng, &mut os, gpu_id, inst_ptr, xid_code,
                         1, // NV2080_ENGINE_TYPE_GRAPHICS (`_nv030672rm(1) == 1`)
@@ -4231,14 +4265,25 @@ unsafe fn rc_recover_fault_inner(
                             Some(&mut follow_up_faults),
                         )
                     };
-                    if irq_quiesced {
-                        eng.refresh_pgraph_irq_servicer(false, &mut follow_up_faults);
-                    } else {
-                        eng.arm_pgraph_irq_capturing(Some(&mut follow_up_faults));
+                    if !diag.3 {
+                        if irq_quiesced {
+                            eng.refresh_pgraph_irq_servicer(false, &mut follow_up_faults);
+                        } else {
+                            eng.arm_pgraph_irq_capturing(Some(&mut follow_up_faults));
+                        }
                     }
                     (res, diag)
                 };
-                (false, cur_gen, res, gr_st, fecs_ctx, eng_st, eng.pci)
+                (
+                    false,
+                    cur_gen,
+                    res,
+                    gr_st,
+                    fecs_ctx,
+                    eng_st,
+                    gr_in_flight,
+                    eng.pci,
+                )
             }
         };
         // Submit any distinct follow-up fatal faults captured during recovery/refresh BEFORE
@@ -4250,9 +4295,20 @@ unsafe fn rc_recover_fault_inner(
             &mut follow_up_faults,
         );
         if irq_quiesced {
-            let rearm_err = crate::rmapi_engine::rearm_irq_handle(irq_handle);
-            if rearm_err != 0 {
-                crate::rmapi_engine::note_irq_rearm_failure(pci_for_note, rearm_err);
+            if gr_reset_in_flight || crate::rmapi_engine::is_gr_reset_in_flight(pci_for_note) {
+                // Do not rearm PGRAPH IRQs while the runtime kthread still owns GR0; defer
+                // servicer refresh + IRQ rearm until `nv_rs_runtime_gr_reset_complete` wakes
+                // the deferred PGRAPH worker. Re-check after setting the flag so a reset that
+                // completed right before the store still schedules the wakeup.
+                crate::rmapi_engine::mark_irq_rearm_after_gr_reset(gpu_id);
+                if !crate::rmapi_engine::is_gr_reset_in_flight(pci_for_note) {
+                    crate::rmapi_engine::notify_gr_reset_complete(pci_for_note);
+                }
+            } else {
+                let rearm_err = crate::rmapi_engine::rearm_irq_handle(irq_handle);
+                if rearm_err != 0 {
+                    crate::rmapi_engine::note_irq_rearm_failure(pci_for_note, rearm_err);
+                }
             }
         }
         if stale {
@@ -4385,6 +4441,15 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
         if gpu_id == 0 {
             return;
         }
+        let pci_precheck = {
+            let engines = &*ptr::addr_of!(LIVE_ENGINES);
+            engines
+                .by_gpu(gpu_id)
+                .map_or(core::ptr::null_mut(), |e| e.pci)
+        };
+        if !pci_precheck.is_null() && crate::rmapi_engine::is_gr_reset_in_flight(pci_precheck) {
+            return;
+        }
         let irq_handle = crate::rmapi_engine::lookup_live_irq_handle(gpu_id);
         let irq_quiesced = if !irq_handle.is_null() {
             if crate::rmapi_engine::quiesce_irq_handle(irq_handle) != 0 {
@@ -4394,13 +4459,25 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
         } else {
             false
         };
-        let pci_for_note = {
+        let mut follow_up_faults = crate::rmapi_engine::FatalFaultBatch::new(gpu_id);
+        let (eng_runtime_gen, pci_for_note) = {
             let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+            let deferred_rearm = crate::rmapi_engine::take_irq_rearm_after_gr_reset(gpu_id);
+            if deferred_rearm
+                && let Some(eng) = engines.by_gpu_mut(gpu_id)
+            {
+                eng.refresh_pgraph_irq_servicer(false, &mut follow_up_faults);
+            }
             engines.service_interrupts_for_gpu(gpu_id);
             engines
                 .by_gpu_mut(gpu_id)
-                .map_or(core::ptr::null_mut(), |e| e.pci)
+                .map_or((0, core::ptr::null_mut()), |e| (e.runtime_gen, e.pci))
         };
+        crate::rmapi_engine::schedule_pgraph_rc_batch(
+            gpu_id,
+            eng_runtime_gen,
+            &mut follow_up_faults,
+        );
         if irq_quiesced {
             let rearm_err = crate::rmapi_engine::rearm_irq_handle(irq_handle);
             if rearm_err != 0 {
@@ -5057,7 +5134,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
 }
 
 /// Reclaims a removed GPU's retained HBM instability/PFIFO-pause slot ONLY AFTER
-/// `nv_rs_gpu_owner_runtime_stop` has completed its teardown baseline/PFIFO restore.
+/// `nv_rs_gpu_owner_runtime_stop` has completed cleanly AND teardown verified both
+/// the HBM clock and PFIFO scheduler restoration (`clock_unknown == false` and
+/// `sched_pause_mask == 0 && sched_guard_mask == 0`). If either remains unverified,
+/// the slot is preserved for the next probe of the same GPU.
 ///
 /// # Safety
 /// Caller holds `nv_rs_rmapi_lock` and `node` is either null or the live RMAPI node.

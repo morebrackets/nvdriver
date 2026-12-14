@@ -1022,8 +1022,11 @@ int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci)
         left = wait_for_completion_timeout(&owner->runtime_gr_reset_done,
                                            msecs_to_jiffies(5000));
         if (left == 0) {
+            /* The runtime worker already claimed this reset (`state == 2`) and
+             * still owns GR0 hardware; report -EINPROGRESS so callers distinguish
+             * an in-flight runtime reset from an unstarted/cancelled -ETIMEDOUT. */
             mutex_unlock(&owner->runtime_gr_reset_lock);
-            return -ETIMEDOUT;
+            return -EINPROGRESS;
         }
     }
     spin_lock(&owner->runtime_gr_reset_spin);

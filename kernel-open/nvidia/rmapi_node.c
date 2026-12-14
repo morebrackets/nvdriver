@@ -10733,8 +10733,9 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
 #ifndef NV_RS_PCI_TEST_EDU
     nv_rs_pgraph_rc_drain_gpu(remove_gpu_id, false);
 #endif
+    int stop_err = 0;
     if (owner) {
-        int stop_err = nv_rs_gpu_owner_runtime_stop(owner);
+        stop_err = nv_rs_gpu_owner_runtime_stop(owner);
         if (stop_err && dev)
             dev_warn(dev, "runtime worker teardown reported error during remove (%d)\n",
                      stop_err);
@@ -10742,9 +10743,11 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
 #ifndef NV_RS_PCI_TEST_EDU
     nv_rs_pgraph_rc_drain_gpu(remove_gpu_id, true);
 #endif
-    mutex_lock(&nv_rs_rmapi_lock);
-    nv_rs_rmapi_hbm_slot_reclaim(nv_rs_rmapi_state, remove_gpu_id);
-    mutex_unlock(&nv_rs_rmapi_lock);
+    if (stop_err == 0) {
+        mutex_lock(&nv_rs_rmapi_lock);
+        nv_rs_rmapi_hbm_slot_reclaim(nv_rs_rmapi_state, remove_gpu_id);
+        mutex_unlock(&nv_rs_rmapi_lock);
+    }
     if (dev) {
 #ifndef NV_RS_PCI_TEST_EDU
         if (!pdev)
@@ -11079,6 +11082,24 @@ void nv_rs_rmapi_pgraph_rc_release_slots(u32 gpu_id, u64 reservation_epoch, u32 
             if (nv_rs_pgraph_rc_gpu_idle_locked(q))
                 q->gpu_id = 0;
             break;
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
+}
+
+void nv_rs_rmapi_pgraph_rc_request_poll(u32 gpu_id)
+{
+    unsigned long flags;
+    struct nv_rs_pgraph_rc_gpu_queue *q;
+
+    if (!gpu_id)
+        return;
+    spin_lock_irqsave(&nv_rs_pgraph_rc_lock, flags);
+    if (!nv_rs_pgraph_rc_stopping) {
+        q = nv_rs_pgraph_rc_find_or_alloc_gpu_locked(gpu_id);
+        if (q) {
+            q->poll_retry_needed = true;
+            queue_work(system_unbound_wq, &nv_rs_pgraph_rc_work);
         }
     }
     spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);

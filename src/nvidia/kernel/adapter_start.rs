@@ -2673,7 +2673,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             loop {
                 match nv_rs_runtime_park_wait(pci) {
                     0 => break,
-                    1 => nv_rs_runtime_gr_reset_complete(pci, -95),
+                    1 => {
+                        nv_rs_runtime_gr_reset_complete(pci, -95);
+                        crate::rmapi_engine::notify_gr_reset_complete(pci);
+                    }
                     2 => crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None),
                     3 => nv_rs_runtime_hshub_complete(pci, -95),
                     rc => {

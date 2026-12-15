@@ -4076,6 +4076,17 @@ static void kms_audio_enable_head(struct nv_rs_kms_device *dev, u32 head,
 	    commit->connector_type != NV_RS_KMS_CONN_DP)
 		return;
 
+	if ((hs->hw_audio_active && hs->hw_audio_dpy_id != commit->dpy_id) ||
+	    (hs->hw_audio_cleanup_mask != 0U &&
+	     hs->hw_audio_cleanup_dpy_id != commit->dpy_id)) {
+		kms_audio_disable_head(dev, hs, false);
+		/* Keep unresolved cleanup associated with the previous display
+		 * rather than overwriting its display ID or clearing source heads. */
+		if (hs->hw_audio_cleanup_mask != 0U &&
+		    hs->hw_audio_cleanup_dpy_id != commit->dpy_id)
+			return;
+	}
+
 	/* Retiring/handing off the same connector to another head transfers any active
 	 * or pending cleanup obligations to this head before clearing the previous head,
 	 * so an immediate enable failure here never drops outstanding teardown work. */
@@ -4101,17 +4112,6 @@ static void kms_audio_enable_head(struct nv_rs_kms_device *dev, u32 head,
 			other->hw_audio_cleanup_dpy_id = 0U;
 			other->hw_audio_cleanup_conn_type = NV_RS_KMS_CONN_UNKNOWN;
 		}
-	}
-
-	if ((hs->hw_audio_active && hs->hw_audio_dpy_id != commit->dpy_id) ||
-	    (hs->hw_audio_cleanup_mask != 0U &&
-	     hs->hw_audio_cleanup_dpy_id != commit->dpy_id)) {
-		kms_audio_disable_head(dev, hs, false);
-		/* Keep unresolved cleanup associated with the previous display
-		 * rather than overwriting its display ID with the new one. */
-		if (hs->hw_audio_cleanup_mask != 0U &&
-		    hs->hw_audio_cleanup_dpy_id != commit->dpy_id)
-			return;
 	}
 
 	/* If this display already had active audio (e.g. live ELD refresh), retain
@@ -6070,8 +6070,11 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			u32 cur_dpy = hs->hw_audio_active ?
 				      hs->hw_audio_dpy_id :
 				      hs->hw_audio_cleanup_dpy_id;
-			kms_audio_disable_head(dev, hs,
-					       cur_dpy == commit->dpy_id);
+			bool will_reenable = cur_dpy == commit->dpy_id &&
+					     commit->audio_eld_len > 0U &&
+					     (commit->connector_type == NV_RS_KMS_CONN_HDMI ||
+					      commit->connector_type == NV_RS_KMS_CONN_DP);
+			kms_audio_disable_head(dev, hs, will_reenable);
 		}
 		/* Reusing commit->dpy_id invalidates any prior disconnect observation. */
 		if (commit->dpy_id != 0U) {

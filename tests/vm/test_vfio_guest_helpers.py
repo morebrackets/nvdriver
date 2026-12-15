@@ -932,6 +932,45 @@ class ValidateNvidiaGpuDeviceTests(unittest.TestCase):
                     )
                 mock_sh.assert_not_called()
 
+    def test_separately_grouped_audio_sibling_is_validated_and_bound(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            self._mkdev(
+                sysfs, "0000:2b:00.0", "0x10de", "0x030000",
+                iommu_members=["0000:2b:00.0"],
+            )
+            self._mkdev(
+                sysfs, "0000:2b:00.1", "0x10de", "0x040300",
+                iommu_members=["0000:2b:00.1"],
+            )
+            plans = vfio.validate_vfio_targets(
+                ["0000:2b:00.0"],
+                sys_root=sysfs,
+                audio_bdfs={"0000:2b:00.0": "0000:2b:00.1"},
+            )
+            self.assertEqual(plans, [["0000:2b:00.0", "0000:2b:00.1"]])
+
+    def test_separately_grouped_audio_sibling_unisolated_blocks_all_bindings(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            self._mkdev(
+                sysfs, "0000:2b:00.0", "0x10de", "0x030000",
+                iommu_members=["0000:2b:00.0"],
+            )
+            self._mkdev(
+                sysfs, "0000:2b:00.1", "0x10de", "0x040300",
+                iommu_members=["0000:2b:00.1", "0000:2c:00.0"],
+            )
+            self._mkdev(sysfs, "0000:2c:00.0", "0x8086", "0x020000")
+            with mock.patch.object(vfio, "sh") as mock_sh:
+                with self.assertRaisesRegex(RuntimeError, "not isolated"):
+                    vfio.ensure_all_vfio_bound(
+                        ["0000:2b:00.0"],
+                        sys_root=sysfs,
+                        audio_bdfs={"0000:2b:00.0": "0000:2b:00.1"},
+                    )
+                mock_sh.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

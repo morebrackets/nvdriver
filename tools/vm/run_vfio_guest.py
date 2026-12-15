@@ -481,13 +481,14 @@ def validate_vfio_targets(
     *,
     force_unbind: bool = False,
     sys_root: Path = Path("/sys"),
+    audio_bdfs: dict[str, str] | None = None,
 ) -> list[list[str]]:
     """Validate every requested GPU and its IOMMU group before mutating any driver binding.
 
     Returns the list of bindable same-slot device lists (one per BDF) only after all
-    requested BDFs pass NVIDIA device/class, IOMMU group, sibling-vendor, and active-client
-    checks, so a later invalid `--bdf` never leaves an earlier GPU detached from its host
-    driver.
+    requested BDFs (and any separately grouped `--pass-audio` `.1` siblings) pass NVIDIA
+    device/class, IOMMU group, sibling-vendor, and active-client checks, so a later invalid
+    target never leaves an earlier GPU detached from its host driver.
     """
     plans: list[list[str]] = []
     for bdf in bdfs:
@@ -504,6 +505,26 @@ def validate_vfio_targets(
         # on its own driver (normally pcieport); passthrough only needs the GPU's slot.
         bindable = bindable_members(bdf, members)
         validate_nvidia_gpu_device(bdf, bindable, sys_root=sys_root)
+
+        # When --pass-audio targets a .1 HDA sibling that sits in its own IOMMU group
+        # (e.g., ACS multifunction isolation), validate that group and include its same-slot
+        # NVIDIA members in the binding plan before mutating any host driver binding.
+        aud = (audio_bdfs or {}).get(bdf)
+        if aud and aud not in bindable:
+            aud_iommu_dir = sys_root / "bus/pci/devices" / aud / "iommu_group/devices"
+            if not aud_iommu_dir.exists():
+                raise RuntimeError(
+                    f"{aud} (audio sibling of {bdf}) has no IOMMU group "
+                    "(is intel_iommu=on / amd_iommu=on active?)"
+                )
+            aud_members = validate_iommu_group(
+                aud, [p.name for p in aud_iommu_dir.iterdir()], sys_root=sys_root
+            )
+            aud_bindable = bindable_members(aud, aud_members)
+            validate_nvidia_gpu_device(bdf, aud_bindable, sys_root=sys_root)
+            for dev in aud_bindable:
+                if dev not in bindable:
+                    bindable.append(dev)
 
         # Kernel framebuffer clients do not hold /dev/nvidia* and evade fuser.
         # The force flag only bypasses the userspace-client check, not this guard.
@@ -524,8 +545,14 @@ def ensure_all_vfio_bound(
     *,
     force_unbind: bool = False,
     sys_root: Path = Path("/sys"),
+    audio_bdfs: dict[str, str] | None = None,
 ) -> None:
-    plans = validate_vfio_targets(bdfs, force_unbind=force_unbind, sys_root=sys_root)
+    plans = validate_vfio_targets(
+        bdfs,
+        force_unbind=force_unbind,
+        sys_root=sys_root,
+        audio_bdfs=audio_bdfs,
+    )
 
     # Bind every validated same-slot member to vfio-pci so VFIO group ownership succeeds.
     for bindable in plans:
@@ -1563,7 +1590,11 @@ def main() -> int:
             aud = find_audio_sibling_bdf(b)
             if aud:
                 audio_bdfs[b] = aud
-    ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind)
+    ensure_all_vfio_bound(
+        bdfs,
+        force_unbind=args.force_unbind,
+        audio_bdfs=audio_bdfs or None,
+    )
     build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path, mount_block, bool(args.extra_blk))
 
     qemu_cmd = build_qemu_cmd(

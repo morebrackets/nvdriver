@@ -383,6 +383,37 @@ nv_rs_hook_missing_580_dir() { # nv_rs_hook_missing_580_dir STOCK_DIR
     ! grep -Eq -- "(^|[[:space:]/\"'])$1([[:space:]/\"';]|$)" "${NV_RS_BOOT_HOOK}"
 }
 
+# 0 when a loadable GSP-RM firmware regular file (uncompressed or .zst/.xz/.gz) for VER
+# matching PCI_BDF's chip family exists in any supported firmware root (custom firmware_class.path,
+# /lib/firmware, /usr/lib/firmware under nvidia/ or nvdriver/).
+nv_rs_gsp_image_present() { # nv_rs_gsp_image_present VER PCI_BDF
+    local ver="$1" bdf="$2" custom_root="" dev_id=0 root sub name ext
+    local names=(gsp_ga10x.bin gsp_tu10x.bin)
+    if [ -r "/sys/bus/pci/devices/${bdf}/device" ]; then
+        dev_id=$(( $(cat "/sys/bus/pci/devices/${bdf}/device" 2>/dev/null || echo 0) ))
+        if [ "${dev_id}" -ge $((0x1e00)) ] && [ "${dev_id}" -le $((0x21ff)) ]; then
+            names=(gsp_tu10x.bin)
+        elif [ "${dev_id}" -ge $((0x2200)) ]; then
+            names=(gsp_ga10x.bin)
+        fi
+    fi
+    if [ -r /sys/module/firmware_class/parameters/path ]; then
+        custom_root="$(cat /sys/module/firmware_class/parameters/path 2>/dev/null || true)"
+    fi
+    for root in ${custom_root:+"${custom_root}"} /lib/firmware /usr/lib/firmware; do
+        for sub in nvidia nvdriver; do
+            for name in "${names[@]}"; do
+                for ext in "" .zst .xz .gz; do
+                    if [ -f "${root}/${sub}/${ver}/${name}${ext}" ]; then
+                        return 0
+                    fi
+                done
+            done
+        done
+    done
+    return 1
+}
+
 # 0 when the nvidia_rs entries the menu offers are withdrawn before an install of FORM/RELEASE for kernel KVER
 # replaces anything: the installed hook would refuse what the install puts in its place (nv_rs_hook_differs), there is
 # no hook (an interrupted uninstall removes it first: the entries left have no known owner and may select a kernel the

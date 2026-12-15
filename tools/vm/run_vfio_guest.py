@@ -507,8 +507,11 @@ def validate_vfio_targets(
         validate_nvidia_gpu_device(bdf, bindable, sys_root=sys_root)
 
         # When --pass-audio targets a .1 HDA sibling that sits in its own IOMMU group
-        # (e.g., ACS multifunction isolation), validate that group and include its same-slot
-        # NVIDIA members in the binding plan before mutating any host driver binding.
+        # (e.g., ACS multifunction isolation), fail closed before mutating any GPU binding
+        # unless that separate group isolates ONLY the audio function itself and it is
+        # already detached from any host audio driver (unbound or on vfio-pci). We never
+        # detach unrelated USB-C/UCSI functions or unbind a host-active snd_hda_intel
+        # device from a separate IOMMU group.
         aud = (audio_bdfs or {}).get(bdf)
         if aud and aud not in bindable:
             aud_iommu_dir = sys_root / "bus/pci/devices" / aud / "iommu_group/devices"
@@ -521,10 +524,21 @@ def validate_vfio_targets(
                 aud, [p.name for p in aud_iommu_dir.iterdir()], sys_root=sys_root
             )
             aud_bindable = bindable_members(aud, aud_members)
+            if aud_bindable != [aud]:
+                extra = [d for d in aud_bindable if d != aud]
+                raise RuntimeError(
+                    f"refusing --pass-audio for separately grouped {aud}: IOMMU group "
+                    f"contains additional same-slot functions {extra} that QEMU does not attach"
+                )
             validate_nvidia_gpu_device(bdf, aud_bindable, sys_root=sys_root)
-            for dev in aud_bindable:
-                if dev not in bindable:
-                    bindable.append(dev)
+            aud_drv = bound_driver(aud, sys_root=sys_root)
+            if aud_drv not in (None, "vfio-pci"):
+                raise RuntimeError(
+                    f"refusing to unbind separately grouped audio {aud} from host driver "
+                    f"'{aud_drv}' (active ALSA clients could hang unbind); bind {aud} to "
+                    "vfio-pci manually first or omit --pass-audio"
+                )
+            bindable.append(aud)
 
         # Kernel framebuffer clients do not hold /dev/nvidia* and evade fuser.
         # The force flag only bypasses the userspace-client check, not this guard.

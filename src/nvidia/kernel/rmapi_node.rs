@@ -4044,7 +4044,12 @@ pub(crate) unsafe fn service_replayable_faults(
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn poll_non_replayable_mmu_fault(
 ) -> Option<(u32, nv_rs_core::gpu::gv100_irq_service::NonReplayableMmuFault)> {
-    unsafe { (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).poll_all_non_replayable_mmu_faults() }
+    unsafe { (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).peek_all_non_replayable_mmu_faults() }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn ack_non_replayable_mmu_fault(gpu_id: u32) {
+    unsafe { (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).ack_non_replayable_mmu_fault(gpu_id) }
 }
 
 #[cfg(nv_rs_edu_guest)]
@@ -4078,6 +4083,9 @@ pub(crate) unsafe fn poll_non_replayable_mmu_fault(
 ) -> Option<(u32, nv_rs_core::gpu::gv100_irq_service::NonReplayableMmuFault)> {
     None
 }
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn ack_non_replayable_mmu_fault(_gpu_id: u32) {}
 
 /// Performs Robust Channel (RC) fault recovery for a cancelled/fatal MMU fault under
 /// `nv_rs_rmapi_lock`: disables/preempts the faulting TSG, rebuilds the runlist, clears
@@ -4629,6 +4637,7 @@ pub(crate) fn gpu_locked_gpc_clocks(
 unsafe fn rc_recover_fault_inner(
     gpu_id: u32,
     deferred: bool,
+    allow_cancel_mmu: bool,
     expected_runtime_gen: u64,
     inst_ptr: u64,
     xid_code: u32,
@@ -4731,13 +4740,12 @@ unsafe fn rc_recover_fault_inner(
                         inst_ptr,
                     );
                 }
-                // For deferred PGRAPH faults, resolve whether the faulting channel is still
-                // live BEFORE force-clearing PGRAPH ESRs or touching runlist scheduling, so
-                // a late worker for an already-closed or retiring channel never swallows
+                // Resolve whether the faulting channel is still live BEFORE force-clearing
+                // PGRAPH ESRs, selecting a runlist, or issuing HUB replay cancellation, so
+                // a late worker or non-replayable fault for a retired channel never swallows
                 // another live channel's exception or disrupts shared runlist 0.
-                let deferred_miss =
-                    deferred && !node.classes.channels.has_live_instance(gpu_id, inst_ptr);
-                let (res, (gr_st, fecs_ctx, eng_st, gr_in_flight)) = if deferred_miss {
+                let live_miss = !node.classes.channels.has_live_instance(gpu_id, inst_ptr);
+                let (res, (gr_st, fecs_ctx, eng_st, gr_in_flight)) = if live_miss {
                     let (gr, fecs, eng_s) = eng.rc_diag_snapshot(pre_reset_in_flight);
                     if !pre_reset_in_flight && irq_quiesced {
                         eng.refresh_pgraph_irq_servicer(true, &mut follow_up_faults);
@@ -4767,7 +4775,8 @@ unsafe fn rc_recover_fault_inner(
                         eng, &mut os, gpu_id, inst_ptr, xid_code,
                         1, // NV2080_ENGINE_TYPE_GRAPHICS (`_nv030672rm(1) == 1`)
                     );
-                    let cancel_mmu = xid_code != nv_rs_core::gpu::rc_recovery::xid::GR_EXCEPTION;
+                    let cancel_mmu = allow_cancel_mmu
+                        && xid_code != nv_rs_core::gpu::rc_recovery::xid::GR_EXCEPTION;
                     let rl = res.map_or(0, |(_, _, r, _)| r);
                     let diag = {
                         let table = &node.classes.channels;
@@ -4876,6 +4885,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_fault(
         rc_recover_fault_inner(
             gpu_id,
             false,
+            true,
             0,
             inst_ptr,
             xid_code,
@@ -4884,6 +4894,50 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_fault(
             diag_out,
             ptr::null_mut(),
             ptr::null_mut(),
+        )
+    }
+}
+
+/// Recovery entrypoint for latched non-replayable MMU faults: enforces live-channel
+/// matching, skips global replayable HUB cancellation so unrelated replayable workloads
+/// are untouched, and surfaces `retry_out` so the caller keeps hardware `VALID` latched
+/// when IRQ quiesce must be retried.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock`. Output pointers are optional writable pointers.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_non_replayable_fault(
+    gpu_id: u32,
+    inst_ptr: u64,
+    xid_code: u32,
+    ch_out: *mut u32,
+    tsg_out: *mut u32,
+    diag_out: *mut u32,
+    retry_out: *mut bool,
+) -> u32 {
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, inst_ptr, xid_code, ch_out, tsg_out, diag_out);
+        if !retry_out.is_null() {
+            unsafe { ptr::write(retry_out, false) };
+        }
+        0
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        rc_recover_fault_inner(
+            gpu_id,
+            false,
+            false,
+            0,
+            inst_ptr,
+            xid_code,
+            ch_out,
+            tsg_out,
+            diag_out,
+            ptr::null_mut(),
+            retry_out,
         )
     }
 }
@@ -4925,6 +4979,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_pgraph_fault(
         rc_recover_fault_inner(
             gpu_id,
             true,
+            false,
             runtime_gen,
             inst_ptr,
             xid_code,

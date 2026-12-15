@@ -3080,6 +3080,16 @@ pub unsafe extern "C" fn nv_rs_uvm_poll_non_replayable_mmu_fault(
     }
 }
 
+/// W1C-clears `MMU_FAULT_STATUS.VALID` (`0x100e60`) on `gpu_id` after non-replayable fault
+/// recovery completes without requesting a retry.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_node_lock()`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_ack_non_replayable_mmu_fault(gpu_id: u32) {
+    unsafe { rmapi_node::ack_non_replayable_mmu_fault(gpu_id) }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_uvm_file_size() -> usize {
     mem::size_of::<UvmFile>()

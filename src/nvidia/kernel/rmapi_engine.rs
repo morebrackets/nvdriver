@@ -12,10 +12,11 @@ use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
 use nv_rs_core::gpu::gr_global_buffers;
 use nv_rs_core::gpu::gv100_irq_service::{
-    clear_pgraph_exceptions_capturing, clear_pgraph_exceptions_into, poll_non_replayable_mmu_fault,
-    FatalFaultSink, NonReplayableMmuFault, PgraphClearPhaseError, PgraphExceptionSummary,
-    ServiceOutcome, StormGuardedServicer, PFIFO_INTR_0_PBDMA_INTR, PFIFO_INTR_0_RUNLIST_EVENT,
-    PMC_BIT_PFIFO, PMC_BIT_PGRAPH, PMC_INTR_0, PMC_INTR_EN_SET_0, XID_FIFO_CTXSW_TIMEOUT, XVE_EOI,
+    ack_non_replayable_mmu_fault, clear_pgraph_exceptions_capturing, clear_pgraph_exceptions_into,
+    peek_non_replayable_mmu_fault, FatalFaultSink, NonReplayableMmuFault, PgraphClearPhaseError,
+    PgraphExceptionSummary, ServiceOutcome, StormGuardedServicer, PFIFO_INTR_0_PBDMA_INTR,
+    PFIFO_INTR_0_RUNLIST_EVENT, PMC_BIT_PFIFO, PMC_BIT_PGRAPH, PMC_INTR_0, PMC_INTR_EN_SET_0,
+    XID_FIFO_CTXSW_TIMEOUT, XVE_EOI,
 };
 use nv_rs_core::gpu::legacy_hal::{
     self,
@@ -2066,16 +2067,28 @@ impl LiveEngine {
         res
     }
 
-    /// Polls and W1C-clears a latched GV100 non-replayable HUB MMU fault (`0x100e4c..0x100e60`).
+    /// Peeks a latched GV100 non-replayable HUB MMU fault (`0x100e4c..0x100e60`) without clearing `VALID`.
     #[inline(never)]
-    pub fn poll_non_replayable_mmu_fault(&mut self) -> Option<NonReplayableMmuFault> {
+    pub fn peek_non_replayable_mmu_fault(&mut self) -> Option<NonReplayableMmuFault> {
         if !self.active
             || self.pci.is_null()
             || !matches!(self.arch_mode, EngineArchMode::VoltaGv100)
         {
             return None;
         }
-        poll_non_replayable_mmu_fault(self).ok().flatten()
+        peek_non_replayable_mmu_fault(self).ok().flatten()
+    }
+
+    /// W1C-clears a latched GV100 non-replayable HUB MMU fault (`0x100e60` bit 31 `VALID`).
+    #[inline(never)]
+    pub fn ack_non_replayable_mmu_fault(&mut self) {
+        if !self.active
+            || self.pci.is_null()
+            || !matches!(self.arch_mode, EngineArchMode::VoltaGv100)
+        {
+            return;
+        }
+        let _ = ack_non_replayable_mmu_fault(self);
     }
 
     /// Arms storm-guarded PGRAPH-only (`0x1000`) PCI interrupts when `live_pci_irq=1`.
@@ -11229,13 +11242,22 @@ impl LiveEnginePool {
         any.then_some((total, cancelled_gpu_id))
     }
 
-    pub fn poll_all_non_replayable_mmu_faults(&mut self) -> Option<(u32, NonReplayableMmuFault)> {
+    pub fn peek_all_non_replayable_mmu_faults(&mut self) -> Option<(u32, NonReplayableMmuFault)> {
         for eng in self.engines.iter_mut() {
-            if let Some(fault) = eng.poll_non_replayable_mmu_fault() {
+            if let Some(fault) = eng.peek_non_replayable_mmu_fault() {
                 return Some((eng.gpu_id, fault));
             }
         }
         None
+    }
+
+    pub fn ack_non_replayable_mmu_fault(&mut self, gpu_id: u32) {
+        for eng in self.engines.iter_mut() {
+            if eng.gpu_id == gpu_id {
+                eng.ack_non_replayable_mmu_fault();
+                return;
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

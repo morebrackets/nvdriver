@@ -386,6 +386,21 @@ fn clear_pgraph_exceptions_impl(
                             }
                             v
                         };
+                        let w0 = if sm0 != u32::MAX {
+                            sm0 & 0x0000_ffff
+                        } else {
+                            0
+                        };
+                        let w1 = if sm1 != u32::MAX {
+                            sm1 & 0x0000_ffff
+                        } else {
+                            0
+                        };
+                        let w = if w0 != 0 { w0 } else { w1 };
+                        if w != 0 {
+                            out.warp_esr = w;
+                            out.gpc_detail = detail;
+                        }
                         let sm0_g = if !strict_capture {
                             io.read32(base + 0x734).unwrap_or(0)
                         } else {
@@ -402,20 +417,7 @@ fn clear_pgraph_exceptions_impl(
                         let g1 = if sm1_g != u32::MAX { sm1_g } else { 0 };
                         let tg = if g_esr != u32::MAX { g_esr } else { 0 };
                         out.sm_global_esr |= g0 | g1 | tg;
-                        let w0 = if sm0 != u32::MAX {
-                            sm0 & 0x0000_ffff
-                        } else {
-                            0
-                        };
-                        let w1 = if sm1 != u32::MAX {
-                            sm1 & 0x0000_ffff
-                        } else {
-                            0
-                        };
-                        let w = if w0 != 0 { w0 } else { w1 };
                         if w != 0 {
-                            out.warp_esr = w;
-                            out.gpc_detail = detail;
                             break 'gpc_scan;
                         }
                     }
@@ -580,10 +582,10 @@ pub struct NonReplayableMmuFault {
     pub fault_status: u32,
 }
 
-/// Polls and W1C-clears a latched GV100 non-replayable HUB MMU fault (`0x100e60` bit 31
-/// `VALID`, `_nv040904rm`/`_nv040998rm`), capturing the faulting VA (`0x100e4c`/`0x100e50`),
-/// instance pointer (`0x100e54`/`0x100e58`), and fault info (`0x100e5c`) BEFORE clearing.
-pub fn poll_non_replayable_mmu_fault(
+/// Peeks a latched GV100 non-replayable HUB MMU fault (`0x100e60` bit 31 `VALID`,
+/// `_nv040904rm`/`_nv040998rm`) without clearing `VALID`, validating that neither instance
+/// pointer half nor the full snapshot read back as a PCI bus-error all-ones value.
+pub fn peek_non_replayable_mmu_fault(
     io: &mut impl RegisterIo,
 ) -> Result<Option<NonReplayableMmuFault>, NvStatus> {
     let fstat = io.read32(MMU_FAULT_STATUS)?;
@@ -595,15 +597,14 @@ pub fn poll_non_replayable_mmu_fault(
     let inst_lo = io.read32(MMU_FAULT_INST_LO)?;
     let inst_hi = io.read32(MMU_FAULT_INST_HI)?;
     let fault_info = io.read32(MMU_FAULT_INFO)?;
-    if addr_lo == u32::MAX
-        && addr_hi == u32::MAX
-        && inst_lo == u32::MAX
-        && inst_hi == u32::MAX
-        && fault_info == u32::MAX
+    // On GV100, MMU_FAULT_INST_LO has reserved zero low bits and MMU_FAULT_INST_HI is 20-bit,
+    // so an all-ones read in either instance half indicates an unreadable/bus-error snapshot.
+    if inst_lo == u32::MAX
+        || inst_hi == u32::MAX
+        || (addr_lo == u32::MAX && addr_hi == u32::MAX && fault_info == u32::MAX)
     {
         return Err(NvStatus(0x0000_0065));
     }
-    io.write32(MMU_FAULT_STATUS, MMU_FAULT_STATUS_VALID)?;
     let fault_va = (u64::from(addr_hi) << 32) | u64::from(addr_lo & !0xfff);
     let inst_ptr = (u64::from(inst_hi) << 32) | u64::from(inst_lo & !0xfff);
     Ok(Some(NonReplayableMmuFault {
@@ -612,6 +613,23 @@ pub fn poll_non_replayable_mmu_fault(
         fault_info,
         fault_status: fstat,
     }))
+}
+
+/// W1C-clears `MMU_FAULT_STATUS.VALID` (`0x100e60` bit 31) after recovery has accepted the
+/// peeked non-replayable fault.
+pub fn ack_non_replayable_mmu_fault(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
+    io.write32(MMU_FAULT_STATUS, MMU_FAULT_STATUS_VALID)
+}
+
+/// Polls and W1C-clears a latched GV100 non-replayable HUB MMU fault (`0x100e4c..0x100e60`).
+pub fn poll_non_replayable_mmu_fault(
+    io: &mut impl RegisterIo,
+) -> Result<Option<NonReplayableMmuFault>, NvStatus> {
+    let Some(fault) = peek_non_replayable_mmu_fault(io)? else {
+        return Ok(None);
+    };
+    ack_non_replayable_mmu_fault(io)?;
+    Ok(Some(fault))
 }
 
 /// Result of one storm-guarded top/bottom IRQ service pass.
@@ -2032,6 +2050,18 @@ mod tests {
         ] {
             gpu.regs.insert(r, u32::MAX);
         }
+        assert_eq!(
+            poll_non_replayable_mmu_fault(&mut gpu),
+            Err(NvStatus(0x0000_0065))
+        );
+        assert!(!gpu.cleared);
+
+        // A single unreadable instance half (inst_hi == u32::MAX) must also reject without clearing.
+        gpu.regs.insert(MMU_FAULT_ADDR_LO, 0x1234_5000);
+        gpu.regs.insert(MMU_FAULT_ADDR_HI, 0x0000_007f);
+        gpu.regs.insert(MMU_FAULT_INST_LO, 0x1234_5000);
+        gpu.regs.insert(MMU_FAULT_INST_HI, u32::MAX);
+        gpu.regs.insert(MMU_FAULT_INFO, 0x0000_0001);
         assert_eq!(
             poll_non_replayable_mmu_fault(&mut gpu),
             Err(NvStatus(0x0000_0065))

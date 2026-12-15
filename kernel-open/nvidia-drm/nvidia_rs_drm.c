@@ -398,6 +398,9 @@ struct nv_rs_drm_connector {
 	struct drm_connector base;
 	struct drm_encoder encoder;
 	struct nv_rs_kms_connector_info info;
+#ifndef NV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO
+	bool edid_has_audio;
+#endif
 };
 
 struct nv_rs_drm_device {
@@ -3398,8 +3401,13 @@ static void nv_rs_fill_commit_audio_eld(struct nv_rs_drm_connector *nv_conn,
 	    (nv_conn->info.type != NV_RS_KMS_CONN_HDMI &&
 	     nv_conn->info.type != NV_RS_KMS_CONN_DP))
 		return;
+#ifdef NV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO
 	if (!conn->display_info.has_audio)
 		return;
+#else
+	if (!nv_conn->edid_has_audio)
+		return;
+#endif
 
 #ifdef NV_RS_HAVE_DRM_CONN_ELD_MUTEX
 	mutex_lock(&conn->eld_mutex);
@@ -3598,9 +3606,19 @@ static int nv_rs_conn_get_modes(struct drm_connector *connector)
 			count = drm_edid_connector_add_modes(connector);
 			drm_edid_free(drm_edid);
 		}
+#ifndef NV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO
+		nv_conn->edid_has_audio = drm_edid &&
+			edid_len >= (1U + (u32)edid_buf[0x7e]) * 128U &&
+			drm_detect_monitor_audio((const struct edid *)edid_buf);
+#endif
 #else
 		drm_connector_update_edid_property(connector, (const struct edid *)edid_buf);
 		count = drm_add_edid_modes(connector, (struct edid *)edid_buf);
+#ifndef NV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO
+		nv_conn->edid_has_audio =
+			edid_len >= (1U + (u32)edid_buf[0x7e]) * 128U &&
+			drm_detect_monitor_audio((const struct edid *)edid_buf);
+#endif
 #endif
 	} else {
 		/* A connected output may have lost its EDID since the previous probe. */
@@ -3608,6 +3626,9 @@ static int nv_rs_conn_get_modes(struct drm_connector *connector)
 		drm_edid_connector_update(connector, NULL);
 #else
 		drm_connector_update_edid_property(connector, NULL);
+#endif
+#ifndef NV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO
+		nv_conn->edid_has_audio = false;
 #endif
 	}
 	kfree(edid_buf);
@@ -4248,7 +4269,9 @@ static int __init nv_rs_drm_init(void)
 	int ret;
 
 	nv_rs_drm_exiting = false;
-	ret = nv_rs_kms_get_ops(&nv_kms);
+	ret = nv_rs_kms_get_ops_v2(&nv_kms, NV_RS_KMS_ABI_VERSION,
+				   sizeof(nv_kms),
+				   sizeof(struct nv_rs_kms_head_commit));
 	if (ret)
 		return ret;
 

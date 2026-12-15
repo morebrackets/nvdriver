@@ -302,6 +302,9 @@ struct nv_rs_kms_ops {
 	void (*release_issuer_permissions)(u64 issuer_id);
 };
 
-int nv_rs_kms_get_ops(struct nv_rs_kms_ops *out_ops);
+#define NV_RS_KMS_ABI_VERSION      2U
+
+int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
+			 size_t ops_size, size_t head_commit_size);
 
 #endif /* _NV_RS_KMS_ABI_H_ */

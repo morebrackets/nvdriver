@@ -73,6 +73,10 @@ enum nv_rs_kms_connector_type {
 struct device { int dummy; };
 struct pci_dev { struct device dev; };
 
+#define NV_KMS_AUDIO_CLEANUP_ELD        (1U << 0)
+#define NV_KMS_AUDIO_CLEANUP_MUTE       (1U << 1)
+#define NV_KMS_AUDIO_CLEANUP_DP_DISABLE (1U << 2)
+
 struct nv_rs_kms_device { u32 h_client; };
 struct nv_rs_kms_head_state {
     bool hw_audio_active;
@@ -81,6 +85,9 @@ struct nv_rs_kms_head_state {
     u8   hw_audio_eld[NV_RS_KMS_ELD_MAX_BYTES];
     u8   hw_audio_eld_len;
     u8   hw_audio_max_freq;
+    u32  hw_audio_cleanup_mask;
+    u32  hw_audio_cleanup_dpy_id;
+    u32  hw_audio_cleanup_conn_type;
 };
 struct nv_rs_kms_head_commit {
     u32 dpy_id;
@@ -99,6 +106,7 @@ struct rm_call {
 
 static struct rm_call calls[32];
 static int call_count;
+static u32 fail_cmd;
 static struct pci_dev fake_hda;
 static int pm_refcount;
 static int hda_puts;
@@ -140,6 +148,8 @@ static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32
     memcpy(calls[call_count].payload, params, size);
     calls[call_count].pm_active_at_call = pm_refcount;
     call_count++;
+    if (fail_cmd != 0U && cmd == fail_cmd)
+        return 0x0000001fU;
     return 0U;
 }
 
@@ -255,6 +265,46 @@ int main(void)
     commit.connector_type = NV_RS_KMS_CONN_DVI;
     kms_audio_enable_head(&dev, 0, &hs, &commit);
     assert(!hs.hw_audio_active && call_count == 0);
+
+    /* 5. Partial enable failure must NOT mark active and must retain cleanup for progressed controls. */
+    memset(&hs, 0, sizeof(hs));
+    commit.dpy_id = 0x00000200U;
+    commit.connector_type = NV_RS_KMS_CONN_DP;
+    commit.audio_max_freq = 5U;
+    call_count = 0;
+    fail_cmd = NV0073_CMD_DP_SET_AUDIO_MUTESTREAM;
+    kms_audio_enable_head(&dev, 1, &hs, &commit);
+    assert(!hs.hw_audio_active);
+    assert(call_count == 2); /* DP enable succeeded, DP unmute failed -> ELD skipped */
+    assert(hs.hw_audio_cleanup_mask == NV_KMS_AUDIO_CLEANUP_DP_DISABLE);
+    assert(hs.hw_audio_cleanup_dpy_id == 0x00000200U);
+
+    /* Retrying disable clears the partial DP enable once RM succeeds. */
+    fail_cmd = 0U;
+    call_count = 0;
+    kms_audio_disable_head(&dev, &hs, false);
+    assert(call_count == 1 && calls[0].cmd == NV0073_CMD_DFP_SET_AUDIO_ENABLE && calls[0].payload[8] == 0U);
+    assert(hs.hw_audio_cleanup_mask == 0U && hs.hw_audio_cleanup_dpy_id == 0U);
+
+    /* 6. Failed disable control retains pending cleanup bit until retried. */
+    commit.dpy_id = 0x00000100U;
+    commit.connector_type = NV_RS_KMS_CONN_HDMI;
+    call_count = 0;
+    kms_audio_enable_head(&dev, 0, &hs, &commit);
+    assert(hs.hw_audio_active);
+
+    call_count = 0;
+    fail_cmd = NV0073_CMD_SPECIFIC_SET_HDMI_AUDIO_MUTESTREAM;
+    kms_audio_disable_head(&dev, &hs, false);
+    assert(!hs.hw_audio_active);
+    assert(hs.hw_audio_cleanup_mask == NV_KMS_AUDIO_CLEANUP_MUTE);
+    assert(hs.hw_audio_cleanup_dpy_id == 0x00000100U);
+
+    fail_cmd = 0U;
+    call_count = 0;
+    kms_audio_disable_head(&dev, &hs, false);
+    assert(call_count == 1 && calls[0].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_AUDIO_MUTESTREAM && calls[0].payload[8] == 1U);
+    assert(hs.hw_audio_cleanup_mask == 0U && hs.hw_audio_cleanup_dpy_id == 0U);
 
     return 0;
 }

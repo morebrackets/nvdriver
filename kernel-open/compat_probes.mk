@@ -176,3 +176,8 @@ endif
 ifeq ($(shell grep -Eq 'struct mutex[[:space:]]+eld_mutex;' $(srctree)/include/drm/drm_connector.h 2>/dev/null && echo y),y)
 ccflags-y += -DNV_RS_HAVE_DRM_CONN_ELD_MUTEX
 endif
+
+# struct drm_display_info::has_audio was introduced in Linux 6.5
+ifeq ($(shell grep -Eq 'bool[[:space:]]+has_audio;' $(srctree)/include/drm/drm_connector.h 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO
+endif

@@ -261,6 +261,17 @@ int main(void)
     assert(calls[0].cmd == NV0073_CMD_DFP_SET_ELD_AUDIO_CAPS && rd32(calls[0].payload + 0x70) == 1U); /* PD=1, ELDV=0 */
     assert(calls[1].cmd == NV0073_CMD_DP_SET_AUDIO_MUTESTREAM && rd32(calls[1].payload + 8) == 1U);
     assert(calls[2].cmd == NV0073_CMD_DFP_SET_AUDIO_ENABLE && calls[2].payload[8] == 0U);
+    /* Pre-modeset kept PD=1, so the final PD=0 obligation remains pending until
+     * replacement succeeds or a final disable sends ctrl=0. */
+    assert(hs.hw_audio_cleanup_mask == NV_KMS_AUDIO_CLEANUP_ELD);
+    assert(hs.hw_audio_cleanup_dpy_id == 0x00000200U);
+
+    /* If replacement fails before kms_audio_enable_head, later final disable sends PD=0. */
+    call_count = 0;
+    kms_audio_disable_head(&dev, &hs, false);
+    assert(call_count == 1);
+    assert(calls[0].cmd == NV0073_CMD_DFP_SET_ELD_AUDIO_CAPS && rd32(calls[0].payload + 0x70) == 0U); /* PD=0, ELDV=0 */
+    assert(hs.hw_audio_cleanup_mask == 0U && hs.hw_audio_cleanup_dpy_id == 0U);
 
     /* 4. eDP and DVI must never enable audio. */
     call_count = 0;

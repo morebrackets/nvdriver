@@ -4037,10 +4037,14 @@ static void kms_audio_disable_head(struct nv_rs_kms_device *dev,
 	/* Stock nvkms-hdmi.c:nvHdmiDpEnableDisableAudio(FALSE): invalidate ELD
 	 * first (PD=1,ELDV=0 pre-modeset or PD=0,ELDV=0 on power-off/detach),
 	 * then mute/disable stream on DP or mute stream on HDMI. Clear each
-	 * pending bit only once RM confirms it so failed controls are retried. */
+	 * pending bit only once RM confirms it so failed controls are retried.
+	 * During pre-modeset (`pre_modeset == true`), PD stays asserted (ctrl=1),
+	 * so retain NV_KMS_AUDIO_CLEANUP_ELD until either kms_audio_enable_head
+	 * succeeds or a final disable sends ctrl=0 (PD=0,ELDV=0). */
 	if ((mask & NV_KMS_AUDIO_CLEANUP_ELD) &&
 	    kms_set_eld_audio_caps_gsp(dev, dpy_id, NULL, 0U, 0U,
-				       pre_modeset ? 0x1U : 0x0U, 0U) == 0U)
+				       pre_modeset ? 0x1U : 0x0U, 0U) == 0U &&
+	    !pre_modeset)
 		mask &= ~NV_KMS_AUDIO_CLEANUP_ELD;
 
 	if (conn_type == NV_RS_KMS_CONN_DP) {

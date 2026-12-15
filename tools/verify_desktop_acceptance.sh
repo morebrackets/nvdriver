@@ -123,9 +123,36 @@ has_nvidia_vaapi_backend() {
     return 1
 }
 
+find_nvidia_render_node() {
+    if [ -n "${EXPECTED_RENDER_NODE:-}" ]; then
+        printf '%s\n' "${EXPECTED_RENDER_NODE}"
+        return 0
+    fi
+    local card rnode
+    if card="$(find_nvidia_drm_card)"; then
+        for rnode in "${DRM_SYSFS_ROOT}/${card}/device/drm"/renderD*; do
+            [ -e "$rnode" ] || continue
+            printf '/dev/dri/%s\n' "$(basename -- "$rnode")"
+            return 0
+        done
+    fi
+    return 1
+}
+
+driver_health_ok() {
+    local taint stuck
+    taint="$(cat /proc/sys/kernel/tainted 2>/dev/null || echo 0)"
+    # Bit 7 (128): kernel died / oopsed (TAINT_DIE).
+    if [ $((taint & 128)) -ne 0 ]; then
+        return 1
+    fi
+    stuck="$(ps -eo stat,comm,wchan:32 2>/dev/null | awk '$1 ~ /^D/ && ($2 ~ /nv_open_q|nvidia/) && !($2 ~ /^nvidia_rs_rt/ && $3 == "nv_rs_runtime_park_wait")')"
+    [ -z "${stuck}" ]
+}
+
 run_vaapi_probe() {
-    local out
-    out="$(LIBVA_DRIVER_NAME=nvidia NVD_BACKEND=direct timeout 15 vainfo --display drm --device /dev/dri/renderD128 2>&1)" || return $?
+    local render_node="$1" out
+    out="$(LIBVA_DRIVER_NAME=nvidia NVD_BACKEND=direct timeout 15 vainfo --display drm --device "${render_node}" 2>&1)" || return $?
     printf '%s\n' "${out}" >&2
     grep -qE 'VAProfileH264|VAProfileHEVC|VAProfileAV1' <<<"${out}"
 }
@@ -342,35 +369,37 @@ else
 fi
 
 echo "=== 5b. VA-API hardware video decode (NVDEC) ==="
+NV_RENDER_NODE="$(find_nvidia_render_node || true)"
 if [ "${REQUIRE_VAAPI}" = "1" ] || {
     command -v vainfo >/dev/null 2>&1 &&
-    [ -e /dev/dri/renderD128 ] &&
+    [ -n "${NV_RENDER_NODE}" ] &&
+    [ -e "${NV_RENDER_NODE}" ] &&
     has_nvidia_vaapi_backend
 }; then
     if [ "${GPU_PROBE_ABORTED}" -ne 0 ]; then
         echo "FAIL: vaapi_nvdec_profiles (skipped after earlier GPU probe failure/timeout)"
         FAIL=$((FAIL + 1))
-    elif command -v vainfo >/dev/null 2>&1 && [ -e /dev/dri/renderD128 ]; then
-        # Run without tripping GPU_PROBE_ABORTED unless the probe timed out (rc=124),
-        # so an ordinary VA-API backend mismatch never hides CUDA coexistence.
+    elif command -v vainfo >/dev/null 2>&1 && [ -n "${NV_RENDER_NODE}" ] && [ -e "${NV_RENDER_NODE}" ]; then
+        # Run without tripping GPU_PROBE_ABORTED on a benign backend/profile mismatch,
+        # but re-check driver health and abort subsequent GPU probes on timeout or oops/D-state.
         vaapi_rc=0
-        run_vaapi_probe || vaapi_rc=$?
+        run_vaapi_probe "${NV_RENDER_NODE}" || vaapi_rc=$?
         if [ "${vaapi_rc}" -eq 0 ]; then
             echo "PASS: vaapi_nvdec_profiles"
             PASS=$((PASS + 1))
         else
-            echo "FAIL: vaapi_nvdec_profiles (rc=${vaapi_rc})"
+            echo "FAIL: vaapi_nvdec_profiles (rc=${vaapi_rc}, device=${NV_RENDER_NODE})"
             FAIL=$((FAIL + 1))
-            if [ "${vaapi_rc}" -eq 124 ]; then
+            if [ "${vaapi_rc}" -eq 124 ] || ! driver_health_ok; then
                 GPU_PROBE_ABORTED=1
             fi
         fi
     else
-        echo "FAIL: vaapi_nvdec_profiles (REQUIRE_VAAPI=1 but vainfo or /dev/dri/renderD128 missing)"
+        echo "FAIL: vaapi_nvdec_profiles (REQUIRE_VAAPI=1 but vainfo or NVIDIA render node missing)"
         FAIL=$((FAIL + 1))
     fi
 else
-    echo "SKIP: vainfo, /dev/dri/renderD128, or NVIDIA VA-API backend (nvidia_drv_video.so) absent"
+    echo "SKIP: vainfo, NVIDIA render node, or NVIDIA VA-API backend (nvidia_drv_video.so) absent"
 fi
 
 echo "=== 5c. HDMI/DP audio ELD presence ==="

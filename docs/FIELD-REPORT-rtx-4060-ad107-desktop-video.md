@@ -3,7 +3,7 @@
 - **Date:** 2026-12-15
 - **Hardware:** NVIDIA GeForce RTX 4060 (`AD107`, `10de:2882`, rev `a1`, `PMC_BOOT_0=0x197000a1`, 8 GiB VRAM, 8 GiB BAR1 / ReBAR enabled) + AD107 HDA Audio (`10de:22be`) in IOMMU group 16 (`0000:2b:00.0` + `0000:2b:00.1`), connected via `HDMI-A-2` to `LG ULTRAWIDE` (`3440x1440`, 256-byte EDID, 23 modes).
 - **Host / Guest OS:** Ubuntu 26.10, Linux `7.3.0-15-generic`, userspace `libnvidia-*-580-server` `580.196.07`, GSP-RM `580.196.07`.
-- **Execution environment (`[O]`):** Disposable QEMU/KVM VFIO guest (`tools/vm/run_vfio_guest.py --bdf 0000:2b:00.0 --driver rust --rombar-off --pass-audio`) driving the real physical RTX 4060, HDA audio function, and physical HDMI monitor. (Bare-metal host has UEFI Secure Boot enabled; bare-metal boot requires signing the built modules with the enrolled MOK key and was not run here.)
+- **Execution environment (`[O]`):** Disposable QEMU/KVM VFIO guest (`tools/vm/run_vfio_guest.py --bdf 0000:2b:00.0 --driver rust --rombar-off --pass-audio`, with `--pass-audio` merged in PR #1665 / `865ae8f8`) driving the real physical RTX 4060, HDA audio function, and physical HDMI monitor. (Bare-metal host has UEFI Secure Boot enabled; bare-metal boot requires signing the built modules with the enrolled MOK key and was not run here.)
 - **Driver stack tested:** Standalone Stage 2 (`nvidia_rs.ko` + `nvidia_rs_modeset.ko` + `nvidia_rs_drm.ko modeset=1 fbdev=1`) with the 7 desktop-video branches stacked on `ac1dd0bb`.
 
 ## `[O]` Verbatim Physical-Silicon Results (VFIO Guest)

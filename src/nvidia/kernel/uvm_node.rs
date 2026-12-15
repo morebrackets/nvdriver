@@ -3028,68 +3028,6 @@ pub unsafe extern "C" fn nv_rs_uvm_service_replayable_faults(
     }
 }
 
-/// Polls and W1C-clears a latched GV100 non-replayable HUB MMU fault (`0x100e4c..0x100e60`)
-/// under `nv_rs_rmapi_node_lock()`.
-///
-/// # Safety
-/// Caller holds `nv_rs_rmapi_node_lock()`; non-null output pointers must be writable.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_uvm_poll_non_replayable_mmu_fault(
-    gpu_id_out: *mut u32,
-    inst_ptr_out: *mut u64,
-    fault_va_out: *mut u64,
-    fault_info_out: *mut u32,
-    fault_status_out: *mut u32,
-) -> bool {
-    unsafe {
-        if !gpu_id_out.is_null() {
-            ptr::write(gpu_id_out, 0);
-        }
-        if !inst_ptr_out.is_null() {
-            ptr::write(inst_ptr_out, 0);
-        }
-        if !fault_va_out.is_null() {
-            ptr::write(fault_va_out, 0);
-        }
-        if !fault_info_out.is_null() {
-            ptr::write(fault_info_out, 0);
-        }
-        if !fault_status_out.is_null() {
-            ptr::write(fault_status_out, 0);
-        }
-        if let Some((gpu_id, fault)) = rmapi_node::poll_non_replayable_mmu_fault() {
-            if !gpu_id_out.is_null() {
-                ptr::write(gpu_id_out, gpu_id);
-            }
-            if !inst_ptr_out.is_null() {
-                ptr::write(inst_ptr_out, fault.inst_ptr);
-            }
-            if !fault_va_out.is_null() {
-                ptr::write(fault_va_out, fault.fault_va);
-            }
-            if !fault_info_out.is_null() {
-                ptr::write(fault_info_out, fault.fault_info);
-            }
-            if !fault_status_out.is_null() {
-                ptr::write(fault_status_out, fault.fault_status);
-            }
-            true
-        } else {
-            false
-        }
-    }
-}
-
-/// W1C-clears `MMU_FAULT_STATUS.VALID` (`0x100e60`) on `gpu_id` after non-replayable fault
-/// recovery completes without requesting a retry.
-///
-/// # Safety
-/// Caller holds `nv_rs_rmapi_node_lock()`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_uvm_ack_non_replayable_mmu_fault(gpu_id: u32) {
-    unsafe { rmapi_node::ack_non_replayable_mmu_fault(gpu_id) }
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_uvm_file_size() -> usize {
     mem::size_of::<UvmFile>()

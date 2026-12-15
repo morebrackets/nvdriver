@@ -54,17 +54,6 @@ extern u32 nv_rs_uvm_service_replayable_faults(u32 *pages_mapped_out, u32 *repla
                                                u32 *cancelled_gpu_id_out,
                                                u64 *cancelled_inst_ptr_out,
                                                u64 *cancelled_va_out);
-extern bool nv_rs_uvm_poll_non_replayable_mmu_fault(u32 *gpu_id_out,
-                                                    u64 *inst_ptr_out,
-                                                    u64 *fault_va_out,
-                                                    u32 *fault_info_out,
-                                                    u32 *fault_status_out);
-extern void nv_rs_uvm_ack_non_replayable_mmu_fault(u32 gpu_id);
-extern u32 nv_rs_rmapi_rc_recover_fault(u32 gpu_id, u64 inst_ptr, u32 xid_code,
-                                        u32 *ch_out, u32 *tsg_out, u32 *diag_out);
-extern u32 nv_rs_rmapi_rc_recover_non_replayable_fault(u32 gpu_id, u64 inst_ptr, u32 xid_code,
-                                                       u32 *ch_out, u32 *tsg_out, u32 *diag_out,
-                                                       bool *retry_out);
 
 static DEFINE_MUTEX(nv_rs_uvm_lock);
 /* Acquire the RM node lock before nv_rs_uvm_lock when changing GPU state. It protects the
@@ -148,20 +137,12 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
     u32 cancelled_gpu_id = 0;
     u64 cancelled_inst_ptr = 0;
     u64 cancelled_va = 0;
-    bool nr_fault = false;
-    bool nr_retry = false;
-    u32 nr_gpu_id = 0;
-    u64 nr_inst_ptr = 0;
-    u64 nr_va = 0;
-    u32 nr_info = 0;
-    u32 nr_status = 0;
     (void)work;
     if (!atomic_read(&nv_rs_uvm_fault_poll_active))
         return;
     /* only tried: the RM API side may stop this worker while it holds the lock (same order as elsewhere) */
     if (nv_rs_rmapi_node_trylock()) {
         u32 chid = 0, tsg_id = 0, diag[3] = {0, 0, 0}, notified = 0;
-        u32 nr_chid = 0, nr_tsg_id = 0, nr_diag[3] = {0, 0, 0}, nr_notified = 0;
         if (mutex_trylock(&nv_rs_uvm_lock)) {
             raw = nv_rs_uvm_service_replayable_faults(&mapped, &replays,
                                                       &cancelled_gpu_id,
@@ -169,21 +150,11 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
                                                       &cancelled_va);
             mutex_unlock(&nv_rs_uvm_lock);
         }
-        /* Capture any latched non-replayable fault BEFORE running either recovery so
-         * replayable cancellation recovery cannot clear 0x100e60 VALID first. */
-        nr_fault = nv_rs_uvm_poll_non_replayable_mmu_fault(&nr_gpu_id, &nr_inst_ptr,
-                                                           &nr_va, &nr_info, &nr_status);
         if (cancelled_inst_ptr != 0) {
+            extern u32 nv_rs_rmapi_rc_recover_fault(u32 gpu_id, u64 inst_ptr, u32 xid_code,
+                                                    u32 *ch_out, u32 *tsg_out, u32 *diag_out);
             notified = nv_rs_rmapi_rc_recover_fault(cancelled_gpu_id, cancelled_inst_ptr,
                                                     31, &chid, &tsg_id, diag);
-        }
-        if (nr_fault) {
-            if (nr_inst_ptr != 0) {
-                nr_notified = nv_rs_rmapi_rc_recover_non_replayable_fault(
-                    nr_gpu_id, nr_inst_ptr, 31, &nr_chid, &nr_tsg_id, nr_diag, &nr_retry);
-            }
-            if (!nr_retry)
-                nv_rs_uvm_ack_non_replayable_mmu_fault(nr_gpu_id);
         }
         nv_rs_rmapi_node_unlock();
         if (raw > 0) {
@@ -197,15 +168,6 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
                    chid, tsg_id, (unsigned long long)cancelled_va,
                    (unsigned long long)cancelled_inst_ptr, notified,
                    diag[0], diag[1], diag[2]);
-        }
-        if (nr_fault && !nr_retry) {
-            pr_err_ratelimited(
-                "NVRM: Xid (PCI:%04x:%02x:%02x.0): 31, non-replayable MMU fault Channel %08x, TSG %u, FaultVA 0x%llx info=0x%x status=0x%x (inst=0x%llx notified=%u gr_st=0x%x ctx=0x%x eng=0x%x)\n",
-                (nr_gpu_id >> 16) & 0xffffu, (nr_gpu_id >> 8) & 0xffu,
-                nr_gpu_id & 0xffu, nr_chid, nr_tsg_id,
-                (unsigned long long)nr_va, nr_info, nr_status,
-                (unsigned long long)nr_inst_ptr, nr_notified,
-                nr_diag[0], nr_diag[1], nr_diag[2]);
         }
     }
     if (atomic_read(&nv_rs_uvm_fault_poll_active))

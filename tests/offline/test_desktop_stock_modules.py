@@ -130,6 +130,50 @@ class DesktopStockModulesTests(unittest.TestCase):
                 )
                 self.assertEqual(proc.returncode, expected_rc, (hook, stock_dir, proc.stderr))
 
+    def test_stock_580_ko_requires_matched_pair_in_same_tree(self) -> None:
+        release_sh = Path(__file__).resolve().parents[2] / "tools/desktop_release.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            # Split layout: modeset in nvidia-580-open, drm in nvidia-580srv-open -> must NOT mix.
+            (work / "modules/test-kernel/kernel/nvidia-580-open").mkdir(parents=True)
+            (work / "modules/test-kernel/kernel/nvidia-580srv-open").mkdir(parents=True)
+            (work / "modules/test-kernel/kernel/nvidia-580-open/nvidia-modeset.ko.zst").touch()
+            (work / "modules/test-kernel/kernel/nvidia-580srv-open/nvidia-drm.ko.zst").touch()
+            proc = subprocess.run(
+                ["bwrap", "--unshare-all", "--die-with-parent", "--cap-drop", "ALL",
+                 "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+                 "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+                 "--ro-bind", str(work / "modules"), "/usr/lib/modules",
+                 "--ro-bind", str(release_sh), "/release.sh",
+                 "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
+                 "/bin/bash", "-c",
+                 '. /release.sh; nv_rs_stock_580_ko test-kernel nvidia-modeset; nv_rs_stock_580_ko test-kernel nvidia-drm'],
+                capture_output=True, text=True, timeout=5, check=True,
+            )
+            lines = proc.stdout.splitlines()
+            self.assertEqual(lines, [
+                "/lib/modules/test-kernel/kernel/nvidia-580-open/nvidia-modeset.ko",
+                "/lib/modules/test-kernel/kernel/nvidia-580-open/nvidia-drm.ko",
+            ])
+
+            # Adding nvidia-modeset.ko.zst to nvidia-580srv-open completes that tree -> both come from it.
+            (work / "modules/test-kernel/kernel/nvidia-580srv-open/nvidia-modeset.ko.zst").touch()
+            proc2 = subprocess.run(
+                ["bwrap", "--unshare-all", "--die-with-parent", "--cap-drop", "ALL",
+                 "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+                 "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+                 "--ro-bind", str(work / "modules"), "/usr/lib/modules",
+                 "--ro-bind", str(release_sh), "/release.sh",
+                 "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
+                 "/bin/bash", "-c",
+                 '. /release.sh; nv_rs_stock_580_ko test-kernel nvidia-modeset; nv_rs_stock_580_ko test-kernel nvidia-drm'],
+                capture_output=True, text=True, timeout=5, check=True,
+            )
+            self.assertEqual(proc2.stdout.splitlines(), [
+                "/lib/modules/test-kernel/kernel/nvidia-580srv-open/nvidia-modeset.ko.zst",
+                "/lib/modules/test-kernel/kernel/nvidia-580srv-open/nvidia-drm.ko.zst",
+            ])
+
 
 if __name__ == "__main__":
     unittest.main()

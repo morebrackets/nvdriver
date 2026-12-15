@@ -102,6 +102,19 @@ if nv_rs_hook_differs "${NV_RS_FORM}" "${DRIVER_VER}"; then
     exit 1
 fi
 if [ "${NV_RS_FORM}" = 580 ]; then
+    if [ "${STOCK_MODESET_DIR}" != "${STOCK_DRM_DIR}" ]; then
+        echo "error: stock nvidia-modeset (kernel/${STOCK_MODESET_DIR}) and nvidia-drm" \
+            "(kernel/${STOCK_DRM_DIR}) come from different trees; refusing to mix releases." >&2
+        exit 1
+    fi
+    STOCK_MODESET_VER="$(modinfo -F version "${STOCK_MODESET}" 2>/dev/null || true)"
+    STOCK_DRM_VER="$(modinfo -F version "${STOCK_DRM}" 2>/dev/null || true)"
+    if [ -n "${STOCK_MODESET_VER}" ] && [ -n "${STOCK_DRM_VER}" ] && \
+       [ "${STOCK_MODESET_VER}" != "${STOCK_DRM_VER}" ]; then
+        echo "error: stock nvidia-modeset (${STOCK_MODESET_VER}) and nvidia-drm (${STOCK_DRM_VER})" \
+            "versions differ; refusing to tear down the running desktop." >&2
+        exit 1
+    fi
     for stock_dir in "${STOCK_MODESET_DIR}" "${STOCK_DRM_DIR}"; do
         if nv_rs_hook_missing_580_dir "${stock_dir}"; then
             echo "error: the installed boot hook (${NV_RS_BOOT_HOOK}) does not resolve stock modules under" \

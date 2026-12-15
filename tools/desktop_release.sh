@@ -20,17 +20,28 @@ NV_RS_RELEASE_DEFAULT=580.178.04
 
 # A 580 stock module at its canonical path, in whatever compression form is installed (the canonical .ko path when
 # none is, so diagnostics name it). Checks Ubuntu's desktop (`nvidia-580-open`), server (`nvidia-580srv-open`),
-# and proprietary (`nvidia-580`, `nvidia-580srv`) 580 module trees in order.
+# and proprietary (`nvidia-580`, `nvidia-580srv`) 580 module trees in order, requiring a single tree to contain
+# BOTH nvidia-modeset and nvidia-drm so Stage 1 never mixes modules across mismatched package releases.
 nv_rs_stock_580_ko() { # nv_rs_stock_580_ko KVER MODULE
-    local dir base path
+    local dir base path modeset_ok drm_ok
     for dir in nvidia-580-open nvidia-580srv-open nvidia-580 nvidia-580srv; do
-        base="/lib/modules/$1/kernel/${dir}/$2.ko"
-        for path in "$base"{,.zst,.xz,.gz}; do
-            if [ -f "$path" ]; then
-                printf '%s\n' "$path"
-                return
-            fi
+        modeset_ok=0
+        drm_ok=0
+        for path in "/lib/modules/$1/kernel/${dir}/nvidia-modeset.ko"{,.zst,.xz,.gz}; do
+            if [ -f "$path" ]; then modeset_ok=1; break; fi
         done
+        for path in "/lib/modules/$1/kernel/${dir}/nvidia-drm.ko"{,.zst,.xz,.gz}; do
+            if [ -f "$path" ]; then drm_ok=1; break; fi
+        done
+        if [ "${modeset_ok}" = 1 ] && [ "${drm_ok}" = 1 ]; then
+            base="/lib/modules/$1/kernel/${dir}/$2.ko"
+            for path in "$base"{,.zst,.xz,.gz}; do
+                if [ -f "$path" ]; then
+                    printf '%s\n' "$path"
+                    return
+                fi
+            done
+        fi
     done
     printf '/lib/modules/%s/kernel/nvidia-580-open/%s.ko\n' "$1" "$2"
 }

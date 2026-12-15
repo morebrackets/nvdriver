@@ -382,6 +382,7 @@ pub(crate) struct KcbQueue<const N: usize> {
     ring: [core::cell::UnsafeCell<PendingKernelCb>; N],
     head: AtomicU32,
     tail: AtomicU32,
+    reserved: AtomicU32,
     lock: AtomicBool,
     draining: AtomicBool,
     stopped: AtomicBool,
@@ -414,6 +415,7 @@ impl<const N: usize> KcbQueue<N> {
             }; N],
             head: AtomicU32::new(0),
             tail: AtomicU32::new(0),
+            reserved: AtomicU32::new(0),
             lock: AtomicBool::new(false),
             draining: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
@@ -440,15 +442,18 @@ impl<const N: usize> KcbQueue<N> {
         self.lock.store(false, Ordering::Release);
     }
 
-    /// Remaining free slots in the deferred `0x78`/`0x7e` kernel callback ring.
+    /// Remaining unreserved free slots in the deferred `0x78`/`0x7e` kernel callback ring.
     pub(crate) fn free_slots(&self) -> usize {
         if self.stopped.load(Ordering::Acquire) {
             return 0;
         }
-        let tail = self.tail.load(Ordering::Acquire);
-        let head = self.head.load(Ordering::Acquire);
+        self.lock_kcb();
+        let tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Relaxed);
         let used = tail.wrapping_sub(head) as usize;
-        N.saturating_sub(used)
+        let reserved = self.reserved.load(Ordering::Relaxed) as usize;
+        self.unlock_kcb();
+        N.saturating_sub(used.saturating_add(reserved))
     }
 
     /// True once kernel-callback delivery has been stopped for GPU teardown.
@@ -456,13 +461,75 @@ impl<const N: usize> KcbQueue<N> {
         self.stopped.load(Ordering::Acquire)
     }
 
-    /// Queues a `0x78`/`0x7e` kernel callback for post-lock delivery.
+    /// Reserves one slot for an armed callback waiter while leaving at least `headroom`
+    /// unreserved slots for RM-serialized producers. Guarantees that [`Self::queue_reserved`]
+    /// can never fail on normal completion or GPU teardown, even across repeated slot reuses.
+    pub(crate) fn try_reserve(&self, headroom: usize) -> bool {
+        self.lock_kcb();
+        if self.stopped.load(Ordering::Acquire) {
+            self.unlock_kcb();
+            return false;
+        }
+        let tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Relaxed);
+        let used = tail.wrapping_sub(head) as usize;
+        let reserved = self.reserved.load(Ordering::Relaxed) as usize;
+        if used
+            .saturating_add(reserved)
+            .saturating_add(1)
+            .saturating_add(headroom)
+            > N
+        {
+            self.unlock_kcb();
+            return false;
+        }
+        self.reserved.store((reserved + 1) as u32, Ordering::Relaxed);
+        self.unlock_kcb();
+        true
+    }
+
+    /// Releases a previously reserved slot when a waiter retires without queueing to this ring.
+    pub(crate) fn release_reserve(&self) {
+        self.lock_kcb();
+        let reserved = self.reserved.load(Ordering::Relaxed);
+        if reserved > 0 {
+            self.reserved.store(reserved - 1, Ordering::Relaxed);
+        }
+        self.unlock_kcb();
+    }
+
+    /// Consumes a previously reserved slot and queues `cb` atomically (`reserved -= 1`, `used += 1`),
+    /// preserving `used + reserved <= N` so delivery cannot fail on a full ring.
+    pub(crate) fn queue_reserved(&self, cb: PendingKernelCb) -> bool {
+        self.lock_kcb();
+        let reserved = self.reserved.load(Ordering::Relaxed);
+        if reserved > 0 {
+            self.reserved.store(reserved - 1, Ordering::Relaxed);
+        }
+        if self.stopped.load(Ordering::Acquire) {
+            self.unlock_kcb();
+            return false;
+        }
+        let tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Relaxed);
+        if tail.wrapping_sub(head) as usize >= N {
+            self.unlock_kcb();
+            return false;
+        }
+        unsafe {
+            *self.ring[(tail as usize) % N].get() = cb;
+        }
+        self.tail.store(tail.wrapping_add(1), Ordering::Release);
+        self.unlock_kcb();
+        true
+    }
+
+    /// Queues a `0x78`/`0x7e` kernel callback for post-lock delivery into unreserved capacity.
     pub(crate) fn queue(&self, cb: PendingKernelCb) -> bool {
         self.queue_with_reserve(cb, 0)
     }
 
-    /// Queues `cb` while leaving at least `reserve` free slots for higher-priority
-    /// (`nv_rs_rmapi_lock`-serialized or GPU-teardown) producers.
+    /// Queues `cb` into unreserved capacity while leaving at least `reserve` unreserved slots.
     pub(crate) fn queue_with_reserve(&self, cb: PendingKernelCb, reserve: usize) -> bool {
         self.lock_kcb();
         if self.stopped.load(Ordering::Acquire) {
@@ -472,7 +539,8 @@ impl<const N: usize> KcbQueue<N> {
         let tail = self.tail.load(Ordering::Relaxed);
         let head = self.head.load(Ordering::Relaxed);
         let used = tail.wrapping_sub(head) as usize;
-        if used.saturating_add(reserve) >= N {
+        let reserved = self.reserved.load(Ordering::Relaxed) as usize;
+        if used.saturating_add(reserved).saturating_add(reserve) >= N {
             self.unlock_kcb();
             return false;
         }
@@ -618,6 +686,7 @@ impl<const N: usize> KcbQueue<N> {
         self.lock_kcb();
         let tail = self.tail.load(Ordering::Relaxed);
         self.head.store(tail, Ordering::Release);
+        self.reserved.store(0, Ordering::Relaxed);
         self.unlock_kcb();
         while self.draining.load(Ordering::Acquire) || self.exec_active.load(Ordering::Acquire) {
             core::hint::spin_loop();

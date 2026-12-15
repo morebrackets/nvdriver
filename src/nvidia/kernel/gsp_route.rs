@@ -7909,6 +7909,7 @@ struct FastSemWaiter {
     cancel_requested: bool,
     direct_cb: bool,
     threshold_pending: bool,
+    kcb_reserved: bool,
     surf_slot: u16,
     semsurf_id: u32,
     gpu: u32,
@@ -7931,6 +7932,7 @@ impl FastSemWaiter {
         cancel_requested: false,
         direct_cb: false,
         threshold_pending: false,
+        kcb_reserved: false,
         surf_slot: 0,
         semsurf_id: 0,
         gpu: 0,
@@ -8360,7 +8362,13 @@ fn unpublish_fast_semsurf_matching<F: Fn(&FastSemSurf) -> bool>(
                             ev_data: [0, 0],
                             ev_data_words: 0,
                         };
-                        if crate::ga10x_events::SEMSURF_KCB.queue(cb) {
+                        let queued = if waiters[w_idx].kcb_reserved {
+                            waiters[w_idx].kcb_reserved = false;
+                            crate::ga10x_events::SEMSURF_KCB.queue_reserved(cb)
+                        } else {
+                            crate::ga10x_events::SEMSURF_KCB.queue(cb)
+                        };
+                        if queued {
                             queued_teardown_kcb = true;
                         }
                     }
@@ -8884,6 +8892,10 @@ fn rearm_fast_semsurf_thresholds(gpu_filter: Option<u32>, os: &mut dyn FastSemSu
 
 #[inline]
 fn retire_fast_semsurf_waiter(w: &mut FastSemWaiter) {
+    if w.kcb_reserved {
+        w.kcb_reserved = false;
+        crate::ga10x_events::SEMSURF_KCB.release_reserve();
+    }
     w.active = false;
     w.firing = false;
     w.satisfied = false;
@@ -9181,12 +9193,9 @@ fn pump_fast_semsurf_waiters_inner(
                             w.callback_arg,
                         ))
                     } else {
-                        w.active = false;
-                        w.firing = false;
-                        w.satisfied = false;
-                        w.cancel_requested = false;
-                        FAST_SEMSURF_WAITER_COUNT
-                            .fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
+                        // Surface is being unpublished: leave waiter retirement (and GPU-teardown
+                        // completion notification) to `unpublish_fast_semsurf_matching`, which
+                        // holds an INFLIGHT pin until it retires all waiters on this slot.
                         None
                     }
                 }
@@ -9251,11 +9260,7 @@ fn pump_fast_semsurf_waiters_inner(
                         w.firing = true;
                         w.cancel_requested = false;
                     } else {
-                        w.active = false;
-                        w.satisfied = false;
-                        w.cancel_requested = false;
-                        FAST_SEMSURF_WAITER_COUNT
-                            .fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
+                        retire_fast_semsurf_waiter(w);
                     }
                     (true, do_write, hold)
                 } else {
@@ -9324,12 +9329,20 @@ fn pump_fast_semsurf_waiters_inner(
                     KcbQueueOutcome::Queued
                 };
                 #[cfg(not(test))]
-                let outcome = if crate::ga10x_events::SEMSURF_KCB
-                    .queue_with_reserve(cb, MAX_FAST_SEMSURF_WAITERS + RM_DEFERRED_KCB_RESERVE)
-                {
-                    KcbQueueOutcome::Queued
-                } else {
-                    KcbQueueOutcome::Full
+                let outcome = {
+                    let _guard = FastSemSurfLockGuard::acquire();
+                    let w = unsafe { &mut (*core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS))[i] };
+                    let queued = if w.active && w.order == order && w.kcb_reserved {
+                        w.kcb_reserved = false;
+                        crate::ga10x_events::SEMSURF_KCB.queue_reserved(cb)
+                    } else {
+                        crate::ga10x_events::SEMSURF_KCB.queue(cb)
+                    };
+                    if queued {
+                        KcbQueueOutcome::Queued
+                    } else {
+                        KcbQueueOutcome::Full
+                    }
                 };
                 match outcome {
                     KcbQueueOutcome::Queued => {
@@ -9352,11 +9365,7 @@ fn pump_fast_semsurf_waiters_inner(
                 let _guard = FastSemSurfLockGuard::acquire();
                 let w = unsafe { &mut (*core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS))[i] };
                 if w.active && w.order == order {
-                    w.active = false;
-                    w.firing = false;
-                    w.satisfied = false;
-                    w.cancel_requested = false;
-                    FAST_SEMSURF_WAITER_COUNT.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
+                    retire_fast_semsurf_waiter(w);
                 }
             }
             update_fast_semsurf_threshold(pin.idx, &pin.rec, index, os);
@@ -9564,30 +9573,49 @@ fn fast_semsurf_control_with(
                         i += 1;
                     }
                     if let Some(s) = slot {
-                        let w = &mut waiters[s];
-                        w.active = true;
-                        w.firing = false;
-                        w.satisfied = false;
-                        w.cancel_requested = false;
-                        w.direct_cb = direct_cb;
-                        w.threshold_pending = false;
-                        w.surf_slot = pin.idx as u16;
-                        w.semsurf_id = pin.rec.semsurf_id;
-                        w.gpu = pin.rec.gpu;
-                        w.client = h_client;
-                        w.handle = h_semsurf;
-                        w.index = index;
-                        w.wait_val = wait_val;
-                        w.new_val = new_val;
-                        w.notify_handle = notify_handle;
-                        w.callback_fn = callback_fn;
-                        w.callback_arg = callback_arg;
-                        w.order = my_order;
-                        FAST_SEMSURF_THRESHOLD_GEN[pin.idx]
-                            .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-                        FAST_SEMSURF_WAITER_COUNT
-                            .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-                        InsertFastWaiter::Inserted(s)
+                        let kcb_reserved = if callback_fn != 0 {
+                            if !crate::ga10x_events::SEMSURF_KCB
+                                .try_reserve(RM_DEFERRED_KCB_RESERVE)
+                            {
+                                FAST_SEMSURF_WAITERS_OVERFLOWED
+                                    .store(true, core::sync::atomic::Ordering::Release);
+                                slot = None;
+                                false
+                            } else {
+                                true
+                            }
+                        } else {
+                            false
+                        };
+                        if let Some(s) = slot {
+                            let w = &mut waiters[s];
+                            w.active = true;
+                            w.firing = false;
+                            w.satisfied = false;
+                            w.cancel_requested = false;
+                            w.direct_cb = direct_cb;
+                            w.threshold_pending = false;
+                            w.kcb_reserved = kcb_reserved;
+                            w.surf_slot = pin.idx as u16;
+                            w.semsurf_id = pin.rec.semsurf_id;
+                            w.gpu = pin.rec.gpu;
+                            w.client = h_client;
+                            w.handle = h_semsurf;
+                            w.index = index;
+                            w.wait_val = wait_val;
+                            w.new_val = new_val;
+                            w.notify_handle = notify_handle;
+                            w.callback_fn = callback_fn;
+                            w.callback_arg = callback_arg;
+                            w.order = my_order;
+                            FAST_SEMSURF_THRESHOLD_GEN[pin.idx]
+                                .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+                            FAST_SEMSURF_WAITER_COUNT
+                                .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+                            InsertFastWaiter::Inserted(s)
+                        } else {
+                            InsertFastWaiter::TableFull
+                        }
                     } else {
                         FAST_SEMSURF_WAITERS_OVERFLOWED
                             .store(true, core::sync::atomic::Ordering::Release);
@@ -9615,9 +9643,7 @@ fn fast_semsurf_control_with(
                     let w =
                         unsafe { &mut (*core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS))[w_slot] };
                     if w.active && !w.firing && w.order == my_order {
-                        w.active = false;
-                        FAST_SEMSURF_WAITER_COUNT
-                            .fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
+                        retire_fast_semsurf_waiter(w);
                         true
                     } else {
                         false
@@ -9647,11 +9673,7 @@ fn fast_semsurf_control_with(
                                     w.firing = true;
                                     w.cancel_requested = false;
                                 } else {
-                                    w.active = false;
-                                    w.satisfied = false;
-                                    w.cancel_requested = false;
-                                    FAST_SEMSURF_WAITER_COUNT
-                                        .fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
+                                    retire_fast_semsurf_waiter(w);
                                 }
                                 (true, do_write)
                             }
@@ -9672,12 +9694,7 @@ fn fast_semsurf_control_with(
                                             [w_slot]
                                     };
                                     if w.active && w.order == my_order {
-                                        w.active = false;
-                                        w.firing = false;
-                                        w.satisfied = false;
-                                        w.cancel_requested = false;
-                                        FAST_SEMSURF_WAITER_COUNT
-                                            .fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
+                                        retire_fast_semsurf_waiter(w);
                                     }
                                 }
                                 Err(ST_BUSY_RETRY) => {
@@ -9848,10 +9865,7 @@ fn poll_semsurf_waiters_and_queue(
             pass_fired = true;
         }
         loop {
-            let cap = crate::ga10x_events::SEMSURF_KCB
-                .free_slots()
-                .saturating_sub(MAX_FAST_SEMSURF_WAITERS)
-                .min(8);
+            let cap = crate::ga10x_events::SEMSURF_KCB.free_slots().min(8);
             if cap == 0 {
                 break;
             }
@@ -9880,8 +9894,7 @@ fn poll_semsurf_waiters_and_queue(
                         ev_data: [0, 0],
                         ev_data_words: 0,
                     };
-                    let _ = crate::ga10x_events::SEMSURF_KCB
-                        .queue_with_reserve(cb, MAX_FAST_SEMSURF_WAITERS);
+                    let _ = crate::ga10x_events::SEMSURF_KCB.queue(cb);
                 } else if f.os_file != 0 {
                     unsafe { nv_rs_rmapi_file_post(f.os_file) };
                 }
@@ -14016,8 +14029,7 @@ mod tests {
             let waiters = unsafe { &mut *core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS) };
             for w in waiters.iter_mut() {
                 if w.active && w.semsurf_id == 903 {
-                    w.active = false;
-                    FAST_SEMSURF_WAITER_COUNT.fetch_sub(1, Ordering::AcqRel);
+                    retire_fast_semsurf_waiter(w);
                 }
             }
         }
@@ -14099,8 +14111,7 @@ mod tests {
         {
             let _guard = FastSemSurfLockGuard::acquire();
             let waiters = unsafe { &mut *core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS) };
-            waiters[0].active = false;
-            FAST_SEMSURF_WAITER_COUNT.fetch_sub(1, Ordering::AcqRel);
+            retire_fast_semsurf_waiter(&mut waiters[0]);
         }
         assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 0);
     }
@@ -15211,5 +15222,43 @@ mod tests {
         assert_eq!(FIRED_COUNT.load(Ordering::Acquire), 1);
         assert_eq!(FIRED_ARG.load(Ordering::Acquire), 0xcc);
         assert_eq!(FIRED_STATUS.load(Ordering::Acquire), 0x0000_0059);
+
+        // 3. Repeated teardown rounds without draining SEMSURF_KCB never drop an admitted
+        //    waiter's teardown completion: once capacity + RM headroom is reached, new fast
+        //    callback registrations fall back to RM (`None`) until SEMSURF_KCB drains.
+        FIRED_COUNT.store(0, Ordering::Release);
+        let mut admitted = 0usize;
+        for round in 0..3u32 {
+            let mut s = surf;
+            s.gpu = 0x310 + round;
+            s.semsurf_id = 910 + round;
+            assert!(publish_fast_semsurf_entry(&s));
+            for slot_i in 0..MAX_FAST_SEMSURF_WAITERS {
+                reg[8..16].copy_from_slice(&((50 + slot_i) as u64).to_le_bytes());
+                if fast_semsurf_control_with(
+                    s.client,
+                    s.handle,
+                    0x00da_0003,
+                    &mut reg,
+                    false,
+                    &mut os,
+                ) == Some(0)
+                {
+                    admitted += 1;
+                } else {
+                    break;
+                }
+            }
+            unpublish_fast_semsurf_gpu(s.gpu);
+        }
+        // Capacity capped at 1024 - RM_DEFERRED_KCB_RESERVE (8) = 1016 across all rounds.
+        assert_eq!(admitted, 1024 - RM_DEFERRED_KCB_RESERVE);
+        assert_eq!(
+            crate::ga10x_events::SEMSURF_KCB.free_slots(),
+            RM_DEFERRED_KCB_RESERVE
+        );
+        crate::ga10x_events::SEMSURF_KCB.dispatch();
+        assert_eq!(FIRED_COUNT.load(Ordering::Acquire) as usize, admitted);
+        assert_eq!(crate::ga10x_events::SEMSURF_KCB.free_slots(), 1024);
     }
 }

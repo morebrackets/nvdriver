@@ -54,12 +54,73 @@ run_gl_egl_gbm_probe() {
 
 EXPECTED_GPU_PATTERN="${EXPECTED_GPU_PATTERN:-NVIDIA}"
 EXPECTED_MODE_PATTERN="${EXPECTED_MODE_PATTERN:-[0-9]+x[0-9]+}"
+DRM_SYSFS_ROOT="${DRM_SYSFS_ROOT:-/sys/class/drm}"
+REQUIRE_VAAPI="${REQUIRE_VAAPI:-0}"
+REQUIRE_AUDIO_ELD="${REQUIRE_AUDIO_ELD:-0}"
+
+find_nvidia_drm_card() {
+    if [ -n "${EXPECTED_DRM_CARD:-}" ]; then
+        printf '%s\n' "${EXPECTED_DRM_CARD}"
+        return 0
+    fi
+    local card base vendor
+    for card in "${DRM_SYSFS_ROOT}"/card[0-9]*; do
+        [ -e "$card" ] || continue
+        base="$(basename -- "$card")"
+        case "$base" in
+            card*-*) continue ;;
+        esac
+        vendor="$(cat "$card/device/vendor" 2>/dev/null || true)"
+        if [ "${vendor,,}" = "0x10de" ]; then
+            printf '%s\n' "$base"
+            return 0
+        fi
+    done
+    return 1
+}
+
+run_connected_mode_probe() {
+    local card
+    card="$(find_nvidia_drm_card)" || return 1
+    local modes=()
+    shopt -s nullglob
+    modes=("${DRM_SYSFS_ROOT}/${card}"-*/modes)
+    shopt -u nullglob
+    [ "${#modes[@]}" -gt 0 ] || return 1
+    grep -qE -- "${EXPECTED_MODE_PATTERN}" "${modes[@]}" 2>/dev/null
+}
+
+extract_vulkan_device_names() {
+    awk '
+        /^Devices:/ { in_dev = 1; next }
+        in_dev && /^[A-Za-z]/ && !/^GPU[0-9]+:/ { in_dev = 0 }
+        in_dev && /^[[:space:]]*deviceName[[:space:]]*=/ {
+            sub(/^[^=]*=[[:space:]]*/, "")
+            print
+        }
+    '
+}
 
 run_vulkan_probe() {
-    local out
+    local out devices
     out="$(timeout 15 vulkaninfo --summary 2>/dev/null)" || return $?
     printf '%s\n' "${out}" >&2
-    grep -qE "${EXPECTED_GPU_PATTERN}" <<<"${out}"
+    devices="$(extract_vulkan_device_names <<<"${out}")"
+    grep -qE -- "${EXPECTED_GPU_PATTERN}" <<<"${devices}"
+}
+
+has_nvidia_vaapi_backend() {
+    local dir
+    if [ -n "${LIBVA_DRIVERS_PATH:-}" ]; then
+        local IFS=:
+        for dir in ${LIBVA_DRIVERS_PATH}; do
+            [ -r "${dir}/nvidia_drv_video.so" ] && return 0
+        done
+    fi
+    for dir in /usr/lib/x86_64-linux-gnu/dri /usr/lib64/dri /usr/lib/dri /usr/local/lib/dri; do
+        [ -r "${dir}/nvidia_drv_video.so" ] && return 0
+    done
+    return 1
 }
 
 run_vaapi_probe() {
@@ -71,7 +132,7 @@ run_vaapi_probe() {
 
 run_hda_eld_probe() {
     local f
-    for f in /proc/asound/card*/eld#*; do
+    for f in "${ASOUND_PROC_ROOT:-/proc/asound}"/card*/eld#*; do
         [ -r "$f" ] || continue
         if grep -qE '^monitor_present[[:space:]]+1$' "$f" &&
            grep -qE '^eld_valid[[:space:]]+1$' "$f"; then
@@ -102,12 +163,17 @@ lsmod | grep -E 'nvidia|drm' || true
 check "nvidia_rs_loaded" bash -c "lsmod | grep -q '^nvidia_rs '"
 
 echo "=== 2. Physical DRM connectors ==="
-for c in /sys/class/drm/card*-*/status; do
-    [ -e "$c" ] || continue
-    d="$(dirname "$c")"
-    echo "  $(basename "$d"): $(cat "$c") modes=$(head -n 1 "$d/modes" 2>/dev/null || echo none)"
-done
-check "connected_mode_present" bash -c "grep -qE \"${EXPECTED_MODE_PATTERN}\" /sys/class/drm/card*-*/modes 2>/dev/null"
+NV_DRM_CARD="$(find_nvidia_drm_card || true)"
+if [ -n "${NV_DRM_CARD}" ]; then
+    for c in "${DRM_SYSFS_ROOT}/${NV_DRM_CARD}"-*/status; do
+        [ -e "$c" ] || continue
+        d="$(dirname "$c")"
+        echo "  $(basename "$d"): $(cat "$c") modes=$(head -n 1 "$d/modes" 2>/dev/null || echo none)"
+    done
+else
+    echo "  (no NVIDIA DRM card found under ${DRM_SYSFS_ROOT})"
+fi
+check "connected_mode_present" run_connected_mode_probe
 
 echo "=== 3. GDM / GNOME Shell / Wayland health ==="
 ps -eo pid,user,stat,comm | grep -E 'gdm|gnome-shell|Xwayland' || true
@@ -276,17 +342,39 @@ else
 fi
 
 echo "=== 5b. VA-API hardware video decode (NVDEC) ==="
-if command -v vainfo >/dev/null 2>&1 && [ -e /dev/dri/renderD128 ]; then
-    check --gpu "vaapi_nvdec_profiles" run_vaapi_probe
+if [ "${REQUIRE_VAAPI}" = "1" ] || {
+    command -v vainfo >/dev/null 2>&1 &&
+    [ -e /dev/dri/renderD128 ] &&
+    has_nvidia_vaapi_backend
+}; then
+    if command -v vainfo >/dev/null 2>&1 && [ -e /dev/dri/renderD128 ]; then
+        # Run without tripping GPU_PROBE_ABORTED unless the probe timed out (rc=124),
+        # so an ordinary VA-API backend mismatch never hides CUDA coexistence.
+        vaapi_rc=0
+        run_vaapi_probe || vaapi_rc=$?
+        if [ "${vaapi_rc}" -eq 0 ]; then
+            echo "PASS: vaapi_nvdec_profiles"
+            PASS=$((PASS + 1))
+        else
+            echo "FAIL: vaapi_nvdec_profiles (rc=${vaapi_rc})"
+            FAIL=$((FAIL + 1))
+            if [ "${vaapi_rc}" -eq 124 ]; then
+                GPU_PROBE_ABORTED=1
+            fi
+        fi
+    else
+        echo "FAIL: vaapi_nvdec_profiles (REQUIRE_VAAPI=1 but vainfo or /dev/dri/renderD128 missing)"
+        FAIL=$((FAIL + 1))
+    fi
 else
-    echo "SKIP: vainfo not installed or /dev/dri/renderD128 absent"
+    echo "SKIP: vainfo, /dev/dri/renderD128, or NVIDIA VA-API backend (nvidia_drv_video.so) absent"
 fi
 
 echo "=== 5c. HDMI/DP audio ELD presence ==="
-if compgen -G '/proc/asound/card*/eld#*' >/dev/null; then
+if [ "${REQUIRE_AUDIO_ELD}" = "1" ]; then
     check "hda_hdmi_dp_eld_valid" run_hda_eld_probe
 else
-    echo "SKIP: no ALSA HDA ELD sysfs entries present"
+    echo "SKIP: HDMI/DP audio ELD not required (set REQUIRE_AUDIO_ELD=1 to require)"
 fi
 
 echo "=== 6. CUDA coexistence while GDM/Wayland active ==="

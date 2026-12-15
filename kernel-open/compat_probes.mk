@@ -108,6 +108,9 @@ NV_RS_DRM_MODESET_HELPER_H := $(srctree)/include/drm/drm_modeset_helper_vtables.
 ifeq ($(shell grep -A1 'mode_valid.*struct drm_connector \*connector' $(NV_RS_DRM_MODESET_HELPER_H) 2>/dev/null | grep -q 'const struct drm_display_mode' && echo y),y)
 ccflags-y += -DNV_RS_HAVE_DRM_CONN_MODE_VALID_CONST
 endif
+ifeq ($(shell grep -A2 'atomic_async_check.*struct drm_plane \*plane' $(NV_RS_DRM_MODESET_HELPER_H) 2>/dev/null | grep -q 'bool flip' && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DRM_ATOMIC_ASYNC_CHECK_FLIP
+endif
 
 NV_RS_DRM_GEM_H := $(srctree)/include/drm/drm_gem.h
 ifeq ($(shell grep -q 'struct iosys_map' $(NV_RS_DRM_GEM_H) 2>/dev/null && echo y),y)

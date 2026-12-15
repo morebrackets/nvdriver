@@ -416,7 +416,7 @@ nv_rs_hook_missing_580_dir() { # nv_rs_hook_missing_580_dir STOCK_DIR
 # (`580.196.07` for 580.196.07 except GA100 whose bundled Booters are 580.178.04-only, and
 # `580.178.04` for all other 580.x releases; see ga10x_gsp.rs and gsp_ucode.rs).
 nv_rs_gsp_image_present() { # nv_rs_gsp_image_present KVER VER PCI_BDF
-    local kver="$1" ver="$2" bdf="$3" fw_ver="$2" dev_id=0 sub name rc unknown=0
+    local kver="$1" ver="$2" bdf="$3" fw_ver="$2" dev_id=0 name rc unknown=0
     local dev_file="${NV_RS_PCI_SYSFS:-/sys/bus/pci/devices}/${bdf}/device"
     local names=(gsp_ga10x.bin gsp_tu10x.bin)
     case "${ver}" in
@@ -434,15 +434,23 @@ nv_rs_gsp_image_present() { # nv_rs_gsp_image_present KVER VER PCI_BDF
             names=(gsp_ga10x.bin)
         fi
     fi
-    for sub in nvidia nvdriver; do
-        for name in "${names[@]}"; do
-            rc=0
-            fw_file_exists "${kver}" "${sub}/${fw_ver}/${name}" || rc=$?
-            case "${rc}" in
-                0) return 0 ;;
-                2) unknown=1 ;;
-            esac
-        done
+    for name in "${names[@]}"; do
+        rc=0
+        fw_file_exists "${kver}" "nvidia/${fw_ver}/${name}" || rc=$?
+        if [ "${rc}" -eq 0 ]; then
+            return 0
+        elif [ "${rc}" -eq 2 ]; then
+            # Stock path exists compressed with unknown kernel decompression;
+            # match firmware_store.h (only falls back to nvdriver/ on -ENOENT).
+            unknown=1
+            continue
+        fi
+        rc=0
+        fw_file_exists "${kver}" "nvdriver/${fw_ver}/${name}" || rc=$?
+        case "${rc}" in
+            0) return 0 ;;
+            2) unknown=1 ;;
+        esac
     done
     [ "${unknown}" = 1 ] && return 2
     return 1

@@ -54,6 +54,15 @@ class ModesetCoreNotifierBindTests(unittest.TestCase):
         self.assertIn("NV_KMS_H_SYNC_PB_CTX", between)
         self.assertIn("if (bind_st == 0)", between)
 
+        # Failed bind must skip pushing dependent window bounds and leave
+        # core_init_ok false so hw_channels_ready is never marked ready.
+        after_c9 = branch[c9_else_pos:]
+        gate_pos = after_c9.find("if (notifier_ok)")
+        kickoff_pos = after_c9.find("nvdisp_pb_kickoff(")
+        self.assertIn("notifier_ok = false;", branch[push_pos:c9_else_pos])
+        self.assertGreater(gate_pos, 0)
+        self.assertGreater(kickoff_pos, gate_pos)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1465,6 +1465,7 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 				    nvdisp_pb_make_room(dev->disp_bar0, &dev->core_pb,
 							&dev->core_put, 200U)) {
 					u32 b;
+					bool notifier_ok = true;
 
 					if (!nvdisp_core_is_c9_plus(dev)) {
 						u32 bind_st = nv_rs_modeset_gsp_bind_ctxdma(
@@ -1479,6 +1480,7 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 						} else {
 							pr_warn("nvidia_rs_modeset: failed to bind core notifier ctxdma (rc=0x%x)\n",
 								bind_st);
+							notifier_ok = false;
 						}
 					} else {
 						u64 addr = dev->notify_pb.dma_addr;
@@ -1492,20 +1494,22 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 								NVDISP_C9_ADDR_APERTURE_SYSMEM_COH |
 								NVDISP_C9_ADDR_VALID);
 					}
-					for (b = 0; b < 8U; b++) {
-						nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-								NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_FMT_BOUNDS_OFF + b * 0x80U,
-								0x0000000fU);
-						nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-								NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_ROTATED_FMT_BOUNDS_OFF + b * 0x80U,
-								0x00000000U);
-						nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-								NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_USAGE_BOUNDS_OFF + b * 0x80U,
-								0x00117fffU);
+					if (notifier_ok) {
+						for (b = 0; b < 8U; b++) {
+							nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+									NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_FMT_BOUNDS_OFF + b * 0x80U,
+									0x0000000fU);
+							nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+									NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_ROTATED_FMT_BOUNDS_OFF + b * 0x80U,
+									0x00000000U);
+							nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+									NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_USAGE_BOUNDS_OFF + b * 0x80U,
+									0x00117fffU);
+						}
+						nvdisp_pb_kickoff(dev->disp_bar0, dev->core_put);
+						core_init_ok = nvdisp_pb_wait_idle(dev->disp_bar0,
+										  dev->core_put);
 					}
-					nvdisp_pb_kickoff(dev->disp_bar0, dev->core_put);
-					core_init_ok = nvdisp_pb_wait_idle(dev->disp_bar0,
-									  dev->core_put);
 				}
 				if (!core_init_ok)
 					pr_warn("nvidia_rs_modeset: core channel init did not complete\n");

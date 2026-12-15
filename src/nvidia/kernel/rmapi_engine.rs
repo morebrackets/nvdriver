@@ -14,8 +14,8 @@ use nv_rs_core::gpu::gr_global_buffers;
 use nv_rs_core::gpu::gv100_irq_service::{
     clear_pgraph_exceptions_capturing, clear_pgraph_exceptions_into, FatalFaultSink,
     PgraphClearPhaseError, PgraphExceptionSummary, ServiceOutcome, StormGuardedServicer,
-    PFIFO_INTR_0_PBDMA_INTR, PFIFO_INTR_0_RUNLIST_EVENT, PMC_BIT_PFIFO, PMC_BIT_PGRAPH, PMC_INTR_0,
-    PMC_INTR_EN_SET_0, XID_FIFO_CTXSW_TIMEOUT, XVE_EOI,
+    PFIFO_INTR_0_PBDMA_INTR, PFIFO_INTR_0_RUNLIST_EVENT, PFIFO_SCHED_ERROR_CTXSW_TIMEOUT,
+    PMC_BIT_PFIFO, PMC_BIT_PGRAPH, PMC_INTR_0, PMC_INTR_EN_SET_0, XID_FIFO_CTXSW_TIMEOUT, XVE_EOI,
 };
 use nv_rs_core::gpu::legacy_hal::{
     self,
@@ -389,8 +389,10 @@ fn log_gv100_service_outcome(
     }
     let pfifo_err =
         outcome.pfifo_serviced & !(PFIFO_INTR_0_RUNLIST_EVENT | PFIFO_INTR_0_PBDMA_INTR);
-    if pfifo_err != 0 && !(pfifo_err == 0x0000_0100 && outcome.fatal_xid == XID_FIFO_CTXSW_TIMEOUT)
-    {
+    let timeout_only_pfifo = pfifo_err == 0x0000_0100
+        && outcome.fatal_xid == XID_FIFO_CTXSW_TIMEOUT
+        && outcome.pfifo_sched_error == PFIFO_SCHED_ERROR_CTXSW_TIMEOUT;
+    if pfifo_err != 0 && !timeout_only_pfifo {
         let chsw_lb = ((outcome.pfifo_chsw_error & 0xffff) << 16)
             | (outcome.pfifo_lb_error & 0xffff);
         unsafe {
@@ -405,8 +407,9 @@ fn log_gv100_service_outcome(
         }
     }
     let gr_other = outcome.pgraph_serviced & !(0x10 | 0x0020_0000);
+    let pgraph_fatal = outcome.fatal_xid != 0 && outcome.fatal_xid != XID_FIFO_CTXSW_TIMEOUT;
     if gr_other != 0
-        || (outcome.fatal_xid == 0
+        || (!pgraph_fatal
             && (outcome.pgraph_exception != 0 || outcome.pgraph_sm_global_esr != 0))
     {
         unsafe {

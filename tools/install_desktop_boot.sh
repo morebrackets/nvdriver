@@ -290,6 +290,15 @@ EOF
 STOCK_MODESET="$(nv_rs_stock_580_ko "$KVER" nvidia-modeset)"
 STOCK_DRM="$(nv_rs_stock_580_ko "$KVER" nvidia-drm)"
 DRIVER_VER="$(modinfo -F version "$STOCK_MODESET" 2>/dev/null || echo 580.178.04)"
+if [ "$STAGE" = "stage2" ] && [ "$DRIVER_VER" != "580.178.04" ]; then
+    # Stage 2 does not load stock nvidia-modeset.ko; do not let a server-layout
+    # stock module pin a 580.x version whose GSP-RM firmware is absent when the
+    # default 580.178.04 GSP-RM firmware is installed.
+    if ! compgen -G "/lib/firmware/nvidia/${DRIVER_VER}/gsp_*.bin*" > /dev/null && \
+       compgen -G "/lib/firmware/nvidia/580.178.04/gsp_*.bin*" > /dev/null; then
+        DRIVER_VER="580.178.04"
+    fi
+fi
 # the dependencies are read from the canonical files Stage 1 loads
 DEPS_MODESET="$STOCK_MODESET"
 DEPS_DRM="$STOCK_DRM"

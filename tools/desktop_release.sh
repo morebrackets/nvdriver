@@ -374,6 +374,14 @@ nv_rs_hook_differs() { # nv_rs_hook_differs FORM RELEASE
     [ "${HOOK_FORM}" != "$1" ] || { [ "$1" = 615 ] && [ "${HOOK_VER}" != "$2" ]; }
 }
 
+# 0 when an installed 580 boot hook does not know how to resolve stock modules under STOCK_DIR
+# (e.g. an older hook that only searches kernel/nvidia-580-open on a host using nvidia-580srv-open).
+nv_rs_hook_missing_580_dir() { # nv_rs_hook_missing_580_dir STOCK_DIR
+    [ -f "${NV_RS_BOOT_HOOK}" ] || return 1
+    [ "$1" = "nvidia-580-open" ] && return 1
+    ! grep -Fq -- "$1" "${NV_RS_BOOT_HOOK}"
+}
+
 # 0 when the nvidia_rs entries the menu offers are withdrawn before an install of FORM/RELEASE for kernel KVER
 # replaces anything: the installed hook would refuse what the install puts in its place (nv_rs_hook_differs), there is
 # no hook (an interrupted uninstall removes it first: the entries left have no known owner and may select a kernel the

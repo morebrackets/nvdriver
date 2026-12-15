@@ -26,6 +26,8 @@ nv_rs_desktop_release "${KVER}"
 if [ "${NV_RS_FORM}" = 580 ]; then
     STOCK_MODESET="$(nv_rs_stock_580_ko "${KVER}" nvidia-modeset)"
     STOCK_DRM="$(nv_rs_stock_580_ko "${KVER}" nvidia-drm)"
+    STOCK_MODESET_DIR="$(basename -- "$(dirname -- "${STOCK_MODESET}")")"
+    STOCK_DRM_DIR="$(basename -- "$(dirname -- "${STOCK_DRM}")")"
     DRIVER_VER="${NV_RS_DRIVER_VERSION:-$(modinfo -F version "${STOCK_MODESET}" 2>/dev/null || echo 580.178.04)}"
     # the dependencies are read from the canonical files this reload loads
     DEPS_MODESET="${STOCK_MODESET}"
@@ -98,6 +100,15 @@ if nv_rs_hook_differs "${NV_RS_FORM}" "${DRIVER_VER}"; then
         "(${DRIVER_VER}) would replace the modules it uses. Run install_desktop_boot.sh for ${DRIVER_VER} first," \
         "or select the hook's release with NV_RS_DRIVER_VERSION." >&2
     exit 1
+fi
+if [ "${NV_RS_FORM}" = 580 ]; then
+    for stock_dir in "${STOCK_MODESET_DIR}" "${STOCK_DRM_DIR}"; do
+        if nv_rs_hook_missing_580_dir "${stock_dir}"; then
+            echo "error: the installed boot hook (${NV_RS_BOOT_HOOK}) does not resolve stock modules under" \
+                "kernel/${stock_dir}; run install_desktop_boot.sh first so Stage 1 boot can load them." >&2
+            exit 1
+        fi
+    done
 fi
 read -r -a RELEASE_ARGS <<< "$(nv_rs_release_args "${NV_RS_FORM}" "${DRIVER_VER}")"
 INIT_SYSTEM="$(nv_rs_init_system)"

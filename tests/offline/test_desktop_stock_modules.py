@@ -9,21 +9,25 @@ from test_uninstall_unbind_order import sandbox_works
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def _render_boot_loader_580() -> str:
+    installer = (ROOT / "tools/install_desktop_boot.sh").read_text()
+    renderer = installer.split("\n{\n    cat <<'EOF'\n#!/usr/bin/env bash\n", 1)
+    renderer = "{\n    cat <<'EOF'\n#!/usr/bin/env bash\n" + renderer[1]
+    renderer = renderer.split("\n} > /usr/local/sbin/nvidia-rs-boot.sh\n", 1)[0] + "\n}\n"
+    script = '. "$1"\nPCI_BDF=0000:01:00.0\nNV_RS_FORM=580\n' + renderer
+    return subprocess.check_output(
+        ["bash", "-c", script, "render", str(ROOT / "tools/desktop_release.sh")], text=True)
+
+
 @unittest.skipUnless(sandbox_works(), "requires bubblewrap and a usable namespace")
 class DesktopStockModulesTests(unittest.TestCase):
     def test_stage1_loads_stock_modules_in_their_installed_format(self):
         # Run the installer's own hook renderer (the `{ ... } > /usr/local/sbin/nvidia-rs-boot.sh` block) for the 580
         # form, with tools/desktop_release.sh loaded for the helpers it embeds through `declare -f`, without installing
         # its units or boot files.
-        installer = (ROOT / "tools/install_desktop_boot.sh").read_text()
-        renderer = installer.split("\n{\n    cat <<'EOF'\n#!/usr/bin/env bash\n", 1)
-        renderer = "{\n    cat <<'EOF'\n#!/usr/bin/env bash\n" + renderer[1]
-        renderer = renderer.split("\n} > /usr/local/sbin/nvidia-rs-boot.sh\n", 1)[0] + "\n}\n"
-        script = '. "$1"\nPCI_BDF=0000:01:00.0\nNV_RS_FORM=580\n' + renderer
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
-            loader = subprocess.check_output(
-                ["bash", "-c", script, "render", str(ROOT / "tools/desktop_release.sh")], text=True)
+            loader = _render_boot_loader_580()
             self.assertIn("nv_rs_load_stock_deps ()", loader)
             self.assertIn("nv_rs_stock_580_ko ()", loader)
             (work / "loader").write_text(loader)
@@ -61,6 +65,68 @@ class DesktopStockModulesTests(unittest.TestCase):
                         for file in files:
                             file.unlink()
                 stock.rmdir()
+
+    def test_stage2_preserves_580_178_04_when_server_fw_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            loader = _render_boot_loader_580()
+            (work / "loader").write_text(loader)
+            (work / "cmdline").write_text("nv_rs_desktop=stage2\n")
+            stock = work / "modules/test-kernel/kernel/nvidia-580srv-open"
+            stock.mkdir(parents=True)
+            (stock / "nvidia-modeset.ko.zst").touch()
+            (stock / "nvidia-drm.ko.zst").touch()
+            fw = work / "firmware/nvidia/580.178.04"
+            fw.mkdir(parents=True)
+            (fw / "gsp_ga10x.bin.zst").touch()
+            (work / "sys/bus/pci/drivers/nvidia_rs/0000:01:00.0").mkdir(parents=True)
+            (work / "hooks").write_text(
+                "uname() { echo test-kernel; }\n"
+                "modprobe() { :; }\n"
+                "modinfo() { echo 580.196.07; }\n"
+                "mknod() { :; }\n"
+                "udevadm() { :; }\n"
+                "insmod() { echo \"$*\" >> /work/insmods; }\n"
+            )
+            proc = subprocess.run(
+                ["bwrap", "--unshare-all", "--die-with-parent", "--cap-drop", "ALL",
+                 "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+                 "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+                 "--dev", "/dev", "--tmpfs", "/run", "--bind", tmp, "/work",
+                 "--ro-bind", str(work / "sys"), "/sys",
+                 "--ro-bind", str(work / "cmdline"), "/proc/cmdline",
+                 "--ro-bind", str(work / "modules"), "/usr/lib/modules",
+                 "--ro-bind", str(work / "firmware"), "/usr/lib/firmware",
+                 "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
+                 "--setenv", "BASH_ENV", "/work/hooks",
+                 "/bin/bash", "/work/loader"],
+                capture_output=True, text=True, timeout=5,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            insmods = (work / "insmods").read_text()
+            self.assertIn("driver_version=580.178.04", insmods)
+            self.assertNotIn("driver_version=580.196.07", insmods)
+
+    def test_hook_missing_580_dir_detects_old_hook_layout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            old_hook = work / "old-hook.sh"
+            old_hook.write_text("FORM=580\nbase=\"/lib/modules/$1/kernel/nvidia-580-open/$2.ko\"\n")
+            new_hook = work / "new-hook.sh"
+            new_hook.write_text(_render_boot_loader_580())
+
+            release_sh = Path(__file__).resolve().parents[2] / "tools/desktop_release.sh"
+            for hook, stock_dir, expected_rc in (
+                (old_hook, "nvidia-580-open", 1),
+                (old_hook, "nvidia-580srv-open", 0),
+                (new_hook, "nvidia-580srv-open", 1),
+            ):
+                proc = subprocess.run(
+                    ["bash", "-c",
+                     f'. "{release_sh}"; NV_RS_BOOT_HOOK="{hook}"; nv_rs_hook_missing_580_dir "{stock_dir}"'],
+                    capture_output=True, text=True, timeout=5,
+                )
+                self.assertEqual(proc.returncode, expected_rc, (hook, stock_dir, proc.stderr))
 
 
 if __name__ == "__main__":

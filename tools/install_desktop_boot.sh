@@ -294,7 +294,9 @@ if [ "$STAGE" = "stage2" ] && [ "$DRIVER_VER" != "580.178.04" ]; then
     # Stage 2 does not load stock nvidia-modeset.ko; do not let a server-layout
     # stock module pin a 580.x version whose target-GPU GSP-RM image is absent
     # when the default 580.178.04 image is installed in any firmware store.
-    if ! nv_rs_gsp_image_present "${KVER}" "${DRIVER_VER}" "${PCI_BDF}" && \
+    GSP_RC=0
+    nv_rs_gsp_image_present "${KVER}" "${DRIVER_VER}" "${PCI_BDF}" || GSP_RC=$?
+    if [ "${GSP_RC}" -eq 1 ] && \
        nv_rs_gsp_image_present "${KVER}" "580.178.04" "${PCI_BDF}"; then
         DRIVER_VER="580.178.04"
     fi

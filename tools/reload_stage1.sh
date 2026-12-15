@@ -110,12 +110,20 @@ if [ "${NV_RS_FORM}" = 580 ]; then
         fi
     done
     if [ "${STOCK_MODESET_DIR}" != "nvidia-580-open" ] && \
-       [ "${NV_RS_ALLOW_MISSING_FW:-0}" != "1" ] && \
-       ! nv_rs_gsp_image_present "${KVER}" "${DRIVER_VER}" "${PCI_BDF}"; then
-        echo "error: GSP-RM ${DRIVER_VER} firmware not found for ${PCI_BDF} (needed by Stage 1 under" \
-            "kernel/${STOCK_MODESET_DIR}); refusing to tear down the running desktop" \
-            "(set NV_RS_ALLOW_MISSING_FW=1 to override)." >&2
-        exit 1
+       [ "${NV_RS_ALLOW_MISSING_FW:-0}" != "1" ]; then
+        GSP_RC=0
+        nv_rs_gsp_image_present "${KVER}" "${DRIVER_VER}" "${PCI_BDF}" || GSP_RC=$?
+        if [ "${GSP_RC}" -eq 2 ]; then
+            echo "error: GSP-RM ${DRIVER_VER} firmware for ${PCI_BDF} is compressed and kernel ${KVER}" \
+                "decompression support is unknown; refusing to tear down the running desktop" \
+                "(set NV_RS_FW_COMPRESSION or NV_RS_ALLOW_MISSING_FW=1 to override)." >&2
+            exit 1
+        elif [ "${GSP_RC}" -ne 0 ]; then
+            echo "error: GSP-RM ${DRIVER_VER} firmware not found for ${PCI_BDF} (needed by Stage 1 under" \
+                "kernel/${STOCK_MODESET_DIR}); refusing to tear down the running desktop" \
+                "(set NV_RS_ALLOW_MISSING_FW=1 to override)." >&2
+            exit 1
+        fi
     fi
 fi
 read -r -a RELEASE_ARGS <<< "$(nv_rs_release_args "${NV_RS_FORM}" "${DRIVER_VER}")"

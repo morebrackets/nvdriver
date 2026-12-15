@@ -7506,7 +7506,7 @@ mod tests {
             "pm_runtime_mark_last_busy(",
             "pm_runtime_put_noidle(",
         ];
-        const ALLOWED: [(&str, &str, usize); 2] = [
+        const ALLOWED: [(&str, &str, usize); 3] = [
             (
                 "kernel-open/nvidia/pci_adapter.c",
                 "pm_runtime_put_noidle(",
@@ -7516,6 +7516,13 @@ mod tests {
                 "kernel-open/nvidia/platform_driver.c",
                 "pm_runtime_put_sync(",
                 2,
+            ),
+            (
+                // Function-1 sibling HDA audio controller (PCI_CLASS_MULTIMEDIA_HD_AUDIO),
+                // never the GPU PCI function, balancing pm_runtime_get_sync around ELD writes.
+                "kernel-open/nvidia-modeset/nvidia_rs_modeset.c",
+                "pm_runtime_put_autosuspend(",
+                1,
             ),
         ];
         fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -7567,6 +7574,10 @@ mod tests {
         assert!(power.contains("pm_runtime_put_noidle(dev);"));
         let put = glue_fn(adapter, "void nv_rs_pci_power_put(");
         assert!(put.contains("pm_runtime_put_noidle(&p->pdev->dev);"));
+        let modeset = include_str!("../../../../kernel-open/nvidia-modeset/nvidia_rs_modeset.c");
+        let eld = glue_fn(modeset, "static u32 kms_set_eld_audio_caps_gsp(");
+        assert!(eld.contains("pm_runtime_get_sync(&hda_pdev->dev)"));
+        assert!(eld.contains("pm_runtime_put_autosuspend(&hda_pdev->dev)"));
     }
 
     /// The poll itself drains. A drain only above `poll_sleep` does not count.

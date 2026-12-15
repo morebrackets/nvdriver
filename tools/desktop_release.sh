@@ -6,7 +6,7 @@
 #
 # Supported releases; any other is refused:
 # - 580.x: nvidia_rs presents the 580 RM API (gsp_abi=580 driver_version=<release>); the stock modules come from
-#   Ubuntu's kernel/nvidia-580-open (unchanged). Stage 2 (own nvidia_rs_modeset.ko, 580's nvkms-api.h) too.
+#   Ubuntu's kernel/nvidia-580{,srv}{-open,} (unchanged). Stage 2 (own nvidia_rs_modeset.ko, 580's nvkms-api.h) too.
 # - 615.71.09: nvidia_rs boots GSP-RM 615 through its driver profile (ga10x_gsp_rm=<release>, as
 #   `GSP_RM=615 tools/ada_single_gpu_trial.sh run`); the bridge must be built for it
 #   (`make modeset-bridge NV_RS_MODESET_RELEASE=615.71.09`, MODULE_VERSION = the release); the stock modules are
@@ -19,16 +19,20 @@ NV_RS_RELEASE_615=615.71.09
 NV_RS_RELEASE_DEFAULT=580.178.04
 
 # A 580 stock module at its canonical path, in whatever compression form is installed (the canonical .ko path when
-# none is, so diagnostics name it).
+# none is, so diagnostics name it). Checks Ubuntu's desktop (`nvidia-580-open`), server (`nvidia-580srv-open`),
+# and proprietary (`nvidia-580`, `nvidia-580srv`) 580 module trees in order.
 nv_rs_stock_580_ko() { # nv_rs_stock_580_ko KVER MODULE
-    local base="/lib/modules/$1/kernel/nvidia-580-open/$2.ko" path
-    for path in "$base"{,.zst,.xz,.gz}; do
-        if [ -f "$path" ]; then
-            printf '%s\n' "$path"
-            return
-        fi
+    local dir base path
+    for dir in nvidia-580-open nvidia-580srv-open nvidia-580 nvidia-580srv; do
+        base="/lib/modules/$1/kernel/${dir}/$2.ko"
+        for path in "$base"{,.zst,.xz,.gz}; do
+            if [ -f "$path" ]; then
+                printf '%s\n' "$path"
+                return
+            fi
+        done
     done
-    printf '%s\n' "$base"
+    printf '/lib/modules/%s/kernel/nvidia-580-open/%s.ko\n' "$1" "$2"
 }
 
 # A stock module of the installed driver as the kernel's module index resolves it (`modinfo -n`, inside the

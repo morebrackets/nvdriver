@@ -132,6 +132,10 @@ else
     # 580 also installs Stage 2, which loads no stock module: without readable stock modules at their canonical
     # paths, or with a dependency of theirs missing from this kernel's module tree, the install goes on and only the
     # Stage 1 entry refuses at boot, before it changes anything.
+    STOCK_MODESET_580="$(nv_rs_stock_580_ko "${KVER}" nvidia-modeset)"
+    if [ -f "${STOCK_MODESET_580}" ]; then
+        STOCK_DESC="$(dirname "${STOCK_MODESET_580}")"
+    fi
     for module in nvidia-modeset nvidia-drm; do
         if ! nv_rs_stock_deps_installed "${KVER}" "$(nv_rs_stock_580_ko "${KVER}" "${module}")" > /dev/null; then
             echo "note: the Stage 1 entry will refuse to load (${module}); Stage 2 does not need it" >&2

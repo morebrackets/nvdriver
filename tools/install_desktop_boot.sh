@@ -290,12 +290,35 @@ EOF
 STOCK_MODESET="$(nv_rs_stock_580_ko "$KVER" nvidia-modeset)"
 STOCK_DRM="$(nv_rs_stock_580_ko "$KVER" nvidia-drm)"
 DRIVER_VER="$(modinfo -F version "$STOCK_MODESET" 2>/dev/null || echo 580.178.04)"
+nv_rs_gsp_image_present() { # nv_rs_gsp_image_present VER IMAGE_GLOB
+    local custom_root="" root sub
+    if [ -r /sys/module/firmware_class/parameters/path ]; then
+        custom_root="$(cat /sys/module/firmware_class/parameters/path 2>/dev/null || true)"
+    fi
+    for root in ${custom_root:+"${custom_root}"} /lib/firmware /usr/lib/firmware; do
+        for sub in nvidia nvdriver; do
+            if compgen -G "${root}/${sub}/$1/$2" > /dev/null; then
+                return 0
+            fi
+        done
+    done
+    return 1
+}
 if [ "$STAGE" = "stage2" ] && [ "$DRIVER_VER" != "580.178.04" ]; then
     # Stage 2 does not load stock nvidia-modeset.ko; do not let a server-layout
-    # stock module pin a 580.x version whose GSP-RM firmware is absent when the
-    # default 580.178.04 GSP-RM firmware is installed.
-    if ! compgen -G "/lib/firmware/nvidia/${DRIVER_VER}/gsp_*.bin*" > /dev/null && \
-       compgen -G "/lib/firmware/nvidia/580.178.04/gsp_*.bin*" > /dev/null; then
+    # stock module pin a 580.x version whose target-GPU GSP-RM image is absent
+    # when the default 580.178.04 image is installed in any firmware store.
+    GSP_GLOB="gsp_*.bin*"
+    if [ -r "/sys/bus/pci/devices/${PCI_BDF}/device" ]; then
+        DEV_ID=$(( $(cat "/sys/bus/pci/devices/${PCI_BDF}/device" 2>/dev/null || echo 0) ))
+        if [ "${DEV_ID}" -ge $((0x1e00)) ] && [ "${DEV_ID}" -le $((0x21ff)) ]; then
+            GSP_GLOB="gsp_tu10x.bin*"
+        elif [ "${DEV_ID}" -ge $((0x2200)) ]; then
+            GSP_GLOB="gsp_ga10x.bin*"
+        fi
+    fi
+    if ! nv_rs_gsp_image_present "${DRIVER_VER}" "${GSP_GLOB}" && \
+       nv_rs_gsp_image_present "580.178.04" "${GSP_GLOB}"; then
         DRIVER_VER="580.178.04"
     fi
 fi

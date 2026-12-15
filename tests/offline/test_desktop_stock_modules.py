@@ -118,7 +118,9 @@ class DesktopStockModulesTests(unittest.TestCase):
             release_sh = Path(__file__).resolve().parents[2] / "tools/desktop_release.sh"
             for hook, stock_dir, expected_rc in (
                 (old_hook, "nvidia-580-open", 1),
+                (old_hook, "nvidia-580", 0),
                 (old_hook, "nvidia-580srv-open", 0),
+                (new_hook, "nvidia-580", 1),
                 (new_hook, "nvidia-580srv-open", 1),
             ):
                 proc = subprocess.run(

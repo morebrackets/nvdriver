@@ -6152,6 +6152,9 @@ static struct nv_rs_kms_semsurf *kms_semsurf_create(struct nv_rs_kms_device *dev
 	return ss;
 }
 
+static void kms_semsurf_destroy(struct nv_rs_kms_device *dev,
+				struct nv_rs_kms_semsurf *ss);
+
 static struct nv_rs_kms_semsurf *kms_semsurf_import(struct nv_rs_kms_device *dev,
 						    u32 rm_client, u32 rm_object,
 						    u64 size)

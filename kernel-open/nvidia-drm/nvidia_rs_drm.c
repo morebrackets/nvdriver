@@ -3335,6 +3335,28 @@ static bool nv_rs_drm_pclk_exceeds_31bit_limit(const struct nv_rs_drm_device *nv
 	       (u64)clock_khz * 1000ULL > 0x7fffffffULL;
 }
 
+static bool nv_rs_async_flip_fb_programmable(struct nv_rs_drm_device *nv_dev,
+					     struct drm_plane_state *ps)
+{
+	struct nv_rs_drm_fb *afb;
+	struct nv_rs_gem_object *agem;
+	bool direct_dma_ok;
+
+	if (!ps || !ps->fb || ps->fb->width == 0 || ps->fb->height == 0)
+		return false;
+	afb = to_nv_fb(ps->fb);
+	agem = afb->nv_gem;
+	if (!agem)
+		return false;
+	direct_dma_ok = (nv_dev->caps.window_channel_class >= 0xc97eU &&
+			 agem->kind == NV_RS_GEM_DMABUF &&
+			 agem->import_sgt &&
+			 agem->import_sgt->nents == 1 &&
+			 agem->import_sgt->sgl &&
+			 sg_dma_address(agem->import_sgt->sgl) != 0);
+	return agem->kms_mem != NULL || direct_dma_ok;
+}
+
 static int nv_rs_crtc_atomic_check(struct drm_crtc *crtc,
 				   nv_rs_drm_atomic_state_t *state)
 {
@@ -3357,6 +3379,15 @@ static int nv_rs_crtc_atomic_check(struct drm_crtc *crtc,
 		if (nv_rs_drm_pclk_exceeds_31bit_limit(nv_dev,
 						       crtc_state->adjusted_mode.clock))
 			return -EINVAL;
+		if (crtc_state->async_flip) {
+			struct drm_plane_state *aps = crtc->primary ?
+				drm_atomic_get_new_plane_state(state, crtc->primary) : NULL;
+
+			if (!aps && crtc->primary)
+				aps = crtc->primary->state;
+			if (!nv_rs_async_flip_fb_programmable(nv_dev, aps))
+				return -EINVAL;
+		}
 		if (nv_dev->kms_dev && nv_kms.validate_mode) {
 			u32 fb_format = 0U, old_fb_format = 0U;
 			bool need_validate = drm_atomic_crtc_needs_modeset(crtc_state);
@@ -3445,7 +3476,7 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 	WRITE_ONCE(nv_crtc->hw_cursor_fb_id, 0);
 	mutex_unlock(&nv_crtc->cursor_lock);
 	drm_crtc_vblank_off(crtc);
-	if (crtc->state && crtc->state->event) {
+	if (crtc->state && !crtc->state->active && crtc->state->event) {
 		unsigned long flags;
 
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
@@ -3758,15 +3789,16 @@ static int nv_rs_drm_connector_type(u32 kms_type)
 
 /* Wait on flip_done rather than vblanks so async tearing flips retire old
  * framebuffers as soon as the immediate flip event fires, while synchronous
- * flips still wait for their armed vblank event. */
-static void nv_rs_atomic_commit_tail(struct drm_atomic_state *old_state)
+ * flips still wait for their armed vblank event. Keep enables before planes
+ * (matching drm_atomic_helper_commit_tail_rpm) so vblank_on runs before flush. */
+static void nv_rs_atomic_commit_tail(nv_rs_drm_atomic_state_t *old_state)
 {
 	struct drm_device *dev = old_state->dev;
 
 	drm_atomic_helper_commit_modeset_disables(dev, old_state);
+	drm_atomic_helper_commit_modeset_enables(dev, old_state);
 	drm_atomic_helper_commit_planes(dev, old_state,
 					DRM_PLANE_COMMIT_ACTIVE_ONLY);
-	drm_atomic_helper_commit_modeset_enables(dev, old_state);
 	drm_atomic_helper_fake_vblank(old_state);
 	drm_atomic_helper_commit_hw_done(old_state);
 	drm_atomic_helper_wait_for_flip_done(dev, old_state);

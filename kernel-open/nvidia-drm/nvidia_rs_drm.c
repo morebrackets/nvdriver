@@ -3639,6 +3639,10 @@ static int nv_rs_drm_connector_type(u32 kms_type)
 	}
 }
 
+static const struct drm_mode_config_helper_funcs nv_rs_mode_config_helper_funcs = {
+	.atomic_commit_tail = drm_atomic_helper_commit_tail_rpm,
+};
+
 static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 {
 	struct drm_device *dev = nv_dev->dev;
@@ -3660,6 +3664,7 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 	dev->mode_config.allow_fb_modifiers = true;
 #endif
 	dev->mode_config.funcs = &nv_rs_mode_config_funcs;
+	dev->mode_config.helper_private = &nv_rs_mode_config_helper_funcs;
 
 	nv_rs_fill_modifiers(nv_dev);
 

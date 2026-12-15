@@ -3354,6 +3354,87 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 	drm_crtc_vblank_off(crtc);
 }
 
+/* Extract highest CEA-861 SAD sample-rate code (1..7: 32..192 kHz) matching
+ * NVIDIA 580.178.04 nvkms-hdmi.c:GetMaxSampleRateExtBlock(), defaulting to
+ * 3 (48 kHz basic audio) when no SAD rate bits are present. */
+static u8 nv_rs_eld_max_freq_code(const u8 *eld, u32 len)
+{
+	u32 ver, mnl, sad_count, i;
+	u8 rate_mask = 0;
+
+	if (!eld || len < 20U)
+		return 3U;
+	ver = (eld[0] >> 3) & 0x1fU;
+	if (ver != 2U && ver != 31U)
+		return 3U;
+	mnl = eld[4] & 0x1fU;
+	if (mnl > 16U)
+		return 3U;
+	sad_count = (eld[5] >> 4) & 0x0fU;
+	for (i = 0; i < sad_count; i++) {
+		u32 off = 20U + mnl + i * 3U;
+
+		if (off + 2U >= len)
+			break;
+		if (eld[off] == 0U)
+			continue;
+		rate_mask |= eld[off + 1U] & 0x7fU;
+	}
+	for (i = 7U; i >= 1U; i--) {
+		if (rate_mask & (1U << (i - 1U)))
+			return (u8)i;
+	}
+	return 3U;
+}
+
+static void nv_rs_fill_commit_audio_eld(struct nv_rs_drm_connector *nv_conn,
+					struct nv_rs_kms_head_commit *commit)
+{
+	struct drm_connector *conn = &nv_conn->base;
+	u8 raw[NV_RS_KMS_ELD_MAX_BYTES];
+	u32 ver, baseline_len, copy_len;
+
+	if (nv_conn->info.internal ||
+	    (nv_conn->info.type != NV_RS_KMS_CONN_HDMI &&
+	     nv_conn->info.type != NV_RS_KMS_CONN_DP))
+		return;
+	if (!conn->display_info.has_audio)
+		return;
+
+#ifdef NV_RS_HAVE_DRM_CONN_ELD_MUTEX
+	mutex_lock(&conn->eld_mutex);
+#endif
+	memcpy(raw, conn->eld, sizeof(raw));
+#ifdef NV_RS_HAVE_DRM_CONN_ELD_MUTEX
+	mutex_unlock(&conn->eld_mutex);
+#endif
+
+	ver = (raw[0] >> 3) & 0x1fU;
+	baseline_len = 4U + (u32)raw[2] * 4U;
+	if ((ver != 2U && ver != 31U) || baseline_len < 20U)
+		return;
+
+	copy_len = min_t(u32, baseline_len, NV_RS_KMS_ELD_MAX_BYTES);
+	memset(commit->audio_eld, 0, sizeof(commit->audio_eld));
+	memcpy(commit->audio_eld, raw, copy_len);
+
+	/* Stock nvkms-hdmi.c:FillELDBuffer sets Conn_Type (bits [3:2]) and
+	 * Port_ID bytes 8..11 = displayId LE for HDA pin/device correlation. */
+	commit->audio_eld[5] = (commit->audio_eld[5] & ~0x0cU) |
+		((nv_conn->info.type == NV_RS_KMS_CONN_DP) ? (1U << 2) : 0U);
+	commit->audio_eld[8]  = (u8)(commit->dpy_id & 0xffU);
+	commit->audio_eld[9]  = (u8)((commit->dpy_id >> 8) & 0xffU);
+	commit->audio_eld[10] = (u8)((commit->dpy_id >> 16) & 0xffU);
+	commit->audio_eld[11] = (u8)((commit->dpy_id >> 24) & 0xffU);
+	commit->audio_eld[12] = 0;
+	commit->audio_eld[13] = 0;
+	commit->audio_eld[14] = 0;
+	commit->audio_eld[15] = 0;
+
+	commit->audio_eld_len = NV_RS_KMS_ELD_MAX_BYTES;
+	commit->audio_max_freq = nv_rs_eld_max_freq_code(commit->audio_eld, copy_len);
+}
+
 static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				    nv_rs_drm_atomic_state_t *state)
 {
@@ -3380,6 +3461,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				commit.dpy_id = nv_conn->info.dpy_id;
 				commit.connector_type = nv_conn->info.type;
 				commit.sor_index = nv_conn->info.sor_index;
+				nv_rs_fill_commit_audio_eld(nv_conn, &commit);
 				break;
 			}
 		}

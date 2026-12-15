@@ -29,6 +29,7 @@ Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogethe
 | `drm_gem_object_funcs.vmap` `struct iosys_map` / `<linux/iosys-map.h>` | **5.18** | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_DRM_IOSYS_MAP` / `NV_RS_HAVE_LINUX_IOSYS_MAP_H`) |
 | `struct drm_atomic_state` → `struct drm_atomic_commit` in the plane / CRTC atomic helper callbacks | definition in `drm_atomic.h` (seen in **7.3**) | `nvidia-drm/nvidia_rs_drm.c` ×5 (via `NV_RS_HAVE_DRM_ATOMIC_COMMIT` from `kernel-open/compat_probes.mk`) |
 | `drm_connector_helper_funcs.mode_valid` `const struct drm_display_mode *` | **6.15** (`drm_modeset_helper_vtables.h`) | `nvidia-drm/nvidia_rs_drm.c` (`nv_rs_conn_mode_valid`, via `NV_RS_HAVE_DRM_CONN_MODE_VALID_CONST`) |
+| `struct drm_connector::eld_mutex` | declaration in `drm/drm_connector.h` (**6.6**) | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_DRM_CONN_ELD_MUTEX` from `kernel-open/compat_probes.mk`) |
 | `drm_edid_read_custom` / `drm_edid_connector_add_modes` | **6.3** | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_DRM_EDID_READ_CUSTOM`) |
 | `pin_user_pages(..., vmas)` → without `vmas` | declaration in `mm.h` (**6.5**), as stock's `NV_PIN_USER_PAGES_HAS_ARGS_VMAS` | `rmapi_node.c` (via `NV_RS_PIN_USER_PAGES_HAS_VMAS` from `kernel-open/compat_probes.mk`) |
 | `MAX_ORDER` → `MAX_PAGE_ORDER` | `#if defined(MAX_PAGE_ORDER)` (**6.8**) | `rmapi_node.c`, `rom_fw_adapter.c` |

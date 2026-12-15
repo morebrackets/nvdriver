@@ -171,3 +171,8 @@ endif
 ifeq ($(shell grep -qsw 'system_dfl_wq' $(NV_RS_WORKQUEUE_H) && echo y),y)
 ccflags-y += -DNV_RS_HAVE_SYSTEM_DFL_WQ
 endif
+
+# struct drm_connector::eld_mutex was introduced in Linux 6.6
+ifeq ($(shell grep -Eq 'struct mutex[[:space:]]+eld_mutex;' $(srctree)/include/drm/drm_connector.h 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DRM_CONN_ELD_MUTEX
+endif

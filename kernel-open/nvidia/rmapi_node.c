@@ -11152,6 +11152,43 @@ u32 nv_rs_rmapi_handle_rc_fault(u32 gpu_id, u64 inst_ptr, u64 fault_va, u32 xid_
     return nv_rs_rmapi_handle_rc_fault_ex(gpu_id, false, 0, inst_ptr, fault_va, xid_code, 0, NULL);
 }
 
+void nv_rs_gv100_irq_diag_log(u32 gpu_id, u32 kind, u32 a, u32 b, u32 c, u32 d)
+{
+    u32 dom = (gpu_id >> 16) & 0xffffu;
+    u32 bus = (gpu_id >> 8) & 0xffu;
+    u32 dev = gpu_id & 0xffu;
+
+    switch (kind) {
+    case 1u:
+        pr_err_ratelimited(
+            "nvidia_rs: GV100 IRQ storm quarantine (PCI:%04x:%02x:%02x.0): stuck_mask=0x%x active_mask=0x%x err=0x%x pmc0=0x%x\n",
+            dom, bus, dev, a, b, c, d);
+        break;
+    case 2u:
+        pr_err_ratelimited(
+            "NVRM: Xid (PCI:%04x:%02x:%02x.0): 32, PBDMA error pbdma_mask=0x%x intr0=0x%x intr1=0x%x pfifo=0x%x\n",
+            dom, bus, dev, a, b, c, d);
+        break;
+    case 3u:
+        pr_err_ratelimited(
+            "nvidia_rs: GV100 PFIFO error (PCI:%04x:%02x:%02x.0): fifo=0x%x sched=0x%x bind=0x%x chsw_lb=0x%x\n",
+            dom, bus, dev, a, b, c, d);
+        break;
+    case 4u:
+        pr_warn_ratelimited(
+            "nvidia_rs: GV100 PGRAPH event (PCI:%04x:%02x:%02x.0): gr_intr=0x%x ex=0x%x detail=0x%x sm_global_esr=0x%x\n",
+            dom, bus, dev, a, b, c, d);
+        break;
+    case 5u:
+        pr_err_ratelimited(
+            "nvidia_rs: GV100 replayable fault service error (PCI:%04x:%02x:%02x.0): status=0x%x get=0x%x put=0x%x max_entries=%u\n",
+            dom, bus, dev, a, b, c, d);
+        break;
+    default:
+        break;
+    }
+}
+
 #ifndef NV_RS_PCI_TEST_EDU
 #define NV_RS_PGRAPH_RC_GPU_RING_CAP 64u
 #define NV_RS_PGRAPH_RC_MAX_QUIESCE_RETRIES 3u

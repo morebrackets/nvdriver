@@ -12,9 +12,10 @@ use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
 use nv_rs_core::gpu::gr_global_buffers;
 use nv_rs_core::gpu::gv100_irq_service::{
-    clear_pgraph_exceptions_capturing, clear_pgraph_exceptions_into, FatalFaultSink,
-    PgraphClearPhaseError, PgraphExceptionSummary, ServiceOutcome, StormGuardedServicer,
-    PMC_BIT_PFIFO, PMC_BIT_PGRAPH, PMC_INTR_EN_SET_0, XVE_EOI,
+    clear_pgraph_exceptions_capturing, clear_pgraph_exceptions_into, poll_non_replayable_mmu_fault,
+    FatalFaultSink, NonReplayableMmuFault, PgraphClearPhaseError, PgraphExceptionSummary,
+    ServiceOutcome, StormGuardedServicer, PFIFO_INTR_0_PBDMA_INTR, PFIFO_INTR_0_RUNLIST_EVENT,
+    PMC_BIT_PFIFO, PMC_BIT_PGRAPH, PMC_INTR_0, PMC_INTR_EN_SET_0, XID_FIFO_CTXSW_TIMEOUT, XVE_EOI,
 };
 use nv_rs_core::gpu::legacy_hal::{
     self,
@@ -60,6 +61,7 @@ unsafe extern "C" {
     fn nv_rs_rmapi_userd_block_available(gpu_id: u32, block: u32, owner: u64) -> bool;
     fn nv_rs_pci_bar1_bytes(pci: *mut c_void, bytes: *mut u64) -> i32;
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
+    fn nv_rs_gv100_irq_diag_log(gpu_id: u32, kind: u32, a: u32, b: u32, c: u32, d: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_pascal_tlb_ack() -> u32;
     #[cfg(not(nv_rs_edu_guest))]
@@ -362,6 +364,69 @@ static COLD_IRQ_HANDLE: [AtomicPtr<c_void>; MAX_LIVE_GPUS] =
 static COLD_IRQ_GEN: [AtomicU64; MAX_LIVE_GPUS] = [const { AtomicU64::new(0) }; MAX_LIVE_GPUS];
 static NEXT_COLD_IRQ_GEN: AtomicU64 = AtomicU64::new(1);
 
+/// Emits ratelimited kernel log diagnostics for GV100 IRQ outcomes that would otherwise
+/// be silent (PBDMA errors, non-CTXSW_TIMEOUT PFIFO errors, non-fatal PGRAPH/SM global
+/// ESR events, and storm-breaker quarantines).
+#[inline(never)]
+fn log_gv100_service_outcome(
+    gpu_id: u32,
+    outcome: &ServiceOutcome,
+    active_mask: u32,
+    err: u32,
+    pmc0: u32,
+) {
+    if outcome.pbdma_id_mask != 0 || outcome.pbdma_intr0 != 0 || outcome.pbdma_intr1 != 0 {
+        unsafe {
+            nv_rs_gv100_irq_diag_log(
+                gpu_id,
+                2,
+                outcome.pbdma_id_mask,
+                outcome.pbdma_intr0,
+                outcome.pbdma_intr1,
+                outcome.pfifo_serviced,
+            );
+        }
+    }
+    let pfifo_err =
+        outcome.pfifo_serviced & !(PFIFO_INTR_0_RUNLIST_EVENT | PFIFO_INTR_0_PBDMA_INTR);
+    if pfifo_err != 0 && !(pfifo_err == 0x0000_0100 && outcome.fatal_xid == XID_FIFO_CTXSW_TIMEOUT)
+    {
+        let chsw_lb = ((outcome.pfifo_chsw_error & 0xffff) << 16)
+            | (outcome.pfifo_lb_error & 0xffff);
+        unsafe {
+            nv_rs_gv100_irq_diag_log(
+                gpu_id,
+                3,
+                outcome.pfifo_serviced,
+                outcome.pfifo_sched_error,
+                outcome.pfifo_bind_error,
+                chsw_lb,
+            );
+        }
+    }
+    let gr_other = outcome.pgraph_serviced & !(0x10 | 0x0020_0000);
+    if gr_other != 0
+        || (outcome.fatal_xid == 0
+            && (outcome.pgraph_exception != 0 || outcome.pgraph_sm_global_esr != 0))
+    {
+        unsafe {
+            nv_rs_gv100_irq_diag_log(
+                gpu_id,
+                4,
+                outcome.pgraph_serviced,
+                outcome.pgraph_exception,
+                outcome.pgraph_exception_detail,
+                outcome.pgraph_sm_global_esr,
+            );
+        }
+    }
+    if outcome.stuck_mask != 0 || err != 0 {
+        unsafe {
+            nv_rs_gv100_irq_diag_log(gpu_id, 1, outcome.stuck_mask, active_mask, err, pmc0);
+        }
+    }
+}
+
 /// Atomic per-`LiveEngine` IRQ callback context kept completely separate from
 /// `LiveEngine` so `irq_adapter.c` callbacks (`mask`, `unmask`, `top`, `thread`)
 /// NEVER borrow `&mut LiveEngine` or `&LiveEngine`, eliminating aliasing UB with
@@ -494,6 +559,12 @@ impl LiveIrqContext {
                     self.armed.store(false, Ordering::SeqCst);
                 }
             }
+            let pmc0 = if outcome.stuck_mask != 0 {
+                pci_read32_checked(pci, u64::from(PMC_INTR_0)).unwrap_or(u32::MAX)
+            } else {
+                0
+            };
+            log_gv100_service_outcome(gpu_id, &outcome, final_servicer.active_mask, 0, pmc0);
             // If `live_irq_mask` raced concurrently with `thread_service_into_with_sink`
             // during `nv_rs_irq_quiesce`, re-mask only the stall bank (`PMC_INTR_EN_CLEAR_0`)
             // before returning so `synchronize_irq` guarantees stall interrupts stay masked
@@ -510,6 +581,15 @@ impl LiveIrqContext {
         self.active_mask.store(0, Ordering::Release);
         let _ = StormGuardedServicer::mask_stall(&mut io, failed_mask);
         self.armed.store(false, Ordering::SeqCst);
+        let pmc0 = pci_read32_checked(pci, u64::from(PMC_INTR_0)).unwrap_or(u32::MAX);
+        outcome.stuck_mask |= failed_mask;
+        log_gv100_service_outcome(
+            gpu_id,
+            &outcome,
+            0,
+            if last_err.0 != 0 { last_err.0 } else { 1 },
+            pmc0,
+        );
         unsafe {
             nv_rs_bringup_note(
                 pci,
@@ -1966,9 +2046,36 @@ impl LiveEngine {
         }
         let scratch = unsafe { &mut *core::ptr::addr_of_mut!(FAULT_BATCH_SCRATCH) };
         mapper.set_faulting_gpu(self.gpu_id);
-        let res = ring.service_batch(self, entries, scratch, mapper).ok();
+        let res = match ring.service_batch(self, entries, scratch, mapper) {
+            Ok(summary) => Some(summary),
+            Err(st) => {
+                unsafe {
+                    nv_rs_gv100_irq_diag_log(
+                        self.gpu_id,
+                        5,
+                        st.0,
+                        ring.cached_get,
+                        ring.cached_put,
+                        ring.max_entries,
+                    );
+                }
+                None
+            }
+        };
         self.fault_ring = ring;
         res
+    }
+
+    /// Polls and W1C-clears a latched GV100 non-replayable HUB MMU fault (`0x100e4c..0x100e60`).
+    #[inline(never)]
+    pub fn poll_non_replayable_mmu_fault(&mut self) -> Option<NonReplayableMmuFault> {
+        if !self.active
+            || self.pci.is_null()
+            || !matches!(self.arch_mode, EngineArchMode::VoltaGv100)
+        {
+            return None;
+        }
+        poll_non_replayable_mmu_fault(self).ok().flatten()
     }
 
     /// Arms storm-guarded PGRAPH-only (`0x1000`) PCI interrupts when `live_pci_irq=1`.
@@ -2072,6 +2179,18 @@ impl LiveEngine {
                 }
             }
         } else {
+            let pmc0 = self.rd32(u64::from(PMC_INTR_0));
+            let outcome = ServiceOutcome {
+                stuck_mask: self.irq_servicer.stuck_mask,
+                ..ServiceOutcome::default()
+            };
+            log_gv100_service_outcome(
+                self.gpu_id,
+                &outcome,
+                self.irq_servicer.active_mask,
+                0,
+                pmc0,
+            );
             unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, self.irq_servicer.stuck_mask) };
         }
     }
@@ -2142,6 +2261,14 @@ impl LiveEngine {
             );
         }
         if self.irq_servicer.active_mask == 0 || self.irq_servicer.stuck_mask != 0 {
+            let pmc0 = self.rd32(u64::from(PMC_INTR_0));
+            log_gv100_service_outcome(
+                self.gpu_id,
+                &outcome,
+                self.irq_servicer.active_mask,
+                0,
+                pmc0,
+            );
             unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, self.irq_servicer.stuck_mask) };
         }
     }
@@ -11102,6 +11229,15 @@ impl LiveEnginePool {
         any.then_some((total, cancelled_gpu_id))
     }
 
+    pub fn poll_all_non_replayable_mmu_faults(&mut self) -> Option<(u32, NonReplayableMmuFault)> {
+        for eng in self.engines.iter_mut() {
+            if let Some(fault) = eng.poll_non_replayable_mmu_fault() {
+                return Some((eng.gpu_id, fault));
+            }
+        }
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     pub fn activate(
@@ -13756,6 +13892,17 @@ mod tests {
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_bringup_note(_pci: *mut c_void, _code: u32, _value: u32) {}
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_gv100_irq_diag_log(
+        _gpu_id: u32,
+        _kind: u32,
+        _a: u32,
+        _b: u32,
+        _c: u32,
+        _d: u32,
+    ) {
+    }
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_uvm_fault_poll_stop() {}

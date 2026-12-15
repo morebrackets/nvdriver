@@ -4041,6 +4041,12 @@ pub(crate) unsafe fn service_replayable_faults(
     unsafe { (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).service_all_replayable_faults(mapper) }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn poll_non_replayable_mmu_fault(
+) -> Option<(u32, nv_rs_core::gpu::gv100_irq_service::NonReplayableMmuFault)> {
+    unsafe { (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).poll_all_non_replayable_mmu_faults() }
+}
+
 #[cfg(nv_rs_edu_guest)]
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_modeset_register_gpu(
@@ -4064,6 +4070,12 @@ pub extern "C" fn nv_rs_modeset_unregister_gpu(_gpu_id: u32) -> bool {
 pub(crate) unsafe fn service_replayable_faults(
     _mapper: &mut impl nv_rs_core::uvm::replayable_faults::FaultPageMapper,
 ) -> Option<(nv_rs_core::uvm::replayable_faults::ServiceSummary, u32)> {
+    None
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn poll_non_replayable_mmu_fault(
+) -> Option<(u32, nv_rs_core::gpu::gv100_irq_service::NonReplayableMmuFault)> {
     None
 }
 

@@ -49,6 +49,11 @@ class WorkqueueCompatTests(unittest.TestCase):
             + "\n".join(offenders),
         )
 
+    def test_vm_build_scripts_copy_shared_wq_header(self) -> None:
+        for rel in ("tools/vm/build_guest_test.sh", "tools/vm/test_acpi_psr.sh"):
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn("nv_rs_wq.h", text, f"{rel} must copy nv_rs_wq.h")
+
 
 if __name__ == "__main__":
     unittest.main()

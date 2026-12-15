@@ -347,7 +347,10 @@ if [ "${REQUIRE_VAAPI}" = "1" ] || {
     [ -e /dev/dri/renderD128 ] &&
     has_nvidia_vaapi_backend
 }; then
-    if command -v vainfo >/dev/null 2>&1 && [ -e /dev/dri/renderD128 ]; then
+    if [ "${GPU_PROBE_ABORTED}" -ne 0 ]; then
+        echo "FAIL: vaapi_nvdec_profiles (skipped after earlier GPU probe failure/timeout)"
+        FAIL=$((FAIL + 1))
+    elif command -v vainfo >/dev/null 2>&1 && [ -e /dev/dri/renderD128 ]; then
         # Run without tripping GPU_PROBE_ABORTED unless the probe timed out (rc=124),
         # so an ordinary VA-API backend mismatch never hides CUDA coexistence.
         vaapi_rc=0

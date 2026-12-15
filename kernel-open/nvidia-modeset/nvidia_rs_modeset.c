@@ -547,6 +547,10 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NVDISP_WIN_SET_CROPPED_SIZE_IN 0x0298U
 #define NVDISP_WIN_SET_SIZE_OUT        0x02a4U
 #define NVDISP_WIN_SET_CONTROL         0x0308U
+/* NVC37E/NVC67E/NVC97E_SET_PRESENT_CONTROL (0x0308):
+ * bits [3:0] = MIN_PRESENT_INTERVAL, bits [6:4] = BEGIN_MODE (0=NON_TEARING, 1=IMMEDIATE). */
+#define NVDISP_WIN_PRESENT_CTRL_NON_TEARING 0x00000001U
+#define NVDISP_WIN_PRESENT_CTRL_IMMEDIATE   (1U << 4)
 #define NVDISP_WIN_SET_SURF_HI_ISO0    0x0658U
 #define NVDISP_WIN_SET_SURF_LO_ISO0    0x0670U
 
@@ -5985,12 +5989,14 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				NVDISP_WIN_SET_CROPPED_SIZE_IN, wh);
 		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 				NVDISP_WIN_SET_SIZE_OUT, wh);
+		/* Program NVC37E..NVC97E_SET_PRESENT_CONTROL (0x0308, EvoFlipC3Common):
+		 * - async/tearing flip: BEGIN_MODE=IMMEDIATE (1<<4), MIN_PRESENT_INTERVAL=0
+		 * - vsync flip:         BEGIN_MODE=NON_TEARING (0),  MIN_PRESENT_INTERVAL=1
+		 * UPDATE (0x0200) is always the flip trigger (0x1). */
 		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
-				NVDISP_WIN_SET_CONTROL, 0U);
-		/* UPDATE is the trigger for this window, not the tearing selector.  Tearing is
-		 * SET_PRESENT_CONTROL.BEGIN_MODE (0x308), which this driver does not program yet; a 0
-		 * here -- what commit->tearing would produce for a synchronous flip -- asks for no
-		 * update at all, and nouveau always writes 1 | interlock (wndwc37e.c). */
+				NVDISP_WIN_SET_CONTROL,
+				commit->tearing ? NVDISP_WIN_PRESENT_CTRL_IMMEDIATE
+						: NVDISP_WIN_PRESENT_CTRL_NON_TEARING);
 		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 				NVDISP_WIN_UPDATE, 0x1U);
 		nvdisp_pb_kickoff(win_ctrl, dev->win_put[head]);

@@ -3182,10 +3182,85 @@ static bool nv_rs_plane_format_mod_supported(struct drm_plane *plane,
 	return false;
 }
 
+#ifdef NV_RS_HAVE_DRM_ATOMIC_ASYNC_CHECK_FLIP
+static int nv_rs_cursor_atomic_async_check(struct drm_plane *plane,
+					   nv_rs_drm_atomic_state_t *state,
+					   bool flip)
+#else
+static int nv_rs_cursor_atomic_async_check(struct drm_plane *plane,
+					   nv_rs_drm_atomic_state_t *state)
+#endif
+{
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(plane->dev);
+	struct drm_plane_state *old_state = drm_atomic_get_old_plane_state(state, plane);
+	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
+	struct drm_crtc_state *crtc_state;
+
+#ifdef NV_RS_HAVE_DRM_ATOMIC_ASYNC_CHECK_FLIP
+	if (flip)
+		return -EINVAL;
+#endif
+	if (plane->type != DRM_PLANE_TYPE_CURSOR || !old_state || !new_state)
+		return -EINVAL;
+	if (!nv_dev->kms_dev || !nv_kms.move_cursor)
+		return -EINVAL;
+	/* Fast CursorImm PIO only moves an already-bound cursor surface on the same active CRTC. */
+	if (!old_state->crtc || old_state->crtc != new_state->crtc)
+		return -EINVAL;
+	if (!old_state->fb || old_state->fb != new_state->fb)
+		return -EINVAL;
+	if (!old_state->visible || !new_state->visible || new_state->fence)
+		return -EINVAL;
+	if (old_state->crtc_w != new_state->crtc_w ||
+	    old_state->crtc_h != new_state->crtc_h ||
+	    old_state->src_w != new_state->src_w ||
+	    old_state->src_h != new_state->src_h)
+		return -EINVAL;
+	crtc_state = drm_atomic_get_new_crtc_state(state, new_state->crtc);
+	if (!crtc_state)
+		crtc_state = new_state->crtc->state;
+	if (!crtc_state || !crtc_state->active || drm_atomic_crtc_needs_modeset(crtc_state))
+		return -EINVAL;
+	return 0;
+}
+
+static void nv_rs_cursor_atomic_async_update(struct drm_plane *plane,
+					     nv_rs_drm_atomic_state_t *state)
+{
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(plane->dev);
+	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
+
+	plane->state->src_x = new_state->src_x;
+	plane->state->src_y = new_state->src_y;
+	plane->state->src_w = new_state->src_w;
+	plane->state->src_h = new_state->src_h;
+	plane->state->crtc_x = new_state->crtc_x;
+	plane->state->crtc_y = new_state->crtc_y;
+	plane->state->crtc_w = new_state->crtc_w;
+	plane->state->crtc_h = new_state->crtc_h;
+	plane->state->src = new_state->src;
+	plane->state->dst = new_state->dst;
+	plane->state->visible = new_state->visible;
+
+	if (nv_dev->kms_dev && nv_kms.move_cursor && new_state->crtc)
+		(void)nv_kms.move_cursor(nv_dev->kms_dev,
+					 to_nv_crtc(new_state->crtc)->head,
+					 new_state->crtc_x,
+					 new_state->crtc_y);
+}
+
 static const struct drm_plane_helper_funcs nv_rs_plane_helper_funcs = {
 	.prepare_fb    = drm_gem_plane_helper_prepare_fb,
 	.atomic_check  = nv_rs_plane_atomic_check,
 	.atomic_update = nv_rs_plane_atomic_update,
+};
+
+static const struct drm_plane_helper_funcs nv_rs_cursor_plane_helper_funcs = {
+	.prepare_fb         = drm_gem_plane_helper_prepare_fb,
+	.atomic_check       = nv_rs_plane_atomic_check,
+	.atomic_update      = nv_rs_plane_atomic_update,
+	.atomic_async_check = nv_rs_cursor_atomic_async_check,
+	.atomic_async_update = nv_rs_cursor_atomic_async_update,
 };
 
 static const struct drm_plane_funcs nv_rs_plane_funcs = {
@@ -3690,7 +3765,7 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 		if (ret)
 			goto err_cleanup;
 		drm_plane_helper_add(&nv_dev->cursor_planes[i],
-				     &nv_rs_plane_helper_funcs);
+				     &nv_rs_cursor_plane_helper_funcs);
 #ifdef DRM_MODE_BLEND_PREMULTI
 		drm_plane_create_blend_mode_property(&nv_dev->cursor_planes[i],
 						     BIT(DRM_MODE_BLEND_PREMULTI));

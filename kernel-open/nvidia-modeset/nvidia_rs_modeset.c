@@ -5488,6 +5488,22 @@ static int kms_validate_mode(struct nv_rs_kms_device *dev, u32 dpy_id,
 	return rc;
 }
 
+/* Write CursorImm PIO hotspot coordinates and trigger immediate update (no Core/Window push). */
+static void kms_hw_cursor_imm_move(struct nv_rs_kms_device *dev, u32 head, s32 x, s32 y)
+{
+	void __iomem *cur_ctrl = dev->disp_bar0 + 0x58000U +
+				 head * NV_UDISP_CHANNEL_STRIDE;
+	u32 pos = (((u32)y & 0xffffU) << 16) | ((u32)x & 0xffffU);
+	int tries;
+
+	for (tries = 0; tries < 10 && readl(cur_ctrl + 0x008U) < 2U; tries++)
+		udelay(1);
+	if (readl(cur_ctrl + 0x008U) >= 2U) {
+		writel(pos, cur_ctrl + 0x208U);
+		writel(0U, cur_ctrl + 0x200U);
+	}
+}
+
 static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			      const struct nv_rs_kms_head_commit *commit)
 {
@@ -5999,17 +6015,28 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	/* 3. Update CursorImm PIO hotspot position if a hardware cursor is attached. */
 out_cursor_imm:
 	if (commit->cursor_mem && dev->cursor_ready[head] &&
-	    dev->caps.cursor_channel_class != 0) {
-		void __iomem *cur_ctrl = dev->disp_bar0 + 0x58000U +
-					 head * NV_UDISP_CHANNEL_STRIDE;
-		u32 pos = (((u32)commit->cursor_y & 0xffffU) << 16) |
-			  ((u32)commit->cursor_x & 0xffffU);
+	    dev->caps.cursor_channel_class != 0)
+		kms_hw_cursor_imm_move(dev, head, commit->cursor_x, commit->cursor_y);
+	return 0;
+}
 
-		if (readl(cur_ctrl + 0x008U) >= 2U) {
-			writel(pos, cur_ctrl + 0x208U);
-			writel(0U, cur_ctrl + 0x200U);
-		}
+static int kms_move_cursor(struct nv_rs_kms_device *dev, u32 head, s32 x, s32 y)
+{
+	struct nv_rs_kms_head_state *hs;
+
+	if (!dev || head >= dev->num_heads)
+		return -EINVAL;
+
+	mutex_lock(&nv_rs_kms_lock);
+	hs = &dev->heads[head];
+	if (!dev->disp_bar0 || !dev->cursor_ready[head] ||
+	    dev->caps.cursor_channel_class == 0 ||
+	    !hs->hw_active || hs->hw_cursor_handle_id == 0) {
+		mutex_unlock(&nv_rs_kms_lock);
+		return -EINVAL;
 	}
+	kms_hw_cursor_imm_move(dev, head, x, y);
+	mutex_unlock(&nv_rs_kms_lock);
 	return 0;
 }
 
@@ -6401,6 +6428,7 @@ int nv_rs_kms_get_ops(struct nv_rs_kms_ops *out_ops)
 	out_ops->export_dmabuf_sgt_fd    = kms_export_dmabuf_sgt_fd;
 	out_ops->free_memory             = kms_free_memory;
 	out_ops->commit_head             = kms_commit_head;
+	out_ops->move_cursor             = kms_move_cursor;
 	out_ops->validate_mode           = kms_validate_mode;
 	out_ops->enable_vblank           = kms_enable_vblank;
 	out_ops->disable_vblank          = kms_disable_vblank;

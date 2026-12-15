@@ -329,15 +329,23 @@ int main(void)
     assert(hs.hw_audio_cleanup_dpy_id == 0x00000100U);
     assert(hs.hw_audio_cleanup_mask == NV_KMS_AUDIO_CLEANUP_ELD);
 
-    /* Cross-head handoff clears stale cleanup on old head for the same dpy_id. */
-    fail_cmd = 0U;
+    /* Cross-head handoff transfers pending cleanup to successor if successor fails first control. */
     dev.heads[0] = hs;
     memset(&dev.heads[1], 0, sizeof(dev.heads[1]));
     commit.dpy_id = 0x00000100U;
     commit.connector_type = NV_RS_KMS_CONN_HDMI;
+    fail_cmd = NV0073_CMD_SPECIFIC_SET_HDMI_AUDIO_MUTESTREAM;
+    kms_audio_enable_head(&dev, 1, &dev.heads[1], &commit);
+    assert(!dev.heads[1].hw_audio_active);
+    assert(dev.heads[0].hw_audio_cleanup_mask == 0U && dev.heads[0].hw_audio_cleanup_dpy_id == 0U);
+    assert(dev.heads[1].hw_audio_cleanup_mask == NV_KMS_AUDIO_CLEANUP_ELD);
+    assert(dev.heads[1].hw_audio_cleanup_dpy_id == 0x00000100U);
+
+    /* Retrying on successor clears transferred cleanup once RM succeeds. */
+    fail_cmd = 0U;
     kms_audio_enable_head(&dev, 1, &dev.heads[1], &commit);
     assert(dev.heads[1].hw_audio_active);
-    assert(dev.heads[0].hw_audio_cleanup_mask == 0U && dev.heads[0].hw_audio_cleanup_dpy_id == 0U);
+    assert(dev.heads[1].hw_audio_cleanup_mask == 0U && dev.heads[1].hw_audio_cleanup_dpy_id == 0U);
 
     return 0;
 }

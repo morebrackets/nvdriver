@@ -4076,15 +4076,18 @@ static void kms_audio_enable_head(struct nv_rs_kms_device *dev, u32 head,
 	    commit->connector_type != NV_RS_KMS_CONN_DP)
 		return;
 
-	/* Retiring/handing off the same connector to another head clears any stale
-	 * audio ownership or deferred cleanup on the previous head so it cannot
-	 * later mute or invalidate ELD on this active display. */
+	/* Retiring/handing off the same connector to another head transfers any active
+	 * or pending cleanup obligations to this head before clearing the previous head,
+	 * so an immediate enable failure here never drops outstanding teardown work. */
 	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
 		struct nv_rs_kms_head_state *other = &dev->heads[i];
 
 		if (other == hs)
 			continue;
 		if (other->hw_audio_active && other->hw_audio_dpy_id == commit->dpy_id) {
+			progressed_mask |= NV_KMS_AUDIO_CLEANUP_ELD | NV_KMS_AUDIO_CLEANUP_MUTE;
+			if (other->hw_audio_conn_type == NV_RS_KMS_CONN_DP)
+				progressed_mask |= NV_KMS_AUDIO_CLEANUP_DP_DISABLE;
 			other->hw_audio_active = false;
 			other->hw_audio_dpy_id = 0U;
 			other->hw_audio_conn_type = NV_RS_KMS_CONN_UNKNOWN;
@@ -4093,6 +4096,7 @@ static void kms_audio_enable_head(struct nv_rs_kms_device *dev, u32 head,
 		}
 		if (other->hw_audio_cleanup_mask != 0U &&
 		    other->hw_audio_cleanup_dpy_id == commit->dpy_id) {
+			progressed_mask |= other->hw_audio_cleanup_mask;
 			other->hw_audio_cleanup_mask = 0U;
 			other->hw_audio_cleanup_dpy_id = 0U;
 			other->hw_audio_cleanup_conn_type = NV_RS_KMS_CONN_UNKNOWN;
@@ -6057,8 +6061,11 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		}
 		if (!kms_hw_quiesce_heads_for_enable(dev, head, commit->dpy_id))
 			return -EBUSY;
-		/* Tear down prior audio only after mode validation and Core quiesce succeed
-		 * so a rejected or busy modeset never interrupts currently running audio. */
+		if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 352U))
+			return -EBUSY;
+		/* Tear down prior audio only after mode validation, Core quiesce, and
+		 * Core ring space checks succeed so a rejected/busy modeset never mutes
+		 * currently running audio. */
 		if (hs->hw_audio_active || hs->hw_audio_cleanup_mask != 0U) {
 			u32 cur_dpy = hs->hw_audio_active ?
 				      hs->hw_audio_dpy_id :

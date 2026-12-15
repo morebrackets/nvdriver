@@ -3352,6 +3352,14 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 					    commit.head, rc);
 	}
 	drm_crtc_vblank_off(crtc);
+	if (crtc->state && crtc->state->event) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&crtc->dev->event_lock, flags);
+		drm_crtc_send_vblank_event(crtc, crtc->state->event);
+		crtc->state->event = NULL;
+		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+	}
 }
 
 static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,

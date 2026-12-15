@@ -392,6 +392,7 @@ struct nv_rs_drm_file_priv {
 struct nv_rs_drm_crtc {
 	struct drm_crtc base;
 	u32 head;
+	u32 hw_cursor_fb_id;
 };
 
 struct nv_rs_drm_connector {
@@ -3209,6 +3210,9 @@ static int nv_rs_cursor_atomic_async_check(struct drm_plane *plane,
 		return -EINVAL;
 	if (!old_state->fb || old_state->fb != new_state->fb)
 		return -EINVAL;
+	if (!new_state->fb->base.id ||
+	    READ_ONCE(to_nv_crtc(new_state->crtc)->hw_cursor_fb_id) != new_state->fb->base.id)
+		return -EINVAL;
 	if (!old_state->visible || !new_state->visible || new_state->fence)
 		return -EINVAL;
 	if (old_state->crtc_w != new_state->crtc_w ||
@@ -3242,11 +3246,15 @@ static void nv_rs_cursor_atomic_async_update(struct drm_plane *plane,
 	plane->state->dst = new_state->dst;
 	plane->state->visible = new_state->visible;
 
-	if (nv_dev->kms_dev && nv_kms.move_cursor && new_state->crtc)
-		(void)nv_kms.move_cursor(nv_dev->kms_dev,
-					 to_nv_crtc(new_state->crtc)->head,
-					 new_state->crtc_x,
-					 new_state->crtc_y);
+	if (nv_dev->kms_dev && nv_kms.move_cursor && new_state->crtc) {
+		struct nv_rs_drm_crtc *nv_crtc = to_nv_crtc(new_state->crtc);
+
+		if (nv_kms.move_cursor(nv_dev->kms_dev,
+				       nv_crtc->head,
+				       new_state->crtc_x,
+				       new_state->crtc_y) != 0)
+			WRITE_ONCE(nv_crtc->hw_cursor_fb_id, 0);
+	}
 }
 
 static const struct drm_plane_helper_funcs nv_rs_plane_helper_funcs = {
@@ -3426,6 +3434,7 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 			pr_warn_ratelimited("nvidia_rs_drm: head %u disable commit failed (%d)\n",
 					    commit.head, rc);
 	}
+	WRITE_ONCE(to_nv_crtc(crtc)->hw_cursor_fb_id, 0);
 	drm_crtc_vblank_off(crtc);
 }
 
@@ -3501,6 +3510,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				commit.cursor_mem = cur_fb->nv_gem->kms_mem;
 		}
 		{
+			struct nv_rs_drm_crtc *nv_crtc = to_nv_crtc(crtc);
 			int rc = 0, tries;
 
 			for (tries = 0; tries < 3; tries++) {
@@ -3509,9 +3519,17 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 					break;
 				usleep_range(1000, 2000);
 			}
-			if (rc != 0)
+			if (rc == 0) {
+				WRITE_ONCE(nv_crtc->hw_cursor_fb_id,
+					   (commit.cursor_mem && cs && cs->fb) ?
+					   cs->fb->base.id : 0);
+			} else {
+				/* Force subsequent cursor moves through a full commit
+				 * until hardware programming succeeds again. */
+				WRITE_ONCE(nv_crtc->hw_cursor_fb_id, 0);
 				pr_warn_ratelimited("nvidia_rs_drm: head %u flip commit failed (%d)\n",
 						    commit.head, rc);
+			}
 		}
 	}
 

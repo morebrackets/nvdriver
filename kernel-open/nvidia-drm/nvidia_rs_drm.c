@@ -3340,7 +3340,6 @@ static bool nv_rs_async_flip_fb_programmable(struct nv_rs_drm_device *nv_dev,
 {
 	struct nv_rs_drm_fb *afb;
 	struct nv_rs_gem_object *agem;
-	bool direct_dma_ok;
 
 	if (!ps || !ps->fb || ps->fb->width == 0 || ps->fb->height == 0)
 		return false;
@@ -3348,13 +3347,17 @@ static bool nv_rs_async_flip_fb_programmable(struct nv_rs_drm_device *nv_dev,
 	agem = afb->nv_gem;
 	if (!agem)
 		return false;
-	direct_dma_ok = (nv_dev->caps.window_channel_class >= 0xc97eU &&
-			 agem->kind == NV_RS_GEM_DMABUF &&
-			 agem->import_sgt &&
-			 agem->import_sgt->nents == 1 &&
-			 agem->import_sgt->sgl &&
-			 sg_dma_address(agem->import_sgt->sgl) != 0);
-	return agem->kms_mem != NULL || direct_dma_ok;
+	if (nv_dev->caps.window_channel_class >= 0xc97eU) {
+		if (agem->kind == NV_RS_GEM_DMABUF &&
+		    agem->import_sgt &&
+		    agem->import_sgt->nents == 1 &&
+		    agem->import_sgt->sgl)
+			return (sg_dma_address(agem->import_sgt->sgl) + ps->fb->offsets[0]) != 0;
+		return agem->kms_mem != NULL &&
+		       agem->kms_mem->is_vidmem != 0 &&
+		       (agem->kms_mem->vram_offset + ps->fb->offsets[0]) != 0;
+	}
+	return agem->kms_mem != NULL && agem->kms_mem->rm_ctxdma_handle != 0;
 }
 
 static int nv_rs_crtc_atomic_check(struct drm_crtc *crtc,

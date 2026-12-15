@@ -392,6 +392,7 @@ struct nv_rs_drm_file_priv {
 struct nv_rs_drm_crtc {
 	struct drm_crtc base;
 	u32 head;
+	struct mutex cursor_lock;
 	u32 hw_cursor_fb_id;
 };
 
@@ -3233,6 +3234,10 @@ static void nv_rs_cursor_atomic_async_update(struct drm_plane *plane,
 {
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(plane->dev);
 	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
+	struct nv_rs_drm_crtc *nv_crtc = new_state->crtc ? to_nv_crtc(new_state->crtc) : NULL;
+
+	if (nv_crtc)
+		mutex_lock(&nv_crtc->cursor_lock);
 
 	plane->state->src_x = new_state->src_x;
 	plane->state->src_y = new_state->src_y;
@@ -3246,15 +3251,16 @@ static void nv_rs_cursor_atomic_async_update(struct drm_plane *plane,
 	plane->state->dst = new_state->dst;
 	plane->state->visible = new_state->visible;
 
-	if (nv_dev->kms_dev && nv_kms.move_cursor && new_state->crtc) {
-		struct nv_rs_drm_crtc *nv_crtc = to_nv_crtc(new_state->crtc);
-
+	if (nv_dev->kms_dev && nv_kms.move_cursor && nv_crtc) {
 		if (nv_kms.move_cursor(nv_dev->kms_dev,
 				       nv_crtc->head,
 				       new_state->crtc_x,
 				       new_state->crtc_y) != 0)
 			WRITE_ONCE(nv_crtc->hw_cursor_fb_id, 0);
 	}
+
+	if (nv_crtc)
+		mutex_unlock(&nv_crtc->cursor_lock);
 }
 
 static const struct drm_plane_helper_funcs nv_rs_plane_helper_funcs = {
@@ -3413,16 +3419,18 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 				      nv_rs_drm_atomic_state_t *state)
 {
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(crtc->dev);
+	struct nv_rs_drm_crtc *nv_crtc = to_nv_crtc(crtc);
 	struct nv_rs_kms_head_commit commit;
 
 	(void)state;
 	/* Detach scanout window and wait for Core UPDATE completion before
 	 * disabling vblank so atomic_flush never signals completion while scanout runs. */
+	mutex_lock(&nv_crtc->cursor_lock);
 	if (nv_dev->kms_dev) {
 		int rc = 0, tries;
 
 		memset(&commit, 0, sizeof(commit));
-		commit.head = to_nv_crtc(crtc)->head;
+		commit.head = nv_crtc->head;
 		commit.enable = 0;
 		for (tries = 0; tries < 3; tries++) {
 			rc = nv_kms.commit_head(nv_dev->kms_dev, &commit);
@@ -3434,7 +3442,8 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 			pr_warn_ratelimited("nvidia_rs_drm: head %u disable commit failed (%d)\n",
 					    commit.head, rc);
 	}
-	WRITE_ONCE(to_nv_crtc(crtc)->hw_cursor_fb_id, 0);
+	WRITE_ONCE(nv_crtc->hw_cursor_fb_id, 0);
+	mutex_unlock(&nv_crtc->cursor_lock);
 	drm_crtc_vblank_off(crtc);
 }
 
@@ -3442,6 +3451,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				    nv_rs_drm_atomic_state_t *state)
 {
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(crtc->dev);
+	struct nv_rs_drm_crtc *nv_crtc = to_nv_crtc(crtc);
 	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
 	struct nv_rs_kms_head_commit commit;
 	unsigned long flags;
@@ -3499,6 +3509,10 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 					commit.primary_mem = nv_fb->nv_gem->kms_mem;
 			}
 		}
+		/* Serialize cursor-state capture + commit_head against concurrent
+		 * async CursorImm moves on this CRTC so a primary-only flip never
+		 * overwrites a newer cursor position with a stale snapshot. */
+		mutex_lock(&nv_crtc->cursor_lock);
 		if (cs && cs->fb && cs->visible) {
 			struct nv_rs_drm_fb *cur_fb = to_nv_fb(cs->fb);
 
@@ -3510,7 +3524,6 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				commit.cursor_mem = cur_fb->nv_gem->kms_mem;
 		}
 		{
-			struct nv_rs_drm_crtc *nv_crtc = to_nv_crtc(crtc);
 			int rc = 0, tries;
 
 			for (tries = 0; tries < 3; tries++) {
@@ -3531,6 +3544,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 						    commit.head, rc);
 			}
 		}
+		mutex_unlock(&nv_crtc->cursor_lock);
 	}
 
 	if (crtc_state && crtc_state->event) {
@@ -3790,6 +3804,7 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 #endif
 
 		nv_dev->crtcs[i].head = i;
+		mutex_init(&nv_dev->crtcs[i].cursor_lock);
 		ret = drm_crtc_init_with_planes(dev, &nv_dev->crtcs[i].base,
 						&nv_dev->primary_planes[i],
 						&nv_dev->cursor_planes[i],

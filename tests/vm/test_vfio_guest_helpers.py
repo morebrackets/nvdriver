@@ -640,6 +640,18 @@ class BuildQemuCmdTests(unittest.TestCase):
         )
         self.assertLess(cmd.index("-drive"), cmd.index("-kernel"))
 
+    def test_pass_audio_attaches_multifunction_hda_sibling(self) -> None:
+        cmd = self._cmd(
+            ["0000:2b:00.0"],
+            rombar_off=True,
+            audio_bdfs={"0000:2b:00.0": "0000:2b:00.1"},
+        )
+        self.assertIn(
+            "vfio-pci,host=0000:2b:00.0,bus=rp0,addr=00.0,multifunction=on,rombar=0",
+            cmd,
+        )
+        self.assertIn("vfio-pci,host=0000:2b:00.1,bus=rp0,addr=00.1", cmd)
+
 
 class StockLoadBlockTests(unittest.TestCase):
     def test_drm_insmod_is_best_effort(self) -> None:

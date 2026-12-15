@@ -6673,8 +6673,8 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
         // memory object by numeric handle.
         #[cfg(not(nv_rs_edu_guest))]
         if escape == 0x34 && top.len() >= 0x1c {
-            let h_client_src = nv_rs_core::le::u32(top, 0x0c);
-            let h_object_src = nv_rs_core::le::u32(top, 0x10);
+            let h_client_src = nv_rs_core::le::idx::u32(top, 0x0c);
+            let h_object_src = nv_rs_core::le::idx::u32(top, 0x10);
             if (&*node).server.client_owner(h_client_src) != Some(MODESET_OWNER) {
                 let user_caller = Caller {
                     owner: u64::MAX,
@@ -6687,10 +6687,10 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                     .server
                     .may_dup_from(&user_caller, h_client_src, h_object_src)
                 {
-                    nv_rs_core::le::set::u32(
+                    nv_rs_core::le::idx::put_u32(
                         top,
                         0x18,
-                        nv_rs_core::rmapi::status::INSUFFICIENT_PERMISSIONS,
+                        nv_rs_core::rmapi::status::INSUFFICIENT_PERMISSIONS.0,
                     );
                     return;
                 }

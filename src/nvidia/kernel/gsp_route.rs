@@ -8890,15 +8890,20 @@ fn find_fast_semsurf_waiter_candidates(
 /// Rolls back a `firing = true` waiter after a transient error or KCB `Full`.
 /// Returns `true` if a concurrent `UNREGISTER_WAITER` marked `cancel_requested` and the
 /// waiter was retired instead of kept active for retry.
+///
+/// For kernel-callback waiters (`callback_fn != 0`), `UNREGISTER_WAITER` already returned
+/// `ST_OBJECT_NOT_FOUND` when it observed `firing == true`, leaving callback/refcount
+/// completion ownership with RM delivery; never retire without delivering the callback.
 fn rollback_firing_waiter(slot: usize, order: u64, mark_satisfied_on_keep: bool) -> bool {
     let _guard = FastSemSurfLockGuard::acquire();
     let w = unsafe { &mut (*core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS))[slot] };
     if w.active && w.order == order {
-        if w.cancel_requested {
+        if w.cancel_requested && w.callback_fn == 0 {
             retire_fast_semsurf_waiter(w);
             true
         } else {
             w.firing = false;
+            w.cancel_requested = false;
             if mark_satisfied_on_keep {
                 w.satisfied = true;
                 w.new_val = 0;
@@ -14505,9 +14510,10 @@ mod tests {
         assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 0);
         assert_eq!(TEST_QUEUED_KCBS.load(Ordering::Acquire), 1);
 
-        // 5. Concurrent UNREGISTER_WAITER while a waiter is firing + Full retry:
-        //    UNREGISTER_WAITER returns ST_OBJECT_NOT_FOUND and marks cancel_requested=true;
-        //    on Full rollback, the pump retires the waiter so a later pump NEVER fires it!
+        // 5. Concurrent UNREGISTER_WAITER while a kernel-callback waiter is firing + Full retry:
+        //    UNREGISTER_WAITER returns ST_OBJECT_NOT_FOUND (caller retains ref waiting for
+        //    callback), so on Full rollback the pump preserves the callback obligation and
+        //    delivers it on the follow-up pump once queue space returns (never leaking the ref).
         static UNREG_NOTIFY_HANDLE: core::sync::atomic::AtomicU64 =
             core::sync::atomic::AtomicU64::new(0);
         UNREG_NOTIFY_HANDLE.store(kcb.as_ptr() as usize as u64, Ordering::Release);
@@ -14556,20 +14562,23 @@ mod tests {
             &mut os
         ));
         TEST_FORCE_KCB_FULL.store(false, Ordering::Release);
-        // Pump retired the cancelled waiter on Full instead of leaving it active for retry!
-        assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 0);
-        assert!(!pump_fast_semsurf_waiters_inner(
+        // Pump preserved the callback waiter on Full and delivers it on retry!
+        assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 1);
+        assert_eq!(TEST_QUEUED_KCBS.load(Ordering::Acquire), 0);
+        assert!(pump_fast_semsurf_waiters_inner(
             Some(0x205),
             None,
             false,
             true,
             &mut os
         ));
-        assert_eq!(TEST_QUEUED_KCBS.load(Ordering::Acquire), 0);
+        assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 0);
+        assert_eq!(TEST_QUEUED_KCBS.load(Ordering::Acquire), 1);
 
         // 6. Reused waiter slot after unpublish MUST reset `satisfied` and `cancel_requested`:
         //    poison slot 0 inactive with satisfied=true, register a waiter with wait_val=100
         //    while slot value is 0 -> next pump MUST NOT spuriously fire it!
+        TEST_QUEUED_KCBS.store(0, Ordering::Release);
         {
             let _guard = FastSemSurfLockGuard::acquire();
             let waiters = unsafe { &mut *core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS) };

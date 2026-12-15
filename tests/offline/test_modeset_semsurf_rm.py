@@ -29,6 +29,7 @@ class ModesetSemSurfRmTests(unittest.TestCase):
                 "static void kms_semsurf_waiter_put(",
                 "static void kms_semsurf_rm_callback_ex(",
                 "static void kms_semsurf_destroy(",
+                "static u64 kms_semsurf_read(",
                 "static int kms_semsurf_signal(",
                 "static int kms_semsurf_register_waiter(",
                 "static bool kms_semsurf_cancel_waiter(",
@@ -129,6 +130,8 @@ struct nv_rs_kms_semsurf {
 };
 
 static u32 next_ctrl_rc;
+static int next_read_rc;
+static u64 rm_slots[8];
 static u32 last_ctrl_cmd, last_ctrl_size;
 static u64 last_ctrl_words[4];
 static u32 free_order[8];
@@ -141,7 +144,20 @@ static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32
     last_ctrl_size = size;
     memset(last_ctrl_words, 0, sizeof(last_ctrl_words));
     memcpy(last_ctrl_words, params, size <= sizeof(last_ctrl_words) ? size : sizeof(last_ctrl_words));
+    if (cmd == NV_SEMSURF_CMD_SET_VALUE && next_ctrl_rc == 0U && last_ctrl_words[0] < 8ULL)
+        rm_slots[last_ctrl_words[0]] = last_ctrl_words[1];
     return next_ctrl_rc;
+}
+
+static int nv_rs_modeset_read_semsurf(u32 h_client, u32 h_semsurf, u64 index, u64 *out_value)
+{
+    assert(h_client == 0xc1d00001U && h_semsurf == 0x000b0001U);
+    if (next_read_rc != 0)
+        return next_read_rc;
+    if (index >= 8ULL)
+        return -EINVAL;
+    *out_value = rm_slots[index];
+    return 0;
 }
 
 static void kms_rm_free(u32 h_client, u32 h_parent, u32 h_obj)
@@ -205,13 +221,33 @@ int main(void)
     kcb->func(kcb->arg, NULL, 0, 0, 0);
     assert(cb_fired == 2 && cb_ctx_seen == (void *)0x9999);
 
-    /* 5. SET_VALUE (0x00da0004) forwards to RM and maps BUSY_RETRY to -EAGAIN. */
+    /* 5. SET_VALUE (0x00da0004) forwards to RM, kms_semsurf_read reads RM backing,
+     *    and BUSY_RETRY maps to -EAGAIN. */
     next_ctrl_rc = 0U;
+    next_read_rc = 0;
     assert(kms_semsurf_signal(ss, 2, 100) == 0);
     assert(last_ctrl_cmd == NV_SEMSURF_CMD_SET_VALUE && last_ctrl_size == 16U);
     assert(last_ctrl_words[0] == 2ULL && last_ctrl_words[1] == 100ULL);
+    assert(kms_semsurf_read(ss, 2) == 100ULL);
+    assert(kms_semsurf_read(ss, 0) == 0ULL);
+    /* RM-backed read consults RM even past local ss->count (ss->count == 4). */
+    rm_slots[6] = 777ULL;
+    assert(kms_semsurf_read(ss, 6) == 777ULL);
+    next_read_rc = -EAGAIN;
+    assert(kms_semsurf_read(ss, 2) == 0ULL);
+    next_read_rc = 0;
     next_ctrl_rc = NV_ERR_BUSY_RETRY;
     assert(kms_semsurf_signal(ss, 2, 101) == -EAGAIN);
+
+    /* 5b. Non-RM local surface continues to use ss->values directly. */
+    struct nv_rs_kms_semsurf *local = kzalloc(sizeof(*local), GFP_KERNEL);
+    local->values = calloc(2, sizeof(u64));
+    local->count = 2;
+    INIT_LIST_HEAD(&local->waiters);
+    assert(kms_semsurf_signal(local, 1, 55) == 0);
+    assert(kms_semsurf_read(local, 1) == 55ULL);
+    assert(kms_semsurf_read(local, 2) == 0ULL);
+    kms_semsurf_destroy(&dev, local);
 
     /* 6. Destroy frees rm_semsurf_handle FIRST before memory handles and leaks 0 allocations. */
     kms_semsurf_destroy(&dev, ss);

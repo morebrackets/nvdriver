@@ -1225,6 +1225,37 @@ pub unsafe extern "C" fn nv_rs_modeset_acquire_rm_sysmem_pages(
     }
 }
 
+/// Reads slot `index` of a `0x00da` `NV_SEMAPHORE_SURFACE` handle owned by modeset client
+/// `h_client` directly from its retained RM backing.
+///
+/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_read_semsurf(
+    h_client: u32,
+    h_semsurf: u32,
+    index: u64,
+    out_value: *mut u64,
+) -> i32 {
+    unsafe {
+        if out_value.is_null() {
+            return -22;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            let _guard = LockGuard::acquire();
+            let _node_guard = RmapiNodeLockGuard::acquire();
+            crate::rmapi_node::read_modeset_semsurf_value(h_client, h_semsurf, index, &mut *out_value)
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = (h_client, h_semsurf, index);
+            *out_value = 0;
+            -19
+        }
+    }
+}
+
 /// Registers a VRAM or DMA-coherent display memory handle with GSP-RM when active.
 /// Returns `NV_OK` (`0`) on success or `0x56` (`NV_ERR_NOT_SUPPORTED`) when no GSP-RM GPU is active.
 ///

@@ -76,6 +76,8 @@ extern int nv_rs_modeset_acquire_rm_sysmem_pages(u32 h_client, u32 h_memory,
 						 u32 *out_page_count,
 						 u64 *out_size,
 						 u64 *out_pin_token);
+extern int nv_rs_modeset_read_semsurf(u32 h_client, u32 h_semsurf,
+				      u64 index, u64 *out_value);
 extern int nv_rs_rmapi_register_kms_pages(u32 client, u32 device, u32 handle,
 					  u32 gpu_id, struct page *const *pages,
 					  u32 page_count);
@@ -6275,7 +6277,16 @@ static u64 kms_semsurf_read(struct nv_rs_kms_semsurf *ss, u64 index)
 	unsigned long flags;
 	u64 val = 0;
 
-	if (!ss || index >= ss->count)
+	if (!ss)
+		return 0;
+	if (ss->rm_client != 0U && ss->rm_semsurf_handle != 0U) {
+		if (nv_rs_modeset_read_semsurf(ss->rm_client,
+					       ss->rm_semsurf_handle,
+					       index, &val) != 0)
+			return 0;
+		return val;
+	}
+	if (index >= ss->count)
 		return 0;
 	spin_lock_irqsave(&ss->lock, flags);
 	val = ss->values[index];

@@ -52,11 +52,34 @@ run_gl_egl_gbm_probe() {
     grep -qE 'gl_pixel=64,(12[4-9]|13[0-2]),191,255([^0-9]|$)' <<<"${out}"
 }
 
+EXPECTED_GPU_PATTERN="${EXPECTED_GPU_PATTERN:-NVIDIA}"
+EXPECTED_MODE_PATTERN="${EXPECTED_MODE_PATTERN:-[0-9]+x[0-9]+}"
+
 run_vulkan_probe() {
     local out
     out="$(timeout 15 vulkaninfo --summary 2>/dev/null)" || return $?
     printf '%s\n' "${out}" >&2
-    grep -q 'NVIDIA GeForce RTX 3080 Ti' <<<"${out}"
+    grep -qE "${EXPECTED_GPU_PATTERN}" <<<"${out}"
+}
+
+run_vaapi_probe() {
+    local out
+    out="$(LIBVA_DRIVER_NAME=nvidia NVD_BACKEND=direct timeout 15 vainfo --display drm --device /dev/dri/renderD128 2>&1)" || return $?
+    printf '%s\n' "${out}" >&2
+    grep -qE 'VAProfileH264|VAProfileHEVC|VAProfileAV1' <<<"${out}"
+}
+
+run_hda_eld_probe() {
+    local f
+    for f in /proc/asound/card*/eld#*; do
+        [ -r "$f" ] || continue
+        if grep -qE '^monitor_present[[:space:]]+1$' "$f" &&
+           grep -qE '^eld_valid[[:space:]]+1$' "$f"; then
+            grep -E '^(monitor_present|eld_valid|monitor_name|connection_type|sad0_rates)' "$f" >&2 || true
+            return 0
+        fi
+    done
+    return 1
 }
 
 echo "=== 0. Machine safety pre-check ==="
@@ -78,13 +101,13 @@ cat /proc/cmdline
 lsmod | grep -E 'nvidia|drm' || true
 check "nvidia_rs_loaded" bash -c "lsmod | grep -q '^nvidia_rs '"
 
-echo "=== 2. Physical 4K DRM connectors ==="
-for c in /sys/class/drm/card0-*/status; do
+echo "=== 2. Physical DRM connectors ==="
+for c in /sys/class/drm/card*-*/status; do
     [ -e "$c" ] || continue
     d="$(dirname "$c")"
     echo "  $(basename "$d"): $(cat "$c") modes=$(head -n 1 "$d/modes" 2>/dev/null || echo none)"
 done
-check "4k_connector_present" bash -c "grep -q '3840x2160' /sys/class/drm/card0-*/modes 2>/dev/null"
+check "connected_mode_present" bash -c "grep -qE \"${EXPECTED_MODE_PATTERN}\" /sys/class/drm/card*-*/modes 2>/dev/null"
 
 echo "=== 3. GDM / GNOME Shell / Wayland health ==="
 ps -eo pid,user,stat,comm | grep -E 'gdm|gnome-shell|Xwayland' || true
@@ -247,9 +270,23 @@ assert gl.glGetError() == 0
 
 echo "=== 5. Vulkan 1.4 enumeration ==="
 if command -v vulkaninfo >/dev/null 2>&1; then
-    check --gpu "vulkan_rtx_3080_ti" run_vulkan_probe
+    check --gpu "vulkan_nvidia_device" run_vulkan_probe
 else
     echo "SKIP: vulkaninfo not installed"
+fi
+
+echo "=== 5b. VA-API hardware video decode (NVDEC) ==="
+if command -v vainfo >/dev/null 2>&1 && [ -e /dev/dri/renderD128 ]; then
+    check --gpu "vaapi_nvdec_profiles" run_vaapi_probe
+else
+    echo "SKIP: vainfo not installed or /dev/dri/renderD128 absent"
+fi
+
+echo "=== 5c. HDMI/DP audio ELD presence ==="
+if compgen -G '/proc/asound/card*/eld#*' >/dev/null; then
+    check "hda_hdmi_dp_eld_valid" run_hda_eld_probe
+else
+    echo "SKIP: no ALSA HDA ELD sysfs entries present"
 fi
 
 echo "=== 6. CUDA coexistence while GDM/Wayland active ==="

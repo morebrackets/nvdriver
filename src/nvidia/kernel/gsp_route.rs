@@ -8329,9 +8329,11 @@ pub(crate) fn ga10x_unmap_default_root(
 }
 
 /// A leaf PTE for a GA10x GPU: the Volta kinds UVM uses mapped to Ampere's (GENERIC_16BX2 0xfe -> GENERIC_MEMORY 0x06,
-/// SMSKED_MESSAGE 0xca -> 0x0f; NVIDIA's Ampere `dev_mmu.h`), and from Hopper on in MMU format version 3.
-pub(crate) fn ga10x_kind(gpu: u32, pte: u64) -> u64 {
-    if pte & 1 == 0 || !ga10x_gpu(gpu) {
+/// SMSKED_MESSAGE 0xca -> 0x0f; NVIDIA's Ampere `dev_mmu.h`), and from Hopper on (`v3`, [`mmu_v3`]) in MMU format
+/// version 3. It reads no GPU state: the UVM page tree, also under `.mmap` without the RM API lock, passes what it
+/// learned of the GPU ([`ga10x_gpu`]) when it was made.
+pub(crate) fn ga10x_kind(pte: u64, v3: bool) -> u64 {
+    if pte & 1 == 0 {
         return pte;
     }
     let kind = match (pte >> 56) & 0xff {
@@ -8340,7 +8342,7 @@ pub(crate) fn ga10x_kind(gpu: u32, pte: u64) -> u64 {
         k => k,
     };
     let pte = (pte & !(0xffu64 << 56)) | (kind << 56);
-    if mmu_v3(gpu) {
+    if v3 {
         nv_rs_core::uvm::mmu_v3::from_v2_pte(pte)
     } else {
         pte
@@ -8418,12 +8420,13 @@ pub(crate) fn scrub_retire(gpu: u32) {
     }
 }
 
-/// TLB invalidate of a GA10x GPU (all PDBs). `None`: not one; `Some(false)`: the invalidate timed out.
+/// TLB invalidate of a GA10x GPU (all PDBs), after the posted BAR1 writes of video memory page tables are drained.
+/// `None`: not one; `Some(false)`: the flush or the invalidate timed out.
 pub(crate) fn ga10x_flush(gpu: u32) -> Option<bool> {
     let g = ga10x::get(gpu)?;
-    let ok = g.mem.tlb_invalidate(0).is_ok();
+    let ok = g.mem.fb_flush().is_ok() & g.mem.tlb_invalidate(0).is_ok();
     if !ok {
-        crate::ga10x_gsp::error(g.pci, b"TLB invalidate timed out\0", 0, 0, 0, 0);
+        crate::ga10x_gsp::error(g.pci, b"FB flush or TLB invalidate timed out\0", 0, 0, 0, 0);
     }
     Some(ok)
 }
@@ -8436,9 +8439,9 @@ pub(crate) fn ga10x_flush_all() -> (bool, bool) {
     let mut completed = true;
     ga10x::each_active(|g| {
         issued = true;
-        if g.mem.tlb_invalidate(0).is_err() {
+        if !(g.mem.fb_flush().is_ok() & g.mem.tlb_invalidate(0).is_ok()) {
             completed = false;
-            crate::ga10x_gsp::error(g.pci, b"TLB invalidate timed out\0", 0, 0, 0, 0);
+            crate::ga10x_gsp::error(g.pci, b"FB flush or TLB invalidate timed out\0", 0, 0, 0, 0);
         }
     });
     (issued, completed)
@@ -8454,6 +8457,50 @@ pub(crate) fn ga10x_page_directory_target(client: u32, vas: u32) -> Option<(u32,
     Some((m.gpu, device))
 }
 
+pub(crate) use crate::ga10x_mem::PtWindow;
+
+/// A zeroed 4 KiB UVM page table in `gpu`'s kernel-side video memory ([`nv_rs_core::uvm::mmu_v2::uvm_pt_in_vidmem`]),
+/// the [`uvm_pt_generation`] of the allocator it came from, and the BAR1 window the tree writes it through
+/// ([`uvm_pt_wr64`], also under `.mmap` without this lock). `None`: `option_sys`, not a GA10x GPU, no BAR1
+/// write-combined window, or past half the area. The caller holds the RM API node's lock.
+pub(crate) fn uvm_pt_alloc(gpu: u32, option_sys: bool) -> Option<(u64, u32, PtWindow)> {
+    let g = ga10x::get(gpu)?;
+    let area = g.mem.int_top - g.mem.int_floor;
+    let window = g.mem.pt_window();
+    if !nv_rs_core::uvm::mmu_v2::uvm_pt_in_vidmem(option_sys, window.is_some(), g.mem.int_used, area) {
+        return None;
+    }
+    Some((g.mem.alloc(0x1000, 0x1000)?, g.mem.generation, window?))
+}
+
+/// The generation of `gpu`'s kernel-side video memory allocator; `None`: it has none now. The caller holds the RM
+/// API node's lock (a GA10x GPU is freed only under it).
+pub(crate) fn uvm_pt_generation(gpu: u32) -> Option<u32> {
+    ga10x::get(gpu).map(|g| g.mem.generation)
+}
+
+/// Returns a table of [`uvm_pt_alloc`] to the allocator of the current [`uvm_pt_generation`]. The caller holds the RM
+/// API node's lock.
+pub(crate) fn uvm_pt_free(gpu: u32, pa: u64) {
+    if let Some(g) = ga10x::get(gpu) {
+        g.mem.free(pa, 0x1000);
+    }
+}
+
+/// One entry of a table of [`uvm_pt_alloc`] through `window`, which reads no GA10x state. The caller holds the UVM
+/// lock and the window is still mapped: the tree has not lost its video memory (`uvm_node::nv_rs_uvm_vid_area_lost`
+/// runs under that lock before the allocator's `fini`). False: not written (`pa` outside the window, or the write
+/// failed).
+pub(crate) fn uvm_pt_wr64(window: &PtWindow, pa: u64, v: u64) -> bool {
+    window.wr64(pa, v)
+}
+
+/// One entry of a table of [`uvm_pt_alloc`] through `window`, the read beside [`uvm_pt_wr64`]. `None`: `pa` is
+/// outside the window, or the BAR1 read failed. A failed read is not a zero entry.
+pub(crate) fn uvm_pt_rd64(window: &PtWindow, pa: u64) -> Option<u64> {
+    window.rd64(pa)
+}
+
 /// The UVM page directory of an externally owned VA space of a GA10x GPU: SET_PAGE_DIRECTORY (root, its
 /// entries, aperture) or UNSET_PAGE_DIRECTORY in GSP-RM, on the device above the space. `None`: not one.
 #[inline(never)]
@@ -8466,7 +8513,22 @@ pub(crate) fn ga10x_page_directory(
     let (gpu, device) = ga10x_page_directory_target(client, vas)?;
     let g = ga10x::get(gpu)?;
     let r = match root {
-        Some(r) => objs::set_page_directory(g, client, device, vas, r, sysmem),
+        Some(r) => {
+            static NOTES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            let st = objs::set_page_directory(g, client, device, vas, r, sysmem);
+            let n = NOTES.fetch_add(1, core::sync::atomic::Ordering::Relaxed).wrapping_add(1);
+            if !matches!(st, Ok(0)) || nv_rs_core::uvm::mmu_v2::rate_limited_note(n) {
+                crate::ga10x_gsp::note(
+                    g.pci,
+                    b"UVM page directory (VA space, root, sysmem, status)\0",
+                    u64::from(vas),
+                    r,
+                    u64::from(sysmem),
+                    u64::from(err(st.map_err(|(errno, _)| errno))),
+                );
+            }
+            st
+        }
         None => objs::unset_page_directory(g, client, device, vas),
     };
     trace(

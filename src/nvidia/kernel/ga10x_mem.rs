@@ -146,6 +146,46 @@ pub(crate) struct Ga10xMem {
     /// Direct-mapped CPU-side cache of `(root, va >> 29, pd0_pa)` avoiding 3 BAR1 WC reads
     /// (`PD3 -> PD2 -> PD1`) on repeated maps/unmaps in the same 512 MiB region.
     pd0_cache: [(u64, u64, u64); 64],
+    /// Which `init` of any GPU this allocator is (never 0): a table it handed out goes back only to it.
+    pub generation: u32,
+}
+
+/// The last [`Ga10xMem::generation`] handed out.
+static GENERATION: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// [`Ga10xMem::pt_window`]: the kernel-side area through the BAR1 write-combined window, written without the
+/// allocator. Valid until that allocator's [`Ga10xMem::fini`] unmaps it; a UVM page tree drops its copy before then,
+/// under the UVM lock it writes under (`uvm_node::nv_rs_uvm_vid_area_lost`).
+#[derive(Clone, Copy)]
+pub(crate) struct PtWindow {
+    pci: *mut c_void,
+    floor: u64,
+    top: u64,
+}
+
+impl PtWindow {
+    /// One 8-byte entry at FB address `fb`; false: not written (`fb` unaligned or outside the area, or the write
+    /// failed).
+    pub fn wr64(&self, fb: u64, v: u64) -> bool {
+        (fb & 7) == 0
+            && fb >= self.floor
+            && fb.checked_add(8).is_some_and(|end| end <= self.top)
+            && unsafe { nv_rs_pci_bar1_wc_write64(self.pci, fb - self.floor, v) } == 0
+    }
+
+    /// One 8-byte entry at FB address `fb`, through the same BAR1 window as [`Self::wr64`]. `None`: `fb` is
+    /// unaligned or outside the area, or the read failed. A failed read is not a zero entry.
+    pub fn rd64(&self, fb: u64) -> Option<u64> {
+        if (fb & 7) != 0 || fb < self.floor || !fb.checked_add(8).is_some_and(|end| end <= self.top) {
+            return None;
+        }
+        let mut v = 0u64;
+        if unsafe { nv_rs_pci_bar1_wc_read64(self.pci, fb - self.floor, &mut v) } == 0 {
+            Some(v)
+        } else {
+            None
+        }
+    }
 }
 
 impl Ga10xMem {
@@ -200,6 +240,7 @@ impl Ga10xMem {
             return Err(ENOMEM);
         }
         self.map = p;
+        self.generation = GENERATION.fetch_add(1, core::sync::atomic::Ordering::Relaxed).wrapping_add(1).max(1);
         Ok(())
     }
 
@@ -327,13 +368,18 @@ impl Ga10xMem {
         u64::from(self.regs.rd(a)) | u64::from(self.regs.rd(a + 4)) << 32
     }
 
+    /// The BAR1 write-combined window over `[int_floor, int_top)`; `None`: the area has none.
+    pub fn pt_window(&self) -> Option<PtWindow> {
+        self.pt_wc.then_some(PtWindow {
+            pci: self.regs.0,
+            floor: self.int_floor,
+            top: self.int_top,
+        })
+    }
+
     pub fn wr64(&self, fb: u64, v: u64) {
-        if (fb & 7) == 0 {
-            if let Some(rel) = self.pt_wc_off(fb, 8) {
-                if unsafe { nv_rs_pci_bar1_wc_write64(self.regs.0, rel, v) } == 0 {
-                    return;
-                }
-            }
+        if self.pt_window().is_some_and(|w| w.wr64(fb, v)) {
+            return;
         }
         let a = self.window(fb);
         self.regs.wr(a, v as u32);

@@ -481,13 +481,14 @@ def validate_vfio_targets(
     *,
     force_unbind: bool = False,
     sys_root: Path = Path("/sys"),
+    audio_bdfs: dict[str, str] | None = None,
 ) -> list[list[str]]:
     """Validate every requested GPU and its IOMMU group before mutating any driver binding.
 
     Returns the list of bindable same-slot device lists (one per BDF) only after all
-    requested BDFs pass NVIDIA device/class, IOMMU group, sibling-vendor, and active-client
-    checks, so a later invalid `--bdf` never leaves an earlier GPU detached from its host
-    driver.
+    requested BDFs (and any separately grouped `--pass-audio` `.1` siblings) pass NVIDIA
+    device/class, IOMMU group, sibling-vendor, and active-client checks, so a later invalid
+    target never leaves an earlier GPU detached from its host driver.
     """
     plans: list[list[str]] = []
     for bdf in bdfs:
@@ -504,6 +505,40 @@ def validate_vfio_targets(
         # on its own driver (normally pcieport); passthrough only needs the GPU's slot.
         bindable = bindable_members(bdf, members)
         validate_nvidia_gpu_device(bdf, bindable, sys_root=sys_root)
+
+        # When --pass-audio targets a .1 HDA sibling that sits in its own IOMMU group
+        # (e.g., ACS multifunction isolation), fail closed before mutating any GPU binding
+        # unless that separate group isolates ONLY the audio function itself and it is
+        # already detached from any host audio driver (unbound or on vfio-pci). We never
+        # detach unrelated USB-C/UCSI functions or unbind a host-active snd_hda_intel
+        # device from a separate IOMMU group.
+        aud = (audio_bdfs or {}).get(bdf)
+        if aud and aud not in bindable:
+            aud_iommu_dir = sys_root / "bus/pci/devices" / aud / "iommu_group/devices"
+            if not aud_iommu_dir.exists():
+                raise RuntimeError(
+                    f"{aud} (audio sibling of {bdf}) has no IOMMU group "
+                    "(is intel_iommu=on / amd_iommu=on active?)"
+                )
+            aud_members = validate_iommu_group(
+                aud, [p.name for p in aud_iommu_dir.iterdir()], sys_root=sys_root
+            )
+            aud_bindable = bindable_members(aud, aud_members)
+            if aud_bindable != [aud]:
+                extra = [d for d in aud_bindable if d != aud]
+                raise RuntimeError(
+                    f"refusing --pass-audio for separately grouped {aud}: IOMMU group "
+                    f"contains additional same-slot functions {extra} that QEMU does not attach"
+                )
+            validate_nvidia_gpu_device(bdf, aud_bindable, sys_root=sys_root)
+            aud_drv = bound_driver(aud, sys_root=sys_root)
+            if aud_drv not in (None, "vfio-pci"):
+                raise RuntimeError(
+                    f"refusing to unbind separately grouped audio {aud} from host driver "
+                    f"'{aud_drv}' (active ALSA clients could hang unbind); bind {aud} to "
+                    "vfio-pci manually first or omit --pass-audio"
+                )
+            bindable.append(aud)
 
         # Kernel framebuffer clients do not hold /dev/nvidia* and evade fuser.
         # The force flag only bypasses the userspace-client check, not this guard.
@@ -524,8 +559,19 @@ def ensure_all_vfio_bound(
     *,
     force_unbind: bool = False,
     sys_root: Path = Path("/sys"),
+    audio_bdfs: dict[str, str] | None = None,
 ) -> None:
-    plans = validate_vfio_targets(bdfs, force_unbind=force_unbind, sys_root=sys_root)
+    plans = validate_vfio_targets(
+        bdfs,
+        force_unbind=force_unbind,
+        sys_root=sys_root,
+        audio_bdfs=audio_bdfs,
+    )
+    separate_audio: set[str] = set()
+    for bdf, aud in (audio_bdfs or {}).items():
+        gpu_grp = sys_root / "bus/pci/devices" / bdf / "iommu_group/devices"
+        if not (gpu_grp / aud).exists():
+            separate_audio.add(aud)
 
     # Bind every validated same-slot member to vfio-pci so VFIO group ownership succeeds.
     for bindable in plans:
@@ -534,6 +580,12 @@ def ensure_all_vfio_bound(
             if drv == "vfio-pci":
                 continue
             if drv is not None:
+                if dev in separate_audio:
+                    raise RuntimeError(
+                        f"refusing to unbind separately grouped audio {dev} from host driver "
+                        f"'{drv}' (acquired after preflight); bind {dev} to vfio-pci manually "
+                        "first or omit --pass-audio"
+                    )
                 sh(f"echo {dev} | sudo tee /sys/bus/pci/drivers/{drv}/unbind >/dev/null")
 
             if not (sys_root / "bus/pci/drivers/vfio-pci").exists():
@@ -665,9 +717,39 @@ def stage_host_kmod(kind: str, src: Path, dst_ko: Path) -> None:
         raise ValueError(f"unsupported kmod kind: {kind}")
 
 
-def build_vfio_device_arg(bdf: str, bus: str, *, rombar_off: bool = False, romfile: Optional[str] = None) -> str:
+def find_audio_sibling_bdf(bdf: str, sys_root: Path = Path("/sys")) -> Optional[str]:
+    """Return the validated same-slot NVIDIA HD Audio (.1) sibling BDF, if present."""
+    if not bdf.endswith(".0"):
+        return None
+    sib = f"{bdf[:-2]}.1"
+    dev_dir = sys_root / "bus/pci/devices" / sib
+    if not dev_dir.exists():
+        return None
+    try:
+        vendor = _read_sysfs_hex(dev_dir / "vendor")
+        pci_class = _read_sysfs_hex(dev_dir / "class")
+    except RuntimeError:
+        return None
+    if vendor == "0x10de" and pci_class.startswith("0x0403"):
+        return sib
+    return None
+
+
+def build_vfio_device_arg(
+    bdf: str,
+    bus: str,
+    *,
+    rombar_off: bool = False,
+    romfile: Optional[str] = None,
+    addr: Optional[str] = None,
+    multifunction: bool = False,
+) -> str:
     """Constructs the QEMU `-device vfio-pci,...` argument."""
     parts = ["vfio-pci", f"host={bdf}", f"bus={bus}"]
+    if addr:
+        parts.append(f"addr={addr}")
+    if multifunction:
+        parts.append("multifunction=on")
     if rombar_off:
         parts.append("rombar=0")
     if romfile:
@@ -1013,6 +1095,7 @@ def build_qemu_cmd(
     rombar_off: bool = False,
     romfile: Optional[str] = None,
     pcie_switch: bool = True,
+    audio_bdfs: Optional[dict[str, str]] = None,
 ) -> list[str]:
     """Assemble the QEMU argument list. Pure (no syscalls) so the shape is unit-testable."""
     qemu_cmd = [
@@ -1038,17 +1121,31 @@ def build_qemu_cmd(
         ]
         for idx, bdf in enumerate(bdfs):
             slot = idx + 1
+            bus = f"sw_dn{idx}"
+            aud = audio_bdfs.get(bdf) if audio_bdfs else None
             qemu_cmd += [
-                "-device", f"xio3130-downstream,id=sw_dn{idx},bus=sw_up,slot={slot},chassis={slot + 1}",
-                "-device", build_vfio_device_arg(bdf, f"sw_dn{idx}", rombar_off=rombar_off, romfile=romfile),
+                "-device", f"xio3130-downstream,id={bus},bus=sw_up,slot={slot},chassis={slot + 1}",
+                "-device", build_vfio_device_arg(
+                    bdf, bus, rombar_off=rombar_off, romfile=romfile,
+                    addr="00.0" if aud else None, multifunction=bool(aud),
+                ),
             ]
+            if aud:
+                qemu_cmd += ["-device", build_vfio_device_arg(aud, bus, addr="00.1")]
     else:
         for idx, bdf in enumerate(bdfs):
             slot = idx + 1
+            bus = f"rp{idx}"
+            aud = audio_bdfs.get(bdf) if audio_bdfs else None
             qemu_cmd += [
-                "-device", f"pcie-root-port,id=rp{idx},slot={slot},chassis={slot}",
-                "-device", build_vfio_device_arg(bdf, f"rp{idx}", rombar_off=rombar_off, romfile=romfile),
+                "-device", f"pcie-root-port,id={bus},slot={slot},chassis={slot}",
+                "-device", build_vfio_device_arg(
+                    bdf, bus, rombar_off=rombar_off, romfile=romfile,
+                    addr="00.0" if aud else None, multifunction=bool(aud),
+                ),
             ]
+            if aud:
+                qemu_cmd += ["-device", build_vfio_device_arg(aud, bus, addr="00.1")]
     qemu_cmd += [
         "-virtfs", f"local,path={root},mount_tag=repo,security_model=none",
         "-virtfs", "local,path=/usr,mount_tag=hostusr,security_model=none,readonly=on",
@@ -1415,7 +1512,21 @@ def run_self_check() -> int:
             except RuntimeError:
                 pass
 
-    print(json.dumps({"self_check": "PASS", "checks": 7}, indent=2))
+        _check(find_audio_sibling_bdf("0000:26:00.0", sys_root=sysfs) == "0000:26:00.1", "find NVIDIA HDA .1 sibling")
+        _check(find_audio_sibling_bdf("0000:01:00.0", sys_root=sysfs) is None, "absent .1 sibling returns None")
+        _check(find_audio_sibling_bdf("0000:26:00.1", sys_root=sysfs) is None, "non-.0 BDF returns None")
+        _check(
+            build_vfio_device_arg("0000:26:00.0", "rp0", rombar_off=True, addr="00.0", multifunction=True)
+            == "vfio-pci,host=0000:26:00.0,bus=rp0,addr=00.0,multifunction=on,rombar=0",
+            "multifunction GPU vfio arg",
+        )
+        _check(
+            build_vfio_device_arg("0000:26:00.1", "rp0", addr="00.1")
+            == "vfio-pci,host=0000:26:00.1,bus=rp0,addr=00.1",
+            "HDA sibling vfio arg",
+        )
+
+    print(json.dumps({"self_check": "PASS", "checks": 8}, indent=2))
     return 0
 
 
@@ -1447,6 +1558,7 @@ def main() -> int:
     ap.add_argument("--modparams", default="", help="Extra kernel module parameters")
     ap.add_argument("--rombar-off", action="store_true", help="Pass rombar=0 to QEMU vfio-pci (recommended on Turing+ consumer cards)")
     ap.add_argument("--romfile", default=None, help="Optional dumped VBIOS ROM file passed via romfile=<path> to QEMU vfio-pci")
+    ap.add_argument("--pass-audio", action="store_true", help="Also pass through each GPU's validated NVIDIA HD Audio (.1) PCI sibling as multifunction")
     ap.add_argument("--force-unbind", action="store_true", help="Allow unbinding stock nvidia even if /dev/nvidia* holders exist")
     ap.add_argument(
         "--cmd",
@@ -1497,7 +1609,17 @@ def main() -> int:
     ram_mb = int(os.environ.get("NV_RS_VM_RAM_MB") or max(4096, 2048 * len(bdfs)))
     if os.environ.get("NV_RS_VM_CPU") is None:
         check_host_aperture(required_guest_phys_bits(ram_mb=ram_mb, hole64_gb=hole64_gb), bdfs)
-    ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind)
+    audio_bdfs: dict[str, str] = {}
+    if args.pass_audio:
+        for b in bdfs:
+            aud = find_audio_sibling_bdf(b)
+            if aud:
+                audio_bdfs[b] = aud
+    ensure_all_vfio_bound(
+        bdfs,
+        force_unbind=args.force_unbind,
+        audio_bdfs=audio_bdfs or None,
+    )
     build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path, mount_block, bool(args.extra_blk))
 
     qemu_cmd = build_qemu_cmd(
@@ -1511,6 +1633,7 @@ def main() -> int:
         rombar_off=args.rombar_off,
         romfile=args.romfile,
         pcie_switch=use_pcie_switch(bdfs),
+        audio_bdfs=audio_bdfs or None,
     )
 
     t0 = time.monotonic()

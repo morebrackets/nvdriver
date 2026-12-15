@@ -3472,17 +3472,22 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
 
 /// Issues an exact GV100 GPU MMU TLB invalidate (`0x100cb8/0x100cec/0x100cbc`) + FB flush
 /// on `gpu_id` (or all active GPUs if `gpu_id == 0`). Caller must hold `nv_rs_rmapi_lock`.
+/// False: a GA10x flush timed out, or this GPU is not on that path and the pre-GSP flush did
+/// not succeed, so it may still walk entries just cleared.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn flush_gpu_tlb(gpu_id: u32, pdb_phys: u64) {
+pub(crate) unsafe fn flush_gpu_tlb(gpu_id: u32, pdb_phys: u64) -> bool {
     unsafe {
         if gpu_id == 0 {
             // Broadcast flush: invalidate both GSP-RM and Pre-GSP GPUs so mixed
             // Pre-GSP (GV100) + GSP-RM (Turing–Blackwell) hosts never skip either side (#127).
             crate::gsp_route::ga10x_flush_all();
             (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).flush_gpu_tlb_all(pdb_phys);
-            return;
+            return true;
         }
-        let _ = flush_gpu_tlb_checked(gpu_id, pdb_phys);
+        match crate::gsp_route::ga10x_flush(gpu_id) {
+            Some(ok) => ok,
+            None => flush_gpu_tlb_checked(gpu_id, pdb_phys).is_ok(),
+        }
     }
 }
 
@@ -3527,7 +3532,8 @@ pub(crate) unsafe fn flush_gpu_tlb_completed(gpu_id: u32, pdb_phys: u64) -> bool
 
 /// Non-blocking variant of [`flush_gpu_tlb`] for `.mmap` / `vm_ops->close` paths that hold
 /// `mmap_lock` and cannot acquire `nv_rs_rmapi_lock` blocking without AB-BA inversion.
-/// Returns `true` if the flush ran, or `false` if `nv_rs_rmapi_lock` was busy (caller defers).
+/// Returns `true` if the flush ran, or `false` if `nv_rs_rmapi_lock` was busy or the flush
+/// timed out ([`flush_gpu_tlb`]) (caller defers).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn flush_gpu_tlb_trylock(gpu_id: u32, pdb_phys: u64) -> bool {
     unsafe extern "C" {
@@ -3538,9 +3544,9 @@ pub(crate) unsafe fn flush_gpu_tlb_trylock(gpu_id: u32, pdb_phys: u64) -> bool {
         if nv_rs_rmapi_node_trylock() == 0 {
             return false;
         }
-        flush_gpu_tlb(gpu_id, pdb_phys);
+        let flushed = flush_gpu_tlb(gpu_id, pdb_phys);
         nv_rs_rmapi_node_unlock();
-        true
+        flushed
     }
 }
 
@@ -3859,9 +3865,9 @@ pub(crate) unsafe fn uvm_rm_space_id(client: u32, handle: u32) -> u64 {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn uvm_system_root_in_use(space_id: u64, gpu_id: u32, root: u64) -> bool {
+pub(crate) unsafe fn uvm_root_in_use(space_id: u64, gpu_id: u32, root: u64, sysmem: bool) -> bool {
     unsafe { RMAPI_NODE_PTR.as_ref() }
-        .is_none_or(|node| node.classes.system_root_in_use(space_id, gpu_id, root))
+        .is_none_or(|node| node.classes.root_in_use(space_id, gpu_id, root, sysmem))
 }
 
 #[cfg(not(nv_rs_edu_guest))]

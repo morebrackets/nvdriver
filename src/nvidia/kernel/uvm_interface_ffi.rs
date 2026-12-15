@@ -782,11 +782,7 @@ fn reclaim_page_directory_backings(iface: &mut UvmInterfaceRegistry, worker: boo
                         || b.gsp_recovery.is_some()
                         || (b.gsp_pending && crate::ga10x::get(b.gpu_id).is_some())
                         || node.is_some_and(|node| {
-                            if b.root.vidmem {
-                                node.classes.page_directory_in_use(b.rm_space_id, b.root.phys, false)
-                            } else {
-                                node.classes.system_root_in_use(b.rm_space_id, b.gpu_id, b.root.phys)
-                            }
+                            node.classes.root_in_use(b.rm_space_id, b.gpu_id, b.root.phys, !b.root.vidmem)
                         }));
                 registered || rm_in_use || engines.uvm_system_root_in_use(b.gpu_id, b.root)
             });

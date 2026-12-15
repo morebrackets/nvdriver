@@ -157,8 +157,8 @@ impl Pde0Entry for Model {
         self.pde
     }
 
-    fn low(&self) -> u64 {
-        self.low
+    fn low(&self) -> Option<u64> {
+        Some(self.low)
     }
 
     fn unmapped(&self) -> [u64; 8] {
@@ -317,8 +317,8 @@ fn the_split_follows_stock_order() {
     want.extend([
         Op::Clear,
         Op::Invalidate,
-        Op::Forget,
         Op::Pde(0),
+        Op::Forget,
         Op::Invalidate,
         Op::Pte(0, 300),
         Op::End,
@@ -366,7 +366,7 @@ fn a_failed_second_invalidate_leaves_the_old_translations() {
     assert_eq!(s.write(7, sys(0x9000)), Write4k::InvalidateFailed);
     assert_eq!(
         s.m.ops[s.m.ops.len() - 4..],
-        [Op::Forget, Op::Pde(0), Op::Invalidate, Op::End]
+        [Op::Pde(0), Op::Forget, Op::Invalidate, Op::End]
     );
     assert_eq!(s.m.pde, Some(0));
     assert!(s.m.pending_invalidate);

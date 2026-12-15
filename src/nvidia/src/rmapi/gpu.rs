@@ -7293,9 +7293,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     .is_some_and(|dir| dir.sysmem == sysmem && dir.address == address)
         })
     }
-    pub fn system_root_in_use(&self, space_id: u64, gpu: u32, address: u64) -> bool {
-        self.page_directory_in_use(space_id, address, true)
-            || self.channels.system_root_in_use(gpu, address)
+    /// Whether the page directory at `address` in that aperture is still the directory of a handle of
+    /// `space_id` or of a channel on `gpu`.
+    pub fn root_in_use(&self, space_id: u64, gpu: u32, address: u64, sysmem: bool) -> bool {
+        self.page_directory_in_use(space_id, address, sysmem)
+            || self.channels.root_in_use(gpu, address, sysmem)
     }
 
     /// Records (or with `None` forgets) the page directory of an externally owned

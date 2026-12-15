@@ -1628,6 +1628,11 @@ static struct drm_plane_state *drm_atomic_get_new_plane_state(nv_rs_drm_atomic_s
     (void)s; (void)p;
     return mock_new_ps;
 }
+static bool nv_rs_async_flip_fb_programmable(struct nv_rs_drm_device *nv_dev,
+                                             struct drm_plane_state *ps) {
+    (void)nv_dev; (void)ps;
+    return true;
+}
 static struct drm_plane_state *drm_atomic_get_old_plane_state(nv_rs_drm_atomic_state_t *s,
                                                               struct drm_plane *p) {
     (void)s; (void)p;
@@ -3583,7 +3588,12 @@ typedef int32_t s32;
 #define NVDISP_WIN_SET_CROPPED_SIZE_IN 0x0120U
 #define NVDISP_WIN_SET_SIZE_OUT 0x0124U
 #define NVDISP_WIN_SET_CONTROL 0x0128U
+#define NVDISP_WIN_PRESENT_CTRL_NON_TEARING 0x00000001U
+#define NVDISP_WIN_PRESENT_CTRL_IMMEDIATE   (1U << 4)
 #define NVDISP_WIN_UPDATE 0x0200U
+#ifndef ETIMEDOUT
+#define ETIMEDOUT 110
+#endif
 #define pr_warn(...) ((void)0)
 #define pr_warn_ratelimited pr_warn
 static inline u64 div_u64(u64 n, u32 d) {{ return n / d; }}
@@ -3671,6 +3681,7 @@ static void kms_enable_hdmi_gsp(struct nv_rs_kms_device *d, u32 dpy, bool on) {{
 static bool kms_train_hdmi_frl_gsp(struct nv_rs_kms_device *d, u32 dpy, u64 hz) {{ (void)d; (void)dpy; (void)hz; return true; }}
 static void kms_hw_push_dsc_core(struct nv_rs_kms_device *d, u32 hbase, const struct nv_rs_dp_dsc_plan *p) {{ (void)d; (void)hbase; (void)p; }}
 static void kms_hw_push_cursor_core(struct nv_rs_kms_device *d, u32 hbase, const struct nv_rs_kms_head_commit *c) {{ (void)d; (void)hbase; (void)c; }}
+static void kms_hw_cursor_imm_move(struct nv_rs_kms_device *d, u32 h, s32 x, s32 y) {{ (void)d; (void)h; (void)x; (void)y; }}
 static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *d, u32 dpy, bool on) {{
     (void)d;
     if (on) {{

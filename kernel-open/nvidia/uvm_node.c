@@ -22,6 +22,7 @@
 #include "gpu_bridge.h"
 #include "gpu_owner.h"
 #include "dmabuf_p2p.h"
+#include "nv_rs_wq.h"
 #include "rmapi_node.h"
 #include "uvm_node.h"
 
@@ -49,6 +50,7 @@ extern void nv_rs_uvm_file_vma_closed(void *file, u64 start);
 extern void nv_rs_uvm_file_release(void *file);
 extern void nv_rs_uvm_node_cleanup(void);
 extern void nv_rs_uvm_retire_gpu_page_trees(struct device *dev);
+extern void nv_rs_uvm_vid_area_lost(u32 gpu_id);
 extern bool nv_rs_uvm_drain_deferred_frees(void);
 extern u32 nv_rs_uvm_service_replayable_faults(u32 *pages_mapped_out, u32 *replays_out,
                                                u32 *cancelled_gpu_id_out,
@@ -162,22 +164,22 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
                     raw, mapped, replays);
         }
         if (cancelled_inst_ptr != 0) {
-            pr_err("NVRM: Xid (PCI:%04x:%02x:%02x.0): 31, pid=%d, name=%s, Channel %08x, TSG %u, FaultVA 0x%llx (inst=0x%llx notified=%u gr_st=0x%x ctx=0x%x eng=0x%x)\n",
+            pr_err("NVRM: Xid (PCI:%04x:%02x:%02x.0): 31, Channel %08x, TSG %u, FaultVA 0x%llx (inst=0x%llx notified=%u gr_st=0x%x ctx=0x%x eng=0x%x)\n",
                    (cancelled_gpu_id >> 16) & 0xffffu, (cancelled_gpu_id >> 8) & 0xffu,
-                   cancelled_gpu_id & 0xffu, task_pid_nr(current), current->comm,
+                   cancelled_gpu_id & 0xffu,
                    chid, tsg_id, (unsigned long long)cancelled_va,
                    (unsigned long long)cancelled_inst_ptr, notified,
                    diag[0], diag[1], diag[2]);
         }
     }
     if (atomic_read(&nv_rs_uvm_fault_poll_active))
-        queue_delayed_work(system_unbound_wq, &nv_rs_uvm_fault_work, 1);
+        queue_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_fault_work, 1);
 }
 
 void nv_rs_uvm_fault_poll_start(void)
 {
     atomic_set(&nv_rs_uvm_fault_poll_active, 1);
-    queue_delayed_work(system_unbound_wq, &nv_rs_uvm_fault_work, 1);
+    queue_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_fault_work, 1);
 }
 
 void nv_rs_uvm_fault_poll_stop(void)
@@ -442,6 +444,15 @@ void nv_rs_uvm_retire_pci_dma(struct device *dev)
     mutex_lock(&nv_rs_uvm_lock);
     nv_rs_uvm_retire_gpu_page_trees(dev);
     nv_rs_uvm_unmap_gpu_dev(dev);
+    mutex_unlock(&nv_rs_uvm_lock);
+}
+
+/* GA10x end (ga10x.rs) calls this under the RM API node lock, before the GPU's kernel-side video memory allocator
+ * and its BAR1 window go: page trees with tables there stop using them (same rmapi -> uvm order as elsewhere). */
+void nv_rs_uvm_vid_area_ending(u32 gpu_id)
+{
+    mutex_lock(&nv_rs_uvm_lock);
+    nv_rs_uvm_vid_area_lost(gpu_id);
     mutex_unlock(&nv_rs_uvm_lock);
 }
 
@@ -757,7 +768,10 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
         u32 rm_st = 0;
         if (nv_rs_uvm_file_route_status_offset(handle->state, cmd, &status_off) == 0 && status_off + 4 <= size)
             memcpy(&rm_st, buf + status_off, sizeof(rm_st));
-        if (rc != 0 || rm_st != 0) {
+        /* Skip benign NV_WARN_* status codes (0x10000..=0x1ffff, e.g.
+         * NV_WARN_NOTHING_TO_DO 0x10006 from UVM_MM_INITIALIZE when HMM is off)
+         * when the ioctl itself succeeded. */
+        if (rc != 0 || (rm_st != 0 && (rm_st < 0x10000u || rm_st > 0x1ffffu))) {
             u64 a0 = 0, a1 = 0;
             if (size >= 8)
                 memcpy(&a0, buf, sizeof(a0));
@@ -772,7 +786,7 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
                     pr_info_ratelimited("nvidia_rs: rt UVM cmd=0x%x rc=%d rmStatus=0x%x requested_bytes=%llu\n",
                                         cmd, rc, rm_st, a1);
             } else
-                pr_info("nvidia_rs: rt UVM cmd=0x%x rc=%d rmStatus=0x%x a0=0x%llx a1=0x%llx\n",
+                pr_info_ratelimited("nvidia_rs: rt UVM cmd=0x%x rc=%d rmStatus=0x%x a0=0x%llx a1=0x%llx\n",
                     cmd, rc, rm_st, (unsigned long long)a0, (unsigned long long)a1);
         }
     }
@@ -860,6 +874,20 @@ static struct miscdevice nv_rs_uvm_device = {
     .fops = &nv_rs_uvm_fops,
     .mode = 0666,
 };
+
+/* Stock 580.178.04 nvidia-uvm option (uvm_mmu.c:70-97): unset = video memory with a system memory fallback,
+ * sys = system memory. vid keeps the fallback here: tables made under .mmap cannot reach the video memory
+ * allocator. Other values keep the default, as in stock. */
+static char *uvm_page_table_location;
+module_param(uvm_page_table_location, charp, 0444);
+MODULE_PARM_DESC(uvm_page_table_location,
+                 "Set the location for UVM-allocated page tables. Choices are: vid, sys.");
+
+bool nv_rs_uvm_pt_location_vid(void);
+bool nv_rs_uvm_pt_location_vid(void)
+{
+    return !uvm_page_table_location || strcmp(uvm_page_table_location, "sys") != 0;
+}
 
 static bool uvm_sysfs_compat;
 module_param(uvm_sysfs_compat, bool, 0444);

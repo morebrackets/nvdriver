@@ -392,6 +392,8 @@ struct nv_rs_drm_file_priv {
 struct nv_rs_drm_crtc {
 	struct drm_crtc base;
 	u32 head;
+	struct mutex cursor_lock;
+	u32 hw_cursor_fb_id;
 };
 
 struct nv_rs_drm_connector {
@@ -3182,10 +3184,97 @@ static bool nv_rs_plane_format_mod_supported(struct drm_plane *plane,
 	return false;
 }
 
+#ifdef NV_RS_HAVE_DRM_ATOMIC_ASYNC_CHECK_FLIP
+static int nv_rs_cursor_atomic_async_check(struct drm_plane *plane,
+					   nv_rs_drm_atomic_state_t *state,
+					   bool flip)
+#else
+static int nv_rs_cursor_atomic_async_check(struct drm_plane *plane,
+					   nv_rs_drm_atomic_state_t *state)
+#endif
+{
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(plane->dev);
+	struct drm_plane_state *old_state = drm_atomic_get_old_plane_state(state, plane);
+	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
+	struct drm_crtc_state *crtc_state;
+
+#ifdef NV_RS_HAVE_DRM_ATOMIC_ASYNC_CHECK_FLIP
+	if (flip)
+		return -EINVAL;
+#endif
+	if (plane->type != DRM_PLANE_TYPE_CURSOR || !old_state || !new_state)
+		return -EINVAL;
+	if (!nv_dev->kms_dev || !nv_kms.move_cursor)
+		return -EINVAL;
+	/* Fast CursorImm PIO only moves an already-bound cursor surface on the same active CRTC. */
+	if (!old_state->crtc || old_state->crtc != new_state->crtc)
+		return -EINVAL;
+	if (!old_state->fb || old_state->fb != new_state->fb)
+		return -EINVAL;
+	if (!new_state->fb->base.id ||
+	    READ_ONCE(to_nv_crtc(new_state->crtc)->hw_cursor_fb_id) != new_state->fb->base.id)
+		return -EINVAL;
+	if (!old_state->visible || !new_state->visible || new_state->fence)
+		return -EINVAL;
+	if (old_state->crtc_w != new_state->crtc_w ||
+	    old_state->crtc_h != new_state->crtc_h ||
+	    old_state->src_w != new_state->src_w ||
+	    old_state->src_h != new_state->src_h)
+		return -EINVAL;
+	crtc_state = drm_atomic_get_new_crtc_state(state, new_state->crtc);
+	if (!crtc_state)
+		crtc_state = new_state->crtc->state;
+	if (!crtc_state || !crtc_state->active || drm_atomic_crtc_needs_modeset(crtc_state))
+		return -EINVAL;
+	return 0;
+}
+
+static void nv_rs_cursor_atomic_async_update(struct drm_plane *plane,
+					     nv_rs_drm_atomic_state_t *state)
+{
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(plane->dev);
+	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
+	struct nv_rs_drm_crtc *nv_crtc = new_state->crtc ? to_nv_crtc(new_state->crtc) : NULL;
+
+	if (nv_crtc)
+		mutex_lock(&nv_crtc->cursor_lock);
+
+	plane->state->src_x = new_state->src_x;
+	plane->state->src_y = new_state->src_y;
+	plane->state->src_w = new_state->src_w;
+	plane->state->src_h = new_state->src_h;
+	plane->state->crtc_x = new_state->crtc_x;
+	plane->state->crtc_y = new_state->crtc_y;
+	plane->state->crtc_w = new_state->crtc_w;
+	plane->state->crtc_h = new_state->crtc_h;
+	plane->state->src = new_state->src;
+	plane->state->dst = new_state->dst;
+	plane->state->visible = new_state->visible;
+
+	if (nv_dev->kms_dev && nv_kms.move_cursor && nv_crtc) {
+		if (nv_kms.move_cursor(nv_dev->kms_dev,
+				       nv_crtc->head,
+				       new_state->crtc_x,
+				       new_state->crtc_y) != 0)
+			WRITE_ONCE(nv_crtc->hw_cursor_fb_id, 0);
+	}
+
+	if (nv_crtc)
+		mutex_unlock(&nv_crtc->cursor_lock);
+}
+
 static const struct drm_plane_helper_funcs nv_rs_plane_helper_funcs = {
 	.prepare_fb    = drm_gem_plane_helper_prepare_fb,
 	.atomic_check  = nv_rs_plane_atomic_check,
 	.atomic_update = nv_rs_plane_atomic_update,
+};
+
+static const struct drm_plane_helper_funcs nv_rs_cursor_plane_helper_funcs = {
+	.prepare_fb         = drm_gem_plane_helper_prepare_fb,
+	.atomic_check       = nv_rs_plane_atomic_check,
+	.atomic_update      = nv_rs_plane_atomic_update,
+	.atomic_async_check = nv_rs_cursor_atomic_async_check,
+	.atomic_async_update = nv_rs_cursor_atomic_async_update,
 };
 
 static const struct drm_plane_funcs nv_rs_plane_funcs = {
@@ -3246,6 +3335,31 @@ static bool nv_rs_drm_pclk_exceeds_31bit_limit(const struct nv_rs_drm_device *nv
 	       (u64)clock_khz * 1000ULL > 0x7fffffffULL;
 }
 
+static bool nv_rs_async_flip_fb_programmable(struct nv_rs_drm_device *nv_dev,
+					     struct drm_plane_state *ps)
+{
+	struct nv_rs_drm_fb *afb;
+	struct nv_rs_gem_object *agem;
+
+	if (!ps || !ps->fb || ps->fb->width == 0 || ps->fb->height == 0)
+		return false;
+	afb = to_nv_fb(ps->fb);
+	agem = afb->nv_gem;
+	if (!agem)
+		return false;
+	if (nv_dev->caps.window_channel_class >= 0xc97eU) {
+		if (agem->kind == NV_RS_GEM_DMABUF &&
+		    agem->import_sgt &&
+		    agem->import_sgt->nents == 1 &&
+		    agem->import_sgt->sgl)
+			return (sg_dma_address(agem->import_sgt->sgl) + ps->fb->offsets[0]) != 0;
+		return agem->kms_mem != NULL &&
+		       agem->kms_mem->is_vidmem != 0 &&
+		       (agem->kms_mem->vram_offset + ps->fb->offsets[0]) != 0;
+	}
+	return agem->kms_mem != NULL && agem->kms_mem->rm_ctxdma_handle != 0;
+}
+
 static int nv_rs_crtc_atomic_check(struct drm_crtc *crtc,
 				   nv_rs_drm_atomic_state_t *state)
 {
@@ -3268,6 +3382,15 @@ static int nv_rs_crtc_atomic_check(struct drm_crtc *crtc,
 		if (nv_rs_drm_pclk_exceeds_31bit_limit(nv_dev,
 						       crtc_state->adjusted_mode.clock))
 			return -EINVAL;
+		if (crtc_state->async_flip) {
+			struct drm_plane_state *aps = crtc->primary ?
+				drm_atomic_get_new_plane_state(state, crtc->primary) : NULL;
+
+			if (!aps && crtc->primary)
+				aps = crtc->primary->state;
+			if (!nv_rs_async_flip_fb_programmable(nv_dev, aps))
+				return -EINVAL;
+		}
 		if (nv_dev->kms_dev && nv_kms.validate_mode) {
 			u32 fb_format = 0U, old_fb_format = 0U;
 			bool need_validate = drm_atomic_crtc_needs_modeset(crtc_state);
@@ -3330,16 +3453,18 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 				      nv_rs_drm_atomic_state_t *state)
 {
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(crtc->dev);
+	struct nv_rs_drm_crtc *nv_crtc = to_nv_crtc(crtc);
 	struct nv_rs_kms_head_commit commit;
 
 	(void)state;
 	/* Detach scanout window and wait for Core UPDATE completion before
 	 * disabling vblank so atomic_flush never signals completion while scanout runs. */
+	mutex_lock(&nv_crtc->cursor_lock);
 	if (nv_dev->kms_dev) {
 		int rc = 0, tries;
 
 		memset(&commit, 0, sizeof(commit));
-		commit.head = to_nv_crtc(crtc)->head;
+		commit.head = nv_crtc->head;
 		commit.enable = 0;
 		for (tries = 0; tries < 3; tries++) {
 			rc = nv_kms.commit_head(nv_dev->kms_dev, &commit);
@@ -3351,16 +3476,29 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 			pr_warn_ratelimited("nvidia_rs_drm: head %u disable commit failed (%d)\n",
 					    commit.head, rc);
 	}
+	WRITE_ONCE(nv_crtc->hw_cursor_fb_id, 0);
+	mutex_unlock(&nv_crtc->cursor_lock);
 	drm_crtc_vblank_off(crtc);
+	if (crtc->state && !crtc->state->active && crtc->state->event) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&crtc->dev->event_lock, flags);
+		drm_crtc_send_vblank_event(crtc, crtc->state->event);
+		crtc->state->event = NULL;
+		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+	}
 }
 
 static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				    nv_rs_drm_atomic_state_t *state)
 {
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(crtc->dev);
+	struct nv_rs_drm_crtc *nv_crtc = to_nv_crtc(crtc);
 	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
 	struct nv_rs_kms_head_commit commit;
 	unsigned long flags;
+
+	int commit_rc = 0;
 
 	if (nv_dev->kms_dev && crtc_state && crtc_state->active) {
 		struct drm_plane_state *ps = crtc->primary ? crtc->primary->state : NULL;
@@ -3415,6 +3553,10 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 					commit.primary_mem = nv_fb->nv_gem->kms_mem;
 			}
 		}
+		/* Serialize cursor-state capture + commit_head against concurrent
+		 * async CursorImm moves on this CRTC so a primary-only flip never
+		 * overwrites a newer cursor position with a stale snapshot. */
+		mutex_lock(&nv_crtc->cursor_lock);
 		if (cs && cs->fb && cs->visible) {
 			struct nv_rs_drm_fb *cur_fb = to_nv_fb(cs->fb);
 
@@ -3426,23 +3568,34 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				commit.cursor_mem = cur_fb->nv_gem->kms_mem;
 		}
 		{
-			int rc = 0, tries;
+			int tries;
 
 			for (tries = 0; tries < 3; tries++) {
-				rc = nv_kms.commit_head(nv_dev->kms_dev, &commit);
-				if (rc != -EBUSY)
+				commit_rc = nv_kms.commit_head(nv_dev->kms_dev, &commit);
+				if (commit_rc != -EBUSY)
 					break;
 				usleep_range(1000, 2000);
 			}
-			if (rc != 0)
+			if (commit_rc == 0) {
+				WRITE_ONCE(nv_crtc->hw_cursor_fb_id,
+					   (commit.cursor_mem && cs && cs->fb) ?
+					   cs->fb->base.id : 0);
+			} else {
+				/* Force subsequent cursor moves through a full commit
+				 * until hardware programming succeeds again. */
+				WRITE_ONCE(nv_crtc->hw_cursor_fb_id, 0);
 				pr_warn_ratelimited("nvidia_rs_drm: head %u flip commit failed (%d)\n",
-						    commit.head, rc);
+						    commit.head, commit_rc);
+			}
 		}
+		mutex_unlock(&nv_crtc->cursor_lock);
 	}
 
 	if (crtc_state && crtc_state->event) {
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
-		if (drm_crtc_vblank_get(crtc) == 0)
+		if (crtc_state->async_flip && commit_rc == 0)
+			drm_crtc_send_vblank_event(crtc, crtc_state->event);
+		else if (drm_crtc_vblank_get(crtc) == 0)
 			drm_crtc_arm_vblank_event(crtc, crtc_state->event);
 		else
 			drm_crtc_send_vblank_event(crtc, crtc_state->event);
@@ -3637,6 +3790,28 @@ static int nv_rs_drm_connector_type(u32 kms_type)
 	}
 }
 
+/* Wait on flip_done rather than vblanks so async tearing flips retire old
+ * framebuffers as soon as the immediate flip event fires, while synchronous
+ * flips still wait for their armed vblank event. Keep enables before planes
+ * (matching drm_atomic_helper_commit_tail_rpm) so vblank_on runs before flush. */
+static void nv_rs_atomic_commit_tail(nv_rs_drm_atomic_state_t *old_state)
+{
+	struct drm_device *dev = old_state->dev;
+
+	drm_atomic_helper_commit_modeset_disables(dev, old_state);
+	drm_atomic_helper_commit_modeset_enables(dev, old_state);
+	drm_atomic_helper_commit_planes(dev, old_state,
+					DRM_PLANE_COMMIT_ACTIVE_ONLY);
+	drm_atomic_helper_fake_vblank(old_state);
+	drm_atomic_helper_commit_hw_done(old_state);
+	drm_atomic_helper_wait_for_flip_done(dev, old_state);
+	drm_atomic_helper_cleanup_planes(dev, old_state);
+}
+
+static const struct drm_mode_config_helper_funcs nv_rs_mode_config_helper_funcs = {
+	.atomic_commit_tail = nv_rs_atomic_commit_tail,
+};
+
 static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 {
 	struct drm_device *dev = nv_dev->dev;
@@ -3653,10 +3828,12 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 	dev->mode_config.cursor_width = 256;
 	dev->mode_config.cursor_height = 256;
 	dev->mode_config.preferred_depth = 24;
+	dev->mode_config.async_page_flip = true;
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 18, 0)
 	dev->mode_config.allow_fb_modifiers = true;
 #endif
 	dev->mode_config.funcs = &nv_rs_mode_config_funcs;
+	dev->mode_config.helper_private = &nv_rs_mode_config_helper_funcs;
 
 	nv_rs_fill_modifiers(nv_dev);
 
@@ -3690,13 +3867,14 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 		if (ret)
 			goto err_cleanup;
 		drm_plane_helper_add(&nv_dev->cursor_planes[i],
-				     &nv_rs_plane_helper_funcs);
+				     &nv_rs_cursor_plane_helper_funcs);
 #ifdef DRM_MODE_BLEND_PREMULTI
 		drm_plane_create_blend_mode_property(&nv_dev->cursor_planes[i],
 						     BIT(DRM_MODE_BLEND_PREMULTI));
 #endif
 
 		nv_dev->crtcs[i].head = i;
+		mutex_init(&nv_dev->crtcs[i].cursor_lock);
 		ret = drm_crtc_init_with_planes(dev, &nv_dev->crtcs[i].base,
 						&nv_dev->primary_planes[i],
 						&nv_dev->cursor_planes[i],

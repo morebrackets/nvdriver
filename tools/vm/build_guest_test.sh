@@ -64,7 +64,7 @@ copy_if_changed "$ROOT/kernel-open/nvidia/gpu_bridge.h" "$OUT/gpu_bridge.h"
 copy_if_changed "$ROOT/kernel-open/nvidia/system_memory_bridge.h" "$OUT/system_memory_bridge.h"
 copy_if_changed "$ROOT/tests/vm/gpu_close_fault.c" "$OUT/gpu_close_fault.c"
 # RM API control node: the production adapter, driven from guest userspace.
-for name in rmapi_node.c rmapi_node.h rmapi_plat_io.h uvm_node.h dmabuf_p2p.c dmabuf_p2p.h ioctl_policy.h; do
+for name in rmapi_node.c rmapi_node.h rmapi_plat_io.h uvm_node.h nv_rs_wq.h dmabuf_p2p.c dmabuf_p2p.h ioctl_policy.h; do
     copy_if_changed "$ROOT/kernel-open/nvidia/$name" "$OUT/$name"
 done
 

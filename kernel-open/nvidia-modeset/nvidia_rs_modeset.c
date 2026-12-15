@@ -550,6 +550,10 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NVDISP_WIN_SET_CROPPED_SIZE_IN 0x0298U
 #define NVDISP_WIN_SET_SIZE_OUT        0x02a4U
 #define NVDISP_WIN_SET_CONTROL         0x0308U
+/* NVC37E/NVC67E/NVC97E_SET_PRESENT_CONTROL (0x0308):
+ * bits [3:0] = MIN_PRESENT_INTERVAL, bits [6:4] = BEGIN_MODE (0=NON_TEARING, 1=IMMEDIATE). */
+#define NVDISP_WIN_PRESENT_CTRL_NON_TEARING 0x00000001U
+#define NVDISP_WIN_PRESENT_CTRL_IMMEDIATE   (1U << 4)
 #define NVDISP_WIN_SET_SURF_HI_ISO0    0x0658U
 #define NVDISP_WIN_SET_SURF_LO_ISO0    0x0670U
 
@@ -1485,11 +1489,23 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 				    nvdisp_pb_make_room(dev->disp_bar0, &dev->core_pb,
 							&dev->core_put, 200U)) {
 					u32 b;
+					bool notifier_ok = true;
 
 					if (!nvdisp_core_is_c9_plus(dev)) {
-						nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-								NVDISP_CORE_SET_CONTEXT_DMA_NOTIFIER,
-								NV_KMS_H_SYNC_PB_CTX);
+						u32 bind_st = nv_rs_modeset_gsp_bind_ctxdma(
+							dev->gpu_id, h_client,
+							NV_KMS_H_CORE_CH,
+							NV_KMS_H_SYNC_PB_CTX);
+
+						if (bind_st == 0) {
+							nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+									NVDISP_CORE_SET_CONTEXT_DMA_NOTIFIER,
+									NV_KMS_H_SYNC_PB_CTX);
+						} else {
+							pr_warn("nvidia_rs_modeset: failed to bind core notifier ctxdma (rc=0x%x)\n",
+								bind_st);
+							notifier_ok = false;
+						}
 					} else {
 						u64 addr = dev->notify_pb.dma_addr;
 
@@ -1502,20 +1518,22 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 								NVDISP_C9_ADDR_APERTURE_SYSMEM_COH |
 								NVDISP_C9_ADDR_VALID);
 					}
-					for (b = 0; b < 8U; b++) {
-						nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-								NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_FMT_BOUNDS_OFF + b * 0x80U,
-								0x0000000fU);
-						nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-								NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_ROTATED_FMT_BOUNDS_OFF + b * 0x80U,
-								0x00000000U);
-						nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-								NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_USAGE_BOUNDS_OFF + b * 0x80U,
-								0x00117fffU);
+					if (notifier_ok) {
+						for (b = 0; b < 8U; b++) {
+							nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+									NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_FMT_BOUNDS_OFF + b * 0x80U,
+									0x0000000fU);
+							nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+									NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_ROTATED_FMT_BOUNDS_OFF + b * 0x80U,
+									0x00000000U);
+							nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+									NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_USAGE_BOUNDS_OFF + b * 0x80U,
+									0x00117fffU);
+						}
+						nvdisp_pb_kickoff(dev->disp_bar0, dev->core_put);
+						core_init_ok = nvdisp_pb_wait_idle(dev->disp_bar0,
+										  dev->core_put);
 					}
-					nvdisp_pb_kickoff(dev->disp_bar0, dev->core_put);
-					core_init_ok = nvdisp_pb_wait_idle(dev->disp_bar0,
-									  dev->core_put);
 				}
 				if (!core_init_ok)
 					pr_warn("nvidia_rs_modeset: core channel init did not complete\n");
@@ -5508,6 +5526,22 @@ static int kms_validate_mode(struct nv_rs_kms_device *dev, u32 dpy_id,
 	return rc;
 }
 
+/* Write CursorImm PIO hotspot coordinates and trigger immediate update (no Core/Window push). */
+static void kms_hw_cursor_imm_move(struct nv_rs_kms_device *dev, u32 head, s32 x, s32 y)
+{
+	void __iomem *cur_ctrl = dev->disp_bar0 + 0x58000U +
+				 head * NV_UDISP_CHANNEL_STRIDE;
+	u32 pos = (((u32)y & 0xffffU) << 16) | ((u32)x & 0xffffU);
+	int tries;
+
+	for (tries = 0; tries < 10 && readl(cur_ctrl + 0x008U) < 2U; tries++)
+		udelay(1);
+	if (readl(cur_ctrl + 0x008U) >= 2U) {
+		writel(pos, cur_ctrl + 0x208U);
+		writel(0U, cur_ctrl + 0x200U);
+	}
+}
+
 static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			      const struct nv_rs_kms_head_commit *commit)
 {
@@ -6005,31 +6039,49 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				NVDISP_WIN_SET_CROPPED_SIZE_IN, wh);
 		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 				NVDISP_WIN_SET_SIZE_OUT, wh);
+		/* Program NVC37E..NVC97E_SET_PRESENT_CONTROL (0x0308, EvoFlipC3Common):
+		 * - async/tearing flip: BEGIN_MODE=IMMEDIATE (1<<4), MIN_PRESENT_INTERVAL=0
+		 * - vsync flip:         BEGIN_MODE=NON_TEARING (0),  MIN_PRESENT_INTERVAL=1
+		 * UPDATE (0x0200) is always the flip trigger (0x1). */
 		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
-				NVDISP_WIN_SET_CONTROL, 0U);
-		/* UPDATE is the trigger for this window, not the tearing selector.  Tearing is
-		 * SET_PRESENT_CONTROL.BEGIN_MODE (0x308), which this driver does not program yet; a 0
-		 * here -- what commit->tearing would produce for a synchronous flip -- asks for no
-		 * update at all, and nouveau always writes 1 | interlock (wndwc37e.c). */
+				NVDISP_WIN_SET_CONTROL,
+				commit->tearing ? NVDISP_WIN_PRESENT_CTRL_IMMEDIATE
+						: NVDISP_WIN_PRESENT_CTRL_NON_TEARING);
 		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 				NVDISP_WIN_UPDATE, 0x1U);
 		nvdisp_pb_kickoff(win_ctrl, dev->win_put[head]);
+		/* For immediate tearing flips, wait for the window channel to consume
+		 * the UPDATE method before returning so DRM does not signal async flip
+		 * completion before hardware has latched the new scanout surface. */
+		if (commit->tearing && !nvdisp_pb_wait_idle(win_ctrl, dev->win_put[head]))
+			return -ETIMEDOUT;
 	}
 
 	/* 3. Update CursorImm PIO hotspot position if a hardware cursor is attached. */
 out_cursor_imm:
 	if (commit->cursor_mem && dev->cursor_ready[head] &&
-	    dev->caps.cursor_channel_class != 0) {
-		void __iomem *cur_ctrl = dev->disp_bar0 + 0x58000U +
-					 head * NV_UDISP_CHANNEL_STRIDE;
-		u32 pos = (((u32)commit->cursor_y & 0xffffU) << 16) |
-			  ((u32)commit->cursor_x & 0xffffU);
+	    dev->caps.cursor_channel_class != 0)
+		kms_hw_cursor_imm_move(dev, head, commit->cursor_x, commit->cursor_y);
+	return 0;
+}
 
-		if (readl(cur_ctrl + 0x008U) >= 2U) {
-			writel(pos, cur_ctrl + 0x208U);
-			writel(0U, cur_ctrl + 0x200U);
-		}
+static int kms_move_cursor(struct nv_rs_kms_device *dev, u32 head, s32 x, s32 y)
+{
+	struct nv_rs_kms_head_state *hs;
+
+	if (!dev || head >= dev->num_heads)
+		return -EINVAL;
+
+	mutex_lock(&nv_rs_kms_lock);
+	hs = &dev->heads[head];
+	if (!dev->disp_bar0 || !dev->cursor_ready[head] ||
+	    dev->caps.cursor_channel_class == 0 ||
+	    !hs->hw_active || hs->hw_cursor_handle_id == 0) {
+		mutex_unlock(&nv_rs_kms_lock);
+		return -EINVAL;
 	}
+	kms_hw_cursor_imm_move(dev, head, x, y);
+	mutex_unlock(&nv_rs_kms_lock);
 	return 0;
 }
 
@@ -6591,6 +6643,7 @@ int nv_rs_kms_get_ops(struct nv_rs_kms_ops *out_ops)
 	out_ops->export_dmabuf_sgt_fd    = kms_export_dmabuf_sgt_fd;
 	out_ops->free_memory             = kms_free_memory;
 	out_ops->commit_head             = kms_commit_head;
+	out_ops->move_cursor             = kms_move_cursor;
 	out_ops->validate_mode           = kms_validate_mode;
 	out_ops->enable_vblank           = kms_enable_vblank;
 	out_ops->disable_vblank          = kms_disable_vblank;

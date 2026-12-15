@@ -63,6 +63,8 @@ class ReloadSignaturePolicyTests(unittest.TestCase):
                  "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
                  "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
                  "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run",
+                 "--ro-bind-try", "/etc/alternatives", "/etc/alternatives",
+                 "--tmpfs", "/usr/local/sbin",
                  "--dir", "/run/systemd/system",
                  "--bind", tmp, "/work", "--bind", str(work / "boot"), "/boot",
                  "--ro-bind", str(work / "lockdown"), "/sys/kernel/security/lockdown",

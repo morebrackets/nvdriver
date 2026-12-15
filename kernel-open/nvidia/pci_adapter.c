@@ -1659,6 +1659,16 @@ int nv_rs_pci_bar1_wc_read64(struct nv_rs_pci *p, u64 rel_off, u64 *value)
     }
     return 0;
 }
+static inline void nv_rs_pci_write_pte64(u64 pte, void __iomem *dst)
+{
+#if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_64BIT)
+    /* Single atomic 64-bit MMIO store so live MMU PTEs never tear across DWORDS. */
+    writeq_relaxed(pte, dst);
+#else
+    writel_relaxed((u32)pte, dst);
+    writel_relaxed((u32)(pte >> 32), (char __iomem *)dst + 4);
+#endif
+}
 int nv_rs_pci_bar1_wc_write64(struct nv_rs_pci *p, u64 rel_off, u64 value)
 {
     if (!p || (rel_off & 7)) return -EINVAL;
@@ -1666,8 +1676,7 @@ int nv_rs_pci_bar1_wc_write64(struct nv_rs_pci *p, u64 rel_off, u64 value)
     if (p->bar1_wc_length < 8 || rel_off > p->bar1_wc_length - 8) return -ERANGE;
     {
         char __iomem *dst = (char __iomem *)p->bar1_wc + rel_off;
-        writel_relaxed((u32)value, dst);
-        writel_relaxed((u32)(value >> 32), dst + 4);
+        nv_rs_pci_write_pte64(value, dst);
         nv_rs_pci_context_wc_flush();
     }
     return 0;
@@ -1701,16 +1710,6 @@ int nv_rs_pci_bar1_wc_fill32(struct nv_rs_pci *p, u64 rel_off, u32 value, u32 co
         nv_rs_pci_context_wc_flush();
     }
     return 0;
-}
-static inline void nv_rs_pci_write_pte64(u64 pte, void __iomem *dst)
-{
-#if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_64BIT)
-    /* Single atomic 64-bit MMIO store so live MMU PTEs never tear across DWORDS. */
-    writeq_relaxed(pte, dst);
-#else
-    writel_relaxed((u32)pte, dst);
-    writel_relaxed((u32)(pte >> 32), (char __iomem *)dst + 4);
-#endif
 }
 int nv_rs_pci_bar1_wc_write_vram_ptes(struct nv_rs_pci *p, u64 rel_off, u64 phys_start,
                                       u64 step_bytes, u64 flags, u32 count)

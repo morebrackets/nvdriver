@@ -105,6 +105,37 @@ impl RmAlloc for NoAlloc {
 #[cfg(test)]
 pub struct HostAlloc;
 
+/// Host allocation failure on demand: every `HostAlloc` storage whose type name contains the pattern refuses to grow,
+/// and counts the refusal, until cleared.
+#[cfg(test)]
+pub mod fail {
+    use core::cell::Cell;
+    extern crate std;
+
+    std::thread_local! {
+        static FAIL: Cell<Option<(&'static str, u32)>> = const { Cell::new(None) };
+    }
+
+    pub fn set(pattern: Option<&'static str>) {
+        FAIL.with(|fail| fail.set(pattern.map(|pattern| (pattern, 0))));
+    }
+
+    /// The refusals since [`set`].
+    pub fn hits() -> u32 {
+        FAIL.with(|fail| fail.get().map_or(0, |(_, hits)| hits))
+    }
+
+    pub(super) fn refused<S>() -> bool {
+        FAIL.with(|fail| match fail.get() {
+            Some((pattern, hits)) if core::any::type_name::<S>().contains(pattern) => {
+                fail.set(Some((pattern, hits + 1)));
+                true
+            }
+            _ => false,
+        })
+    }
+}
+
 #[cfg(test)]
 impl<T> SlotStorage<T> for std::vec::Vec<Option<T>> {
     const EMPTY: Self = Self::new();
@@ -118,6 +149,9 @@ impl<T> SlotStorage<T> for std::vec::Vec<Option<T>> {
     }
     #[inline]
     fn push_none(&mut self) -> Option<usize> {
+        if fail::refused::<Self>() {
+            return None;
+        }
         self.try_reserve(1).ok()?;
         let idx = self.len();
         self.push(None);
@@ -147,7 +181,7 @@ impl<T> VecStorage<T> for std::vec::Vec<T> {
     }
     #[inline]
     fn try_push(&mut self, value: T) -> bool {
-        if self.try_reserve(1).is_err() {
+        if fail::refused::<Self>() || self.try_reserve(1).is_err() {
             return false;
         }
         self.push(value);

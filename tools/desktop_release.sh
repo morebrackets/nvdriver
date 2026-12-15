@@ -413,17 +413,22 @@ nv_rs_hook_missing_580_dir() { # nv_rs_hook_missing_580_dir STOCK_DIR
 # found by fw_file_exists; 2 when only a compressed file exists and kernel decompression
 # support is unknown (preserving fw_file_exists's note on stderr); 1 when absent.
 # Maps 580.x driver versions onto the exact GSP-RM release directory the R580 runtime loads
-# (`580.196.07` for 580.196.07, `580.178.04` for all other 580.x releases; see ga10x_gsp.rs).
+# (`580.196.07` for 580.196.07 except GA100 whose bundled Booters are 580.178.04-only, and
+# `580.178.04` for all other 580.x releases; see ga10x_gsp.rs and gsp_ucode.rs).
 nv_rs_gsp_image_present() { # nv_rs_gsp_image_present KVER VER PCI_BDF
     local kver="$1" ver="$2" bdf="$3" fw_ver="$2" dev_id=0 sub name rc unknown=0
+    local dev_file="${NV_RS_PCI_SYSFS:-/sys/bus/pci/devices}/${bdf}/device"
     local names=(gsp_ga10x.bin gsp_tu10x.bin)
     case "${ver}" in
         580.196.07) fw_ver="580.196.07" ;;
         580.*)      fw_ver="580.178.04" ;;
     esac
-    if [ -r "/sys/bus/pci/devices/${bdf}/device" ]; then
-        dev_id=$(( $(cat "/sys/bus/pci/devices/${bdf}/device" 2>/dev/null || echo 0) ))
-        if [ "${dev_id}" -ge $((0x1e00)) ] && [ "${dev_id}" -le $((0x21ff)) ]; then
+    if [ -r "${dev_file}" ]; then
+        dev_id=$(( $(cat "${dev_file}" 2>/dev/null || echo 0) ))
+        if [ "${dev_id}" -ge $((0x2080)) ] && [ "${dev_id}" -le $((0x20ff)) ]; then
+            names=(gsp_tu10x.bin)
+            [ "${fw_ver}" = "580.196.07" ] && fw_ver="580.178.04"
+        elif [ "${dev_id}" -ge $((0x1e00)) ] && [ "${dev_id}" -le $((0x21ff)) ]; then
             names=(gsp_tu10x.bin)
         elif [ "${dev_id}" -ge $((0x2200)) ]; then
             names=(gsp_ga10x.bin)

@@ -233,6 +233,7 @@ class DesktopStockModulesTests(unittest.TestCase):
                     ["bwrap", "--unshare-all", "--die-with-parent", "--cap-drop", "ALL",
                      "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
                      "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+                     "--dev", "/dev",
                      "--ro-bind", str(work / "firmware"), "/usr/lib/firmware",
                      "--ro-bind", str(release_sh), "/release.sh",
                      "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
@@ -241,6 +242,27 @@ class DesktopStockModulesTests(unittest.TestCase):
                     capture_output=True, text=True, timeout=5,
                 )
                 self.assertEqual(proc.returncode, expected_rc, (ver, proc.stderr))
+
+            # GA100 (0x20b0) uses gsp_tu10x.bin and downgrades 580.196.07 -> 580.178.04.
+            (fw / "gsp_tu10x.bin").touch()
+            pci_dev = work / "pci/0000:01:00.0"
+            pci_dev.mkdir(parents=True)
+            (pci_dev / "device").write_text("0x20b0\n")
+            proc_ga100 = subprocess.run(
+                ["bwrap", "--unshare-all", "--die-with-parent", "--cap-drop", "ALL",
+                 "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+                 "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+                 "--dev", "/dev",
+                 "--ro-bind", str(work / "firmware"), "/usr/lib/firmware",
+                 "--ro-bind", str(work / "pci"), "/pci",
+                 "--ro-bind", str(release_sh), "/release.sh",
+                 "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
+                 "--setenv", "NV_RS_PCI_SYSFS", "/pci",
+                 "/bin/bash", "-c",
+                 '. /release.sh; nv_rs_gsp_image_present test-kernel "580.196.07" 0000:01:00.0'],
+                capture_output=True, text=True, timeout=5,
+            )
+            self.assertEqual(proc_ga100.returncode, 0, proc_ga100.stderr)
 
 
 if __name__ == "__main__":

@@ -10,12 +10,14 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 from qualification_cargo import prepare, run
+from git_isolation import isolate_git_env
 
 
 @unittest.skipUnless(all(shutil.which(t) for t in ("cargo", "rustc", "git")),
                      "Cargo, rustc and Git required")
 class QualificationCargoTests(unittest.TestCase):
     def setUp(self):
+        isolate_git_env(self)  # a hook-exported GIT_DIR must not redirect the fixture repos
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()

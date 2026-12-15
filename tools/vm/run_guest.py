@@ -26,7 +26,7 @@ def _parse_ram_mb(raw):
     try:
         value = int(raw)
     except (TypeError, ValueError):
-        raise SystemExit(f"invalid NV_RS_VM_RAM_MB={raw!r}: positive integer expected")
+        raise SystemExit(f"invalid NV_RS_VM_RAM_MB={raw!r}: positive integer expected") from None
     if value <= 0:
         raise SystemExit(f"invalid NV_RS_VM_RAM_MB={raw!r}: positive integer expected")
     return str(value)
@@ -74,7 +74,7 @@ def run_guest(R, O, options, build_busy=False):
         "-device", "edu,addr=01.0,dma_mask=4294967295",
         "-kernel", str(kernel),
         "-initrd", str(initrd),
-        "-append", "console=ttyS0 rdinit=/init panic=-1 nokaslr ignore_loglevel",
+        "-append", "console=ttyS0 rdinit=/init panic=-1 nokaslr ignore_loglevel printk.devkmsg=on",
     ]
     if options.iommu:
         args[args.index("-append") + 1] += " intel_iommu=on iommu.strict=1"

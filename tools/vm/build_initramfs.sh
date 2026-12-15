@@ -198,7 +198,10 @@ mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
 # devtmpfs provides the real console even when the host stages an unprivileged archive.
 exec </dev/console >/dev/console 2>&1
-echo NV_RS_VM_START
+# Markers go to the kernel log as one write each (/dev/kmsg), never through the shared tty: a console line
+# written by userspace can be split by a kernel message, a kmsg record cannot (guest boots printk.devkmsg=on).
+mark() { echo "$*" > /dev/kmsg; }
+mark NV_RS_VM_START
 for irq_mode in 2 4; do
     if [ "$irq_mode" -eq 2 ]; then
         set -- NVreg_EnableMSI=0 NVreg_RegistryDwords=EnableMSI=1
@@ -206,12 +209,12 @@ for irq_mode in 2 4; do
         set -- NVreg_EnableMSI=1 'NVreg_RegistryDwordsPerDevice=pci=0000:00:01.0;EnableMSI=0'
     fi
     if insmod /test.ko irq_allowed=$irq_mode "$@"; then
-        echo NV_RS_VM_MODULE_LOADED_$irq_mode
+        mark NV_RS_VM_MODULE_LOADED_$irq_mode
         # RM API control and device nodes from userspace (tests/vm/rmapi_user_test.c).
-        /rmapi_test || echo NV_RS_VM_RMAPI_FAIL exit $?
-        if rmmod nv_rs_edu_test; then echo NV_RS_VM_CLEAN_UNLOAD_$irq_mode; else echo NV_RS_VM_UNLOAD_FAIL_$irq_mode; fi
+        /rmapi_test || mark NV_RS_VM_RMAPI_FAIL exit $?
+        if rmmod nv_rs_edu_test; then mark NV_RS_VM_CLEAN_UNLOAD_$irq_mode; else mark NV_RS_VM_UNLOAD_FAIL_$irq_mode; fi
     else
-        echo NV_RS_VM_MODULE_FAIL_$irq_mode
+        mark NV_RS_VM_MODULE_FAIL_$irq_mode
     fi
 done
 INIT

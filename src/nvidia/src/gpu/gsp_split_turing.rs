@@ -118,7 +118,7 @@ pub fn filter_ce_caps(engines: ExposedEngines, assign_sysmem: bool, p: &mut [u8]
         if let Some(i) = rd {
             p[2 * i] |= 4;
         }
-        if let Some(i) = wr {
+        if let Some(i) = wr.or(rd) {
             p[2 * i] |= 8;
         }
     }
@@ -424,7 +424,7 @@ mod tests {
                             if let Some(i) = rd {
                                 a[2 * i] |= 4;
                             }
-                            if let Some(i) = wr {
+                            if let Some(i) = wr.or(rd) {
                                 a[2 * i] |= 8;
                             }
                         }
@@ -442,5 +442,25 @@ mod tests {
             &mut short,
         );
         assert_eq!(short, [0xa5; 135]);
+    }
+
+    #[test]
+    fn single_async_ce_gets_both_sysmem_read_and_write() {
+        // GB206 (RTX 5060 Ti) reports GR0, COPY0 (GRCE), COPY4 (single async CE), and stubbed COPY7.
+        let engines = ExposedEngines::from_report(
+            &[0x0809_2202, 0, 0],
+            ExposurePolicy::ClassDatabase {
+                stubbed_ce_mask: 0x80,
+            },
+        );
+        let mut p = [0u8; 0x88];
+        p[0] = 0x01; // COPY0 is GRCE (bit 0 set)
+        p[8] = 0x42; // COPY4 is the sole async CE (bit 0 clear)
+        p[14] = 0x42; // COPY7 is stubbed
+        filter_ce_caps(engines, true, &mut p);
+        assert_eq!(p[0], 0x01);
+        assert_eq!(p[8], 0x42 | 0x04 | 0x08);
+        assert_eq!(p[14], 0x00);
+        assert_eq!(&p[0x80..0x88], &(0x11u64).to_le_bytes());
     }
 }

@@ -7,6 +7,7 @@
  * reply layouts). */
 #include <errno.h>
 #include <fcntl.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -22,7 +23,33 @@
 #define GPU_NODE "/dev/nvidia-rs-rmapi-gpu0"
 #define ESC(nr, size) _IOC(_IOC_READ | _IOC_WRITE, 'F', (nr), (size))
 static unsigned checks;
-#define CHECK(x) do { if (!(x)) { printf("NV_RS_VM_RMAPI_FAIL line %d errno %d\n", __LINE__, errno); return 1; } checks++; } while (0)
+/* Result markers go to the kernel log as ONE write() per line. The serial console is shared with kernel
+ * messages, and a userspace line written through the tty can be split by a kernel line (the gate then lost or
+ * mangled a result); a /dev/kmsg record is atomic, so a marker can neither be split nor split another line.
+ * The guest boots with printk.devkmsg=on (no rate limit). A marker that cannot be written ends the test
+ * loudly instead of being dropped. */
+static void emit(const char *fmt, ...)
+{
+    static int kmsg = -1;
+    char line[512];
+    va_list ap;
+    int n;
+    ssize_t w;
+
+    va_start(ap, fmt);
+    n = vsnprintf(line, sizeof line - 1, fmt, ap);
+    if (n > 0 && n < (int)sizeof line - 1)
+        line[n++] = '\n'; /* a complete record: the console must not hold an unterminated one back */
+    va_end(ap);
+    if (kmsg < 0)
+        kmsg = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
+    w = n > 0 && n < (int)sizeof line && kmsg >= 0 ? write(kmsg, line, (size_t)n) : -1;
+    if (w != n) {
+        fprintf(stderr, "NV_RS_VM_RMAPI_FAIL cannot write marker to /dev/kmsg (errno %d)\n", errno);
+        _exit(1);
+    }
+}
+#define CHECK(x) do { if (!(x)) { emit("NV_RS_VM_RMAPI_FAIL line %d errno %d", __LINE__, errno); return 1; } checks++; } while (0)
 
 struct nvos64 { uint32_t root, parent, object, klass; uint64_t params, rights; uint32_t size, flags, status, pad; };
 struct nvos21 { uint32_t root, parent, object, klass; uint64_t params; uint32_t size, status; };
@@ -121,7 +148,7 @@ static int page_batch_benchmark(int fd)
     static const unsigned sizes[] = {16, 512};
     /* Finish serial output before unload can write kernel markers into
      * a partially transmitted timing record. No console I/O is timed. */
-    puts("NV_RS_VM_PAGE_BATCH_BEGIN");
+    emit("NV_RS_VM_PAGE_BATCH_BEGIN");
     for (unsigned size = 0; size < sizeof sizes / sizeof sizes[0]; ++size) {
         for (unsigned pair = 0; pair < 16; ++pair) {
             uint64_t scalar = 0, batch = 0;
@@ -131,14 +158,14 @@ static int page_batch_benchmark(int fd)
                 (void)batch_mode(0);
                 return -1;
             }
-            printf("NV_RS_VM_PAGE_BATCH_PAIR {\"pages\":%u,\"pair\":%u,\"maps\":8,"
-                   "\"scalar_ns\":%llu,\"batch_ns\":%llu}\n", sizes[size], pair,
+            emit("NV_RS_VM_PAGE_BATCH_PAIR {\"pages\":%u,\"pair\":%u,\"maps\":8,"
+                 "\"scalar_ns\":%llu,\"batch_ns\":%llu}", sizes[size], pair,
                    (unsigned long long)scalar, (unsigned long long)batch);
         }
     }
     if (batch_mode(1))
         return -1;
-    puts("NV_RS_VM_PAGE_BATCH_END");
+    emit("NV_RS_VM_PAGE_BATCH_END");
     if (fflush(stdout) || tcdrain(STDOUT_FILENO))
         return -1;
     return 0;
@@ -172,7 +199,7 @@ static int batch_partial_failure(int fd)
             bad = 1;
     if (munmap((void *)alias, 16 * 4096) || bad)
         return -1;
-    puts("NV_RS_VM_BATCH_RETRY_PASS");
+    emit("NV_RS_VM_BATCH_RETRY_PASS");
     return fflush(stdout) || tcdrain(STDOUT_FILENO) ? -1 : 0;
 }
 
@@ -720,9 +747,9 @@ int main(void)
         if (capable) {
             CHECK(page_batch_benchmark(mfd) == 0);
             CHECK(batch_partial_failure(mfd) == 0);
-            puts("NV_RS_VM_PAGE_BATCH_USER_MODE 1");
+            emit("NV_RS_VM_PAGE_BATCH_USER_MODE 1");
         } else {
-            puts("NV_RS_VM_PAGE_BATCH_USER_MODE 0");
+            emit("NV_RS_VM_PAGE_BATCH_USER_MODE 0");
         }
         CHECK(fflush(stdout) == 0 && tcdrain(STDOUT_FILENO) == 0);
     }
@@ -841,7 +868,7 @@ int main(void)
     big[0] = 0x33;
     CHECK(close(mfd) == 0 && close(fd) == 0 && close(gfd) == 0);
     CHECK(big[0] == 0x33 && part[4096 + 4] == pattern(4) && note[5] == 0x5a);
-    printf("NV_RS_VM_RMAPI_PASS {\"checks\":%u,\"gpus\":1,\"gpu_id\":%u}\n", checks, gpu);
+    emit("NV_RS_VM_RMAPI_PASS {\"checks\":%u,\"gpus\":1,\"gpu_id\":%u}", checks, gpu);
     if (fflush(stdout) || tcdrain(STDOUT_FILENO))
         return 1;
     return 0;

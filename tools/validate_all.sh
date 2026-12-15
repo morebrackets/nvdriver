@@ -108,6 +108,9 @@ else
     step guest_iommu python3 tools/vm/run_guest.py --iommu
 fi
 step result_gate python3 tests/vm/test_result_gate.py
+step run_guest_report python3 tests/vm/test_run_guest_report.py
+step git_isolation python3 tests/offline/test_git_isolation.py
+step guest_poweroff_marker python3 tests/offline/test_guest_poweroff_marker.py
 # A fresh tree needs the compat32 probe before the live control test can run.
 if [ "$SKIP_LIVE" = "1" ]; then
     skip_step live "--offline / NV_RS_SKIP_LIVE=1"

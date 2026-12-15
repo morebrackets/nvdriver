@@ -2985,6 +2985,10 @@ fn end_with_restore(
         {
             unsafe { nv_rs_uvm_vid_area_ending(gpu_id) };
             let p = s.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
+            // `ga10x::get(gpu_id)` can no longer return `p`. Drain every in-flight
+            // lock-decoupled fast semsurf pin on `gpu_id` BEFORE `Heap::from_raw(p)`
+            // tears down or frees `Ga10xGpu`.
+            crate::gsp_route::unpublish_fast_semsurf_gpu(gpu_id);
             let mut dma_leaked = false;
             let mut pending_hbm = 0u32;
             let mut pci_raw = ptr::null_mut();
@@ -3085,6 +3089,9 @@ pub(crate) fn mark_suspend_teardown_skipped(gpu_id: u32) {
         {
             unsafe { nv_rs_uvm_vid_area_ending(gpu_id) };
             let p = s.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
+            // Drain every in-flight lock-decoupled fast semsurf pin on `gpu_id` before
+            // quarantining/retiring `Ga10xGpu`.
+            crate::gsp_route::unpublish_fast_semsurf_gpu(gpu_id);
             if let Some(mut h) = unsafe { Heap::from_raw(p) } {
                 h.get().quarantine_skipped_teardown();
                 s.retire_gpu(h.into_raw());

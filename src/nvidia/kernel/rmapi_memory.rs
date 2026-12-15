@@ -193,6 +193,116 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_sleep_us(microseconds: u32);
 }
 
+const KERNEL_WRITE_BUSY_MAX_RETRIES: u32 = 20;
+
+/// Alloc-lock-synchronized (`nv_rs_rmapi_alloc_lock`) sysmem write with bounded `BUSY_RETRY`
+/// backoff. Safe to call without `nv_rs_rmapi_lock` (e.g. lock-decoupled `0x00da` fast path).
+pub(crate) fn alloc_locked_kernel_write(
+    gpu: u32,
+    pages: OsToken,
+    offset: u64,
+    bytes: &[u8],
+) -> NvStatus {
+    let mut attempt = 0u32;
+    loop {
+        // SAFETY: `nv_rs_rmapi_os_kernel_write` synchronizes via `nv_rs_rmapi_alloc_lock` and
+        // returns `BUSY_RETRY` only before writing any bytes when an overlapping DMA unmap is
+        // in flight, so bounded retries with a short sleep are idempotent.
+        let st = NvStatus(unsafe {
+            nv_rs_rmapi_os_kernel_write(gpu, pages, offset, bytes.as_ptr(), bytes.len())
+        });
+        if st != status::BUSY_RETRY || attempt >= KERNEL_WRITE_BUSY_MAX_RETRIES {
+            return st;
+        }
+        attempt += 1;
+        unsafe { nv_rs_rmapi_os_sleep_us(50) };
+    }
+}
+
+/// Alloc-lock-synchronized (`nv_rs_rmapi_alloc_lock`) sysmem read; does not require `nv_rs_rmapi_lock`.
+pub(crate) fn alloc_locked_kernel_read(
+    gpu: u32,
+    pages: OsToken,
+    offset: u64,
+    bytes: &mut [u8],
+) -> NvStatus {
+    NvStatus(unsafe {
+        nv_rs_rmapi_os_kernel_read(gpu, pages, offset, bytes.as_mut_ptr(), bytes.len())
+    })
+}
+
+/// Alloc-lock-synchronized (`nv_rs_rmapi_alloc_lock`) 64-bit atomic compare-and-swap with
+/// bounded `BUSY_RETRY` backoff. Safe to call without `nv_rs_rmapi_lock`.
+pub(crate) fn alloc_locked_cmpxchg_u64(
+    gpu: u32,
+    pages: OsToken,
+    offset: u64,
+    expected: u64,
+    desired: u64,
+) -> Result<u64, NvStatus> {
+    let mut attempt = 0u32;
+    loop {
+        let mut prev = 0u64;
+        // SAFETY: `prev` is a live local; C bridge synchronizes via `nv_rs_rmapi_alloc_lock`.
+        let st = NvStatus(unsafe {
+            nv_rs_rmapi_os_kernel_cmpxchg_u64(gpu, pages, offset, expected, desired, &mut prev)
+        });
+        if st == status::OK {
+            return Ok(prev);
+        }
+        if st != status::BUSY_RETRY || attempt >= KERNEL_WRITE_BUSY_MAX_RETRIES {
+            return Err(st);
+        }
+        attempt += 1;
+        unsafe { nv_rs_rmapi_os_sleep_us(50) };
+    }
+}
+
+/// Alloc-lock-synchronized (`nv_rs_rmapi_alloc_lock`) 32-bit atomic compare-and-swap with
+/// bounded `BUSY_RETRY` backoff. Safe to call without `nv_rs_rmapi_lock`.
+pub(crate) fn alloc_locked_cmpxchg_u32(
+    gpu: u32,
+    pages: OsToken,
+    offset: u64,
+    expected: u32,
+    desired: u32,
+) -> Result<u32, NvStatus> {
+    let mut attempt = 0u32;
+    loop {
+        let mut prev = 0u32;
+        // SAFETY: `prev` is a live local; C bridge synchronizes via `nv_rs_rmapi_alloc_lock`.
+        let st = NvStatus(unsafe {
+            nv_rs_rmapi_os_kernel_cmpxchg_u32(gpu, pages, offset, expected, desired, &mut prev)
+        });
+        if st == status::OK {
+            return Ok(prev);
+        }
+        if st != status::BUSY_RETRY || attempt >= KERNEL_WRITE_BUSY_MAX_RETRIES {
+            return Err(st);
+        }
+        attempt += 1;
+        unsafe { nv_rs_rmapi_os_sleep_us(50) };
+    }
+}
+
+/// Releases one atomic-CAS pin acquired via `KernelOs::pin_atomic_backing`.
+pub(crate) fn alloc_locked_unpin_atomic(pages: OsToken) {
+    unsafe { nv_rs_rmapi_os_mem_unpin_atomic(pages) };
+}
+
+/// Reads `(func, arg)` from a `NVOS10_EVENT_KERNEL_CALLBACK_EX` kernel pointer.
+pub(crate) fn read_kernel_callback_ex_ptr(addr: u64) -> Option<(u64, u64)> {
+    if addr == 0 {
+        return None;
+    }
+    unsafe {
+        let p = addr as *const u64;
+        let func = core::ptr::read_unaligned(p);
+        let arg = core::ptr::read_unaligned(p.add(1));
+        Some((func, arg))
+    }
+}
+
 /// The kernel's memory services for the RM API nodes. Use only under the node mutex.
 pub struct KernelOs;
 
@@ -714,26 +824,10 @@ impl OsMemory for KernelOs {
         true
     }
     fn kernel_write(&mut self, gpu: u32, pages: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {
-        const MAX_RETRIES: u32 = 20;
-        let mut attempt = 0u32;
-        loop {
-            // SAFETY: caller holds the sleepable RMAPI node mutex; `nv_rs_rmapi_os_kernel_write`
-            // returns `BUSY_RETRY` only before writing any bytes when an overlapping DMA unmap is
-            // in flight, so bounded retries with a short sleep are idempotent.
-            let st = NvStatus(unsafe {
-                nv_rs_rmapi_os_kernel_write(gpu, pages, offset, bytes.as_ptr(), bytes.len())
-            });
-            if st != status::BUSY_RETRY || attempt >= MAX_RETRIES {
-                return st;
-            }
-            attempt += 1;
-            unsafe { nv_rs_rmapi_os_sleep_us(50) };
-        }
+        alloc_locked_kernel_write(gpu, pages, offset, bytes)
     }
     fn kernel_read(&mut self, gpu: u32, pages: OsToken, offset: u64, bytes: &mut [u8]) -> NvStatus {
-        NvStatus(unsafe {
-            nv_rs_rmapi_os_kernel_read(gpu, pages, offset, bytes.as_mut_ptr(), bytes.len())
-        })
+        alloc_locked_kernel_read(gpu, pages, offset, bytes)
     }
     fn check_atomic_backing(
         &self,
@@ -762,8 +856,7 @@ impl OsMemory for KernelOs {
         }
     }
     fn unpin_atomic_backing(&mut self, _gpu: u32, pages: OsToken) {
-        // SAFETY: C bridge looks up token under lock and decrements pin count if present.
-        unsafe { nv_rs_rmapi_os_mem_unpin_atomic(pages) };
+        alloc_locked_unpin_atomic(pages);
     }
     fn kernel_cmpxchg_u64(
         &mut self,
@@ -800,15 +893,7 @@ impl OsMemory for KernelOs {
         }
     }
     fn read_kernel_callback_ex(&self, addr: u64) -> Option<(u64, u64)> {
-        if addr == 0 {
-            return None;
-        }
-        unsafe {
-            let p = addr as *const u64;
-            let func = core::ptr::read_unaligned(p);
-            let arg = core::ptr::read_unaligned(p.add(1));
-            Some((func, arg))
-        }
+        read_kernel_callback_ex_ptr(addr)
     }
     fn kernel_map_va(
         &mut self,

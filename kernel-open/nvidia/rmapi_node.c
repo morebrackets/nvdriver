@@ -316,6 +316,21 @@ void nv_rs_rmapi_node_unlock(void)
 {
     mutex_unlock(&nv_rs_rmapi_lock);
 }
+/* Dedicated leaf spinlock guarding the lock-decoupled 0x00da SemaphoreSurface
+ * fast table in gsp_route.rs. Using a real Linux spinlock disables preemption
+ * on SMP preempt (and inherits priority on PREEMPT_RT) so SCHED_FIFO
+ * ga10x_thread cannot stall behind a preempted SCHED_OTHER holder. */
+static DEFINE_SPINLOCK(nv_rs_fast_semsurf_lock);
+void nv_rs_fast_semsurf_lock_acquire(void);
+void nv_rs_fast_semsurf_lock_acquire(void)
+{
+    spin_lock(&nv_rs_fast_semsurf_lock);
+}
+void nv_rs_fast_semsurf_lock_release(void);
+void nv_rs_fast_semsurf_lock_release(void)
+{
+    spin_unlock(&nv_rs_fast_semsurf_lock);
+}
 /* Leaf mutex serializing GLOBAL_VERSION_STORE reads/writes so preemptible and PREEMPT_RT
  * kernels cannot livelock a same-CPU reader against a preempted writer. Zero inner locks. */
 static DEFINE_MUTEX(nv_rs_version_lock_mtx);

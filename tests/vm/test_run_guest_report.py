@@ -20,6 +20,21 @@ MODULE = ROOT / "tools/vm/run_guest.py"
 sys.path.insert(0, str(MODULE.parent))
 
 
+class MarkerChannelTests(unittest.TestCase):
+    """Result markers must not travel through the tty shared with kernel messages (they get split mid-line)."""
+
+    def test_guest_boots_with_unlimited_kmsg_and_markers_use_it(self):
+        self.assertIn("printk.devkmsg=on", MODULE.read_text(encoding="utf-8"))
+        init = (ROOT / "tools/vm/build_initramfs.sh").read_text(encoding="utf-8")
+        script = init[init.index("cat > \"$FS/init\" <<'INIT'"):init.index("\nINIT\n")]
+        self.assertIn("mark() { echo \"$*\" > /dev/kmsg; }", script)
+        for line in script.splitlines():
+            if "NV_RS_VM_" in line and "mark" not in line and not line.lstrip().startswith("#"):
+                self.fail("init writes a marker through the tty: " + line)
+        user = (ROOT / "tests/vm/rmapi_user_test.c").read_text(encoding="utf-8")
+        self.assertNotRegex(user, r'(?:puts|printf)\(\s*"NV_RS_VM_')
+
+
 class GuestReportTests(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
@@ -54,7 +69,7 @@ class GuestReportTests(unittest.TestCase):
 
     def test_malformed_serial_result_writes_a_failed_report(self):
         outcome = subprocess.CompletedProcess([], 0, '[timestamp] NV_RS_VM_PASS {"checks":wrong}\n', "")
-        errors = self.run_fixture(lambda *args, **kwargs: outcome)
+        errors = self.run_fixture(lambda *args, outcome=outcome, **kwargs: outcome)
         self.assertIn("unreadable EDU guest result", errors)
 
     def test_tcg_uses_a_software_cpu_without_the_kvm_group_helper(self):
@@ -78,7 +93,7 @@ class GuestReportTests(unittest.TestCase):
         for stderr in ("sudo: interactive authentication is required\n", ""):
             with self.subTest(stderr=stderr):
                 outcome = subprocess.CompletedProcess([], 1, "", stderr)
-                errors = self.run_fixture(lambda *args, **kwargs: outcome)
+                errors = self.run_fixture(lambda *args, outcome=outcome, **kwargs: outcome)
                 message = "EDU guest command exited with status 1 without a valid guest result"
                 expected = f"{message}: {stderr.strip()}" if stderr else message
                 self.assertIn(expected, errors)
@@ -91,7 +106,7 @@ class GuestReportTests(unittest.TestCase):
 
     def test_zero_exit_without_guest_results_is_only_a_validation_failure(self):
         outcome = subprocess.CompletedProcess([], 0, "", "guest diagnostic")
-        errors = self.run_fixture(lambda *args, **kwargs: outcome)
+        errors = self.run_fixture(lambda *args, outcome=outcome, **kwargs: outcome)
         self.assertEqual(errors, ["expected one MSI and one INTx result"])
 
     def test_non_utf8_diagnostics_replace_the_previous_report(self):
@@ -112,7 +127,7 @@ class GuestReportTests(unittest.TestCase):
     def test_missing_build_artifact_writes_a_failed_report(self):
         (self.root / "target/vm/vmlinuz").unlink()
         outcome = subprocess.CompletedProcess([], 1, "", "synthetic missing kernel")
-        errors = self.run_fixture(lambda *args, **kwargs: outcome)
+        errors = self.run_fixture(lambda *args, outcome=outcome, **kwargs: outcome)
         self.assertTrue(any(
             error.startswith("cannot hash EDU guest input target/vm/vmlinuz:")
             for error in errors

@@ -1,14 +1,17 @@
 """Compiled-C regression tests for nvidia_rs_drm SEMSURF/PRIME fence & wait refcount lifetimes."""
 
+import ctypes
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import tempfile
 import unittest
 
 
 DRM_SOURCE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-drm/nvidia_rs_drm.c"
+MODESET_SOURCE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
 
 
 def extract_function(source: str, signature_prefix: str) -> str:
@@ -1959,6 +1962,534 @@ int main(void) {
                 check=True,
             )
             subprocess.run([str(exe)], check=True)
+
+    def test_semsurf_lock_decoupled_fast_path_invariants(self) -> None:
+        """Verify 0x00da hot paths bypass global RM locks (NO_API_LOCK|NO_GPUS_LOCK) and drain safely on teardown."""
+        root = DRM_SOURCE.parents[2]
+        ffi_src = (root / "src/nvidia/kernel/modeset_ffi.rs").read_text(encoding="utf-8")
+        route_src = (root / "src/nvidia/kernel/gsp_route.rs").read_text(encoding="utf-8")
+        events_src = (root / "src/nvidia/kernel/ga10x_events.rs").read_text(encoding="utf-8")
+        node_rs_src = (root / "src/nvidia/kernel/rmapi_node.rs").read_text(encoding="utf-8")
+        node_c_src = (root / "kernel-open/nvidia/rmapi_node.c").read_text(encoding="utf-8")
+
+        op_body = ffi_src[ffi_src.index('pub unsafe extern "C" fn nv_rs_modeset_op(') :]
+        op_body = op_body[: op_body.index("\n/// Contiguous VRAM scanout")]
+        self.assertLess(
+            op_body.index("crate::gsp_route::fast_semsurf_control("),
+            op_body.index("LockGuard::acquire()"),
+            "0x00da fast_semsurf_control must execute BEFORE nv_rs_rm_api_lock",
+        )
+        self.assertLess(
+            op_body.index("unpublish_fast_semsurf("),
+            op_body.index("execute_kernel_rmapi_op("),
+            "unpublish_fast_semsurf must drain in-flight pins BEFORE RM free",
+        )
+
+        post_body = events_src[events_src.index("fn post(") :]
+        post_body = post_body[: post_body.index("\n// ---- GA10x ----")]
+        self.assertLess(
+            post_body.index("crate::gsp_route::pump_fast_semsurf_waiters(gpu);"),
+            post_body.index("nv_rs_rmapi_engine_events(gpu, p)"),
+            "pump_fast_semsurf_waiters must execute BEFORE nv_rs_rmapi_engine_events",
+        )
+
+        rel_body = node_rs_src[node_rs_src.index('pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(') :]
+        rel_body = rel_body[: rel_body.index("gpu_release_full(")]
+        self.assertIn("crate::gsp_route::unpublish_fast_semsurf_gpu(gpu_id);", rel_body)
+
+        close_body = node_rs_src[node_rs_src.index('pub unsafe extern "C" fn nv_rs_rmapi_close(') :]
+        close_body = close_body[: close_body.index("crate::gsp_route::close(")]
+        self.assertIn("crate::gsp_route::unpublish_fast_semsurf_client(client);", close_body)
+
+        self.assertIn("pub(crate) fn pump_fast_semsurf_waiters(gpu: u32)", route_src)
+        self.assertIn("FAST_SEMSURF_INFLIGHT", route_src)
+
+        funcs = "\n".join(
+            [
+                extract_function(node_c_src, "void nv_rs_fast_semsurf_lock_acquire("),
+                extract_function(node_c_src, "void nv_rs_fast_semsurf_lock_release("),
+            ]
+        )
+        harness = r"""
+#include <assert.h>
+typedef struct { int depth; int acquires; int releases; } spinlock_t;
+#define DEFINE_SPINLOCK(name) static spinlock_t name = { 0, 0, 0 }
+static spinlock_t nv_rs_fast_semsurf_lock = { 0, 0, 0 };
+static inline void spin_lock(spinlock_t *l) { assert(l->depth == 0); l->depth = 1; l->acquires++; }
+static inline void spin_unlock(spinlock_t *l) { assert(l->depth == 1); l->depth = 0; l->releases++; }
+"""
+        cases = r"""
+int main(void) {
+    nv_rs_fast_semsurf_lock_acquire();
+    assert(nv_rs_fast_semsurf_lock.depth == 1 && nv_rs_fast_semsurf_lock.acquires == 1);
+    nv_rs_fast_semsurf_lock_release();
+    assert(nv_rs_fast_semsurf_lock.depth == 0 && nv_rs_fast_semsurf_lock.releases == 1);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "fast_semsurf_spinlock_test"
+            subprocess.run(
+                [*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                input="\n".join([harness, funcs, cases]),
+                text=True,
+                check=True,
+            )
+            subprocess.run([str(exe)], check=True)
+
+
+class TestLazyCtxDmaPrepareScanout(unittest.TestCase):
+    def test_lazy_ctxdma_prepare_scanout_and_ida_slots_compiled_c(self) -> None:
+        """Verify lazy ContextDma in kms_import_memory_fd + kms_prepare_scanout + IDA slot reuse."""
+        source = MODESET_SOURCE.read_text(encoding="utf-8")
+        funcs = "\n".join(
+            [
+                extract_function(source, "static bool kms_rm_free_confirmed("),
+                extract_function(source, "static void kms_init_mem_entry_sync("),
+                extract_function(source, "static void kms_destroy_mem_entry_sync("),
+                extract_function(source, "static void kms_zap_mem_bar1_revokers("),
+                extract_function(source, "static void kms_release_entry_rm_handles("),
+                extract_function(source, "static void kms_free_memory_entry("),
+                extract_function(source, "static void kms_free_memory("),
+                extract_function(source, "static struct nv_rs_kms_memory *kms_import_memory_fd("),
+                extract_function(source, "static int kms_prepare_scanout("),
+            ]
+        )
+        harness = r"""
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+
+#define PAGE_SIZE 4096ULL
+#define PAGE_SHIFT 12
+#define PAGE_ALIGN(x) (((x) + PAGE_SIZE - 1ULL) & ~(PAGE_SIZE - 1ULL))
+#define GFP_KERNEL 0
+#define EINVAL 22
+#define ENOMEM 12
+#define ENODEV 19
+#define EBUSY 16
+#define __iomem
+#define __force
+#define NV_RS_KMS_MAX_HEADS 4
+#define NV_KMS_H_DEVICE 0x80001U
+#define NV_KMS_H_SUBDEVICE 0x80002U
+#define NV_KMS_H_CORE_CH 0x80020U
+#define NV_KMS_H_WIN_CH_BASE 0x80030U
+#define NV_KMS_H_FB_MEM_BASE 0x90000U
+#define NV_KMS_H_FB_CTX_BASE 0xa0000U
+
+#define container_of(ptr, type, member) \
+    ((type *)((char *)(ptr) - offsetof(type, member)))
+#define READ_ONCE(x) (*(const volatile __typeof__(x) *)&(x))
+#define smp_load_acquire(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define smp_store_release(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+
+struct list_head { struct list_head *next, *prev; };
+static inline void INIT_LIST_HEAD(struct list_head *h) { h->next = h; h->prev = h; }
+static inline void list_add_tail(struct list_head *n, struct list_head *h) {
+    n->next = h; n->prev = h->prev; h->prev->next = n; h->prev = n;
+}
+static inline void list_del(struct list_head *e) {
+    e->prev->next = e->next; e->next->prev = e->prev;
+}
+#define list_for_each_entry(pos, head, member) \
+    for (pos = container_of((head)->next, __typeof__(*pos), member); \
+         &pos->member != (head); \
+         pos = container_of(pos->member.next, __typeof__(*pos), member))
+
+struct page { int dummy; };
+typedef struct { int64_t v; } atomic64_t;
+static atomic64_t nv_rs_kms_handle_gen = { 1 };
+static inline int64_t atomic64_inc_return(atomic64_t *a) { return ++a->v; }
+
+struct mutex { int locked; int lock_count; };
+static struct mutex nv_rs_kms_lock;
+static inline void mutex_init(struct mutex *m) { m->locked = 0; m->lock_count = 0; }
+static inline void mutex_destroy(struct mutex *m) { (void)m; }
+static inline void mutex_lock(struct mutex *m) { m->locked++; m->lock_count++; }
+static inline void mutex_unlock(struct mutex *m) { m->locked--; }
+
+struct ida { uint64_t bits[1024]; };
+static int live_ida_slots = 0;
+static int fail_ida_alloc = 0;
+static inline void ida_init(struct ida *ida) { memset(ida, 0, sizeof(*ida)); }
+static inline void ida_destroy(struct ida *ida) { memset(ida, 0, sizeof(*ida)); }
+static inline int ida_alloc_range(struct ida *ida, unsigned int min, unsigned int max, int gfp) {
+    unsigned int s;
+    (void)gfp;
+    if (fail_ida_alloc) return -28;
+    for (s = min; s <= max && s < 65536U; s++) {
+        uint64_t mask = 1ULL << (s & 63U);
+        if ((ida->bits[s >> 6] & mask) == 0ULL) {
+            ida->bits[s >> 6] |= mask;
+            live_ida_slots++;
+            return (int)s;
+        }
+    }
+    return -28;
+}
+static inline void ida_free(struct ida *ida, unsigned int id) {
+    if (id < 65536U) {
+        uint64_t mask = 1ULL << (id & 63U);
+        if (ida->bits[id >> 6] & mask) {
+            ida->bits[id >> 6] &= ~mask;
+            live_ida_slots--;
+        }
+    }
+}
+
+static inline void *kzalloc(size_t sz, int g) { (void)g; return calloc(1, sz); }
+static inline void kfree(void *p) { free(p); }
+static inline void kvfree(void *p) { free(p); }
+static inline void iounmap(void *p) { (void)p; }
+static inline void vunmap(void *p) { (void)p; }
+static inline void put_page(struct page *p) { (void)p; }
+
+struct nv_rs_kms_gpu_caps { u32 window_channel_class; };
+struct nv_rs_modeset_vram_alloc {
+    u64 vram_offset; u64 bar1_phys; u64 size; u64 token;
+    u8 pte_kind; u8 bar1_mappable; u8 pad[6];
+};
+struct nv_rs_kms_bar1_revoker {
+    struct list_head link;
+    void (*revoke)(struct nv_rs_kms_bar1_revoker *rev);
+};
+struct nv_rs_kms_memory {
+    u64 handle_id; u64 size; u32 page_count;
+    u8 block_linear; u8 compressible; u8 is_vidmem; u8 no_scanout;
+    u64 vram_offset; u64 vram_token; u64 bar1_phys; u64 bar1_cookie;
+    bool bar1_revoked; bool bar1_zap_done;
+    struct mutex bar1_lock; struct mutex bar1_revoke_lock;
+    struct list_head bar1_revokers;
+    u32 rm_mem_handle; u32 rm_ctxdma_handle;
+    struct page **pages; void *kmap_addr; u64 sysmem_pin_token; u32 refcount;
+};
+struct nv_rs_kms_mem_entry {
+    struct list_head link;
+    struct nv_rs_kms_memory mem;
+    u64 export_token;
+    u32 fb_slot;
+    u8 scanout_vram_valid;
+    u32 unconfirmed_ctxdma_handle;
+    bool exported;
+};
+struct nv_rs_kms_device {
+    u32 gpu_id; u32 h_client;
+    bool rm_disp_ready; bool hw_channels_ready;
+    bool win_ready[NV_RS_KMS_MAX_HEADS];
+    struct nv_rs_kms_gpu_caps caps;
+    struct list_head mem_list;
+    u64 bar1_revoke_epoch;
+    struct ida fb_slot_ida;
+    struct mutex scanout_bind_lock;
+};
+
+static int live_mem_handles = 0;
+static int live_ctx_handles = 0;
+static int alloc_ctx_calls = 0;
+static int bind_calls = 0;
+static int fail_import_ctrl = 0;
+static int query_rm_mem_rc = 0;
+static int fail_sysmem_rc = -EINVAL;
+static int fail_alloc_ctx = 0;
+static int fail_bind_at = 0;
+static u64 query_vram_size = 65536ULL;
+
+static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32 size) {
+    (void)h_client; (void)h_object; (void)params; (void)size;
+    if (cmd == 0x00003d06U) {
+        if (fail_import_ctrl) return 1;
+        live_mem_handles++;
+        return 0;
+    }
+    return 1;
+}
+static int nv_rs_modeset_query_rm_mem(u32 h_client, u32 h_memory,
+                                      struct nv_rs_modeset_vram_alloc *out) {
+    (void)h_client; (void)h_memory;
+    if (query_rm_mem_rc != 0) return query_rm_mem_rc;
+    out->vram_offset = 0x100000ULL;
+    out->bar1_phys = 0xf0000000ULL;
+    out->size = query_vram_size;
+    out->pte_kind = 6;
+    return 0;
+}
+static int nv_rs_modeset_bar1_map(u32 gpu_id, u64 off, u64 size, u64 *out_phys, u64 *out_cookie) {
+    (void)gpu_id; (void)off; (void)size; (void)out_phys; (void)out_cookie;
+    return -1;
+}
+static void nv_rs_modeset_bar1_unmap(u32 gpu_id, u64 cookie) { (void)gpu_id; (void)cookie; }
+static int nv_rs_modeset_acquire_rm_sysmem_pages(u32 h_client, u32 h_mem,
+                                                 struct page ***out_pages, u32 *out_cnt,
+                                                 u64 *out_size, u64 *out_token) {
+    (void)h_client; (void)h_mem; (void)out_pages; (void)out_cnt; (void)out_size; (void)out_token;
+    return fail_sysmem_rc;
+}
+static void nv_rs_rmapi_os_release_kms_pages(u64 token) { (void)token; }
+static u32 nv_rs_modeset_gsp_alloc_ctxdma(u32 gpu_id, u32 h_client, u32 h_device,
+                                          u32 h_subdevice, u32 h_ctxdma, u32 h_memory,
+                                          u32 flags, u64 offset, u64 limit) {
+    (void)gpu_id; (void)h_client; (void)h_device; (void)h_subdevice;
+    (void)h_ctxdma; (void)h_memory; (void)flags; (void)offset; (void)limit;
+    alloc_ctx_calls++;
+    if (fail_alloc_ctx) return 1;
+    live_ctx_handles++;
+    return 0;
+}
+static u32 nv_rs_modeset_gsp_bind_ctxdma(u32 gpu_id, u32 h_client, u32 h_channel, u32 h_ctxdma) {
+    (void)gpu_id; (void)h_client; (void)h_channel; (void)h_ctxdma;
+    bind_calls++;
+    if (fail_bind_at > 0 && bind_calls == fail_bind_at) return 1;
+    return 0;
+}
+static u32 rm_free_status_rc = 0U;
+static u32 kms_rm_free_status(u32 h_root, u32 h_parent, u32 h_old) {
+    (void)h_root; (void)h_parent;
+    if (rm_free_status_rc == 0U || rm_free_status_rc == 0x57U) {
+        if ((h_old & 0xffff0000U) == NV_KMS_H_FB_CTX_BASE) live_ctx_handles--;
+        else if ((h_old & 0xffff0000U) == NV_KMS_H_FB_MEM_BASE) live_mem_handles--;
+    }
+    return rm_free_status_rc;
+}
+static void nv_rs_modeset_vram_free(u32 gpu_id, u64 token) { (void)gpu_id; (void)token; }
+""" + "\n" + funcs + r"""
+int run_tests(void) {
+    struct nv_rs_kms_device dev;
+    struct nv_rs_kms_memory *mems[320];
+    struct nv_rs_kms_mem_entry *e;
+    u32 first_slots[320];
+    int i, rc;
+
+    memset(&dev, 0, sizeof(dev));
+    live_ida_slots = 0;
+    ida_init(&dev.fb_slot_ida);
+    mutex_init(&dev.scanout_bind_lock);
+    dev.gpu_id = 0xb00;
+    dev.h_client = 0xc1d00001U;
+    dev.rm_disp_ready = true;
+    dev.hw_channels_ready = true;
+    dev.win_ready[0] = true;
+    dev.win_ready[1] = true;
+    dev.caps.window_channel_class = 0xc67eU;
+    INIT_LIST_HEAD(&dev.mem_list);
+
+    /* (a) Import 320 VRAM buffers -> 0 ContextDMA allocations, 0 channel binds */
+    for (i = 0; i < 320; i++) {
+        mems[i] = kms_import_memory_fd(&dev, (u32)(100 + i), 65536ULL, 1);
+        if (!mems[i]) return 1;
+        e = container_of(mems[i], struct nv_rs_kms_mem_entry, mem);
+        if (mems[i]->rm_ctxdma_handle != 0U || mems[i]->is_vidmem != 1 ||
+            e->scanout_vram_valid != 1 || e->fb_slot == 0 || e->fb_slot > 0xffffU)
+            return 2;
+        first_slots[i] = e->fb_slot;
+    }
+    if (alloc_ctx_calls != 0 || bind_calls != 0 ||
+        live_ctx_handles != 0 || live_mem_handles != 320 || live_ida_slots != 320)
+        return 3;
+
+    /* (b) kms_prepare_scanout: lazy bind on 1st call, idempotent on 2nd */
+    dev.scanout_bind_lock.lock_count = 0;
+    rc = kms_prepare_scanout(&dev, mems[0]);
+    if (rc != 0 || alloc_ctx_calls != 1 || bind_calls != 3 ||
+        live_ctx_handles != 1 || mems[0]->rm_ctxdma_handle != (NV_KMS_H_FB_CTX_BASE + first_slots[0]) ||
+        dev.scanout_bind_lock.lock_count != 1)
+        return 4;
+    rc = kms_prepare_scanout(&dev, mems[0]);
+    if (rc != 0 || alloc_ctx_calls != 1 || bind_calls != 3 ||
+        live_ctx_handles != 1 || dev.scanout_bind_lock.lock_count != 1)
+        return 5;
+
+    /* NULL dev/mem -> -EINVAL */
+    if (kms_prepare_scanout(NULL, mems[1]) != -EINVAL) return 6;
+    if (kms_prepare_scanout(&dev, NULL) != -EINVAL) return 7;
+
+    /* alloc_ctxdma failure -> -ENOMEM, zero leaked ctx handles */
+    fail_alloc_ctx = 1;
+    rc = kms_prepare_scanout(&dev, mems[1]);
+    fail_alloc_ctx = 0;
+    if (rc != -ENOMEM || mems[1]->rm_ctxdma_handle != 0U || live_ctx_handles != 1)
+        return 8;
+
+    /* bind failure -> cleans up h_ctx and returns -ENOMEM */
+    bind_calls = 0;
+    fail_bind_at = 2;
+    rc = kms_prepare_scanout(&dev, mems[1]);
+    fail_bind_at = 0;
+    if (rc != -ENOMEM || mems[1]->rm_ctxdma_handle != 0U || live_ctx_handles != 1)
+        return 9;
+
+    /* >= 0xc97e no-ops with 0 */
+    dev.caps.window_channel_class = 0xc97eU;
+    rc = kms_prepare_scanout(&dev, mems[2]);
+    if (rc != 0 || mems[2]->rm_ctxdma_handle != 0U || live_ctx_handles != 1)
+        return 10;
+    dev.caps.window_channel_class = 0xc67eU;
+
+    /* !scanout_vram_valid VRAM rejected with -EINVAL */
+    query_rm_mem_rc = -1;
+    {
+        struct nv_rs_kms_memory *bad_vram = kms_import_memory_fd(&dev, 999, 65536ULL, 1);
+        query_rm_mem_rc = 0;
+        if (!bad_vram) return 11;
+        e = container_of(bad_vram, struct nv_rs_kms_mem_entry, mem);
+        if (e->scanout_vram_valid != 0 || bad_vram->is_vidmem != 1) return 12;
+        if (kms_prepare_scanout(&dev, bad_vram) != -EINVAL) return 13;
+        kms_free_memory(&dev, bad_vram);
+    }
+
+    /* !is_vidmem no-ops with 0 */
+    query_rm_mem_rc = -1;
+    {
+        struct nv_rs_kms_memory *sysm = kms_import_memory_fd(&dev, 998, 65536ULL, 0);
+        query_rm_mem_rc = 0;
+        if (!sysm) return 14;
+        if (kms_prepare_scanout(&dev, sysm) != 0 || sysm->rm_ctxdma_handle != 0U) return 15;
+        kms_free_memory(&dev, sysm);
+    }
+
+    /* sysmem acquire -ENOMEM leaks zero IDA slots or RM handles */
+    query_rm_mem_rc = -ENODEV;
+    fail_sysmem_rc = -ENOMEM;
+    if (kms_import_memory_fd(&dev, 997, 65536ULL, 0) != NULL) return 27;
+    query_rm_mem_rc = 0;
+    fail_sysmem_rc = -EINVAL;
+    if (live_ida_slots != 320 || live_mem_handles != 320) return 28;
+
+    /* (c) Free all 320 buffers -> IDA slots & RM handles return to 0, then recycle cleanly */
+    for (i = 0; i < 320; i++) {
+        kms_free_memory(&dev, mems[i]);
+    }
+    if (live_mem_handles != 0 || live_ctx_handles != 0 || live_ida_slots != 0)
+        return 16;
+
+    /* Re-import 320 buffers: slots 1..320 are recycled cleanly */
+    for (i = 0; i < 320; i++) {
+        mems[i] = kms_import_memory_fd(&dev, (u32)(500 + i), 65536ULL, 1);
+        if (!mems[i]) return 17;
+        e = container_of(mems[i], struct nv_rs_kms_mem_entry, mem);
+        if (e->fb_slot != first_slots[i]) return 18;
+    }
+    if (live_ida_slots != 320 || live_mem_handles != 320)
+        return 19;
+
+    /* Error cleanup on import_ctrl failure / oversized extent / IDA exhaustion leaks zero slots/handles */
+    fail_import_ctrl = 1;
+    if (kms_import_memory_fd(&dev, 777, 65536ULL, 1) != NULL) return 20;
+    fail_import_ctrl = 0;
+    if (live_ida_slots != 320 || live_mem_handles != 320) return 21;
+
+    if (kms_import_memory_fd(&dev, 778, query_vram_size + 4096ULL, 1) != NULL) return 22;
+    if (live_ida_slots != 320 || live_mem_handles != 320) return 23;
+
+    fail_ida_alloc = 1;
+    if (kms_import_memory_fd(&dev, 779, 65536ULL, 1) != NULL) return 24;
+    fail_ida_alloc = 0;
+    if (live_ida_slots != 320 || live_mem_handles != 320) return 25;
+
+    for (i = 0; i < 320; i++) {
+        kms_free_memory(&dev, mems[i]);
+    }
+    if (live_mem_handles != 0 || live_ctx_handles != 0 || live_ida_slots != 0)
+        return 26;
+
+    /* (d) Failed RM free (0xffff) MUST keep the IDA slot reserved so the next import
+     * never reuses a potentially live RM handle, while 0x57 (NOT_FOUND) releases it. */
+    {
+        struct nv_rs_kms_memory *m1 = kms_import_memory_fd(&dev, 801, 65536ULL, 1);
+        struct nv_rs_kms_memory *m2, *m3;
+        u32 slot1, slot2, slot3;
+        if (!m1) return 29;
+        slot1 = container_of(m1, struct nv_rs_kms_mem_entry, mem)->fb_slot;
+        rm_free_status_rc = 0xffffU;
+        kms_free_memory(&dev, m1);
+        rm_free_status_rc = 0U;
+        if (live_ida_slots != 1) return 30;
+        m2 = kms_import_memory_fd(&dev, 802, 65536ULL, 1);
+        if (!m2) return 31;
+        slot2 = container_of(m2, struct nv_rs_kms_mem_entry, mem)->fb_slot;
+        if (slot2 == slot1 || live_ida_slots != 2) return 32;
+        rm_free_status_rc = 0x57U;
+        kms_free_memory(&dev, m2);
+        rm_free_status_rc = 0U;
+        if (live_ida_slots != 1) return 33;
+        m3 = kms_import_memory_fd(&dev, 803, 65536ULL, 1);
+        if (!m3) return 34;
+        slot3 = container_of(m3, struct nv_rs_kms_mem_entry, mem)->fb_slot;
+        if (slot3 != slot2) return 35;
+        kms_free_memory(&dev, m3);
+    }
+
+    /* (e) Unconfirmed ctxdma cleanup after bind failure:
+     * 1) While ctx cleanup remains unconfirmed, retry fails and teardown keeps slot pinned.
+     * 2) Once ctx cleanup is confirmed on retry, retry succeeds and final free releases slot.
+     * 3) Without retry, teardown confirms ctx cleanup and releases slot when RM recovers. */
+    {
+        int baseline_slots = live_ida_slots;
+        struct nv_rs_kms_memory *m4 = kms_import_memory_fd(&dev, 804, 65536ULL, 1);
+        struct nv_rs_kms_memory *m5 = kms_import_memory_fd(&dev, 805, 65536ULL, 1);
+        struct nv_rs_kms_memory *m6 = kms_import_memory_fd(&dev, 806, 65536ULL, 1);
+        struct nv_rs_kms_mem_entry *e4, *e5, *e6;
+        if (!m4 || !m5 || !m6) return 36;
+        e4 = container_of(m4, struct nv_rs_kms_mem_entry, mem);
+        e5 = container_of(m5, struct nv_rs_kms_mem_entry, mem);
+        e6 = container_of(m6, struct nv_rs_kms_mem_entry, mem);
+
+        /* Sub-case 1: bind fails + free unconfirmed -> teardown still unconfirmed -> slot stays pinned */
+        bind_calls = 0; fail_bind_at = 2; rm_free_status_rc = 0xffffU;
+        if (kms_prepare_scanout(&dev, m4) != -ENOMEM) return 37;
+        fail_bind_at = 0;
+        if (e4->unconfirmed_ctxdma_handle != (NV_KMS_H_FB_CTX_BASE + e4->fb_slot)) return 38;
+        if (kms_prepare_scanout(&dev, m4) != -ENOMEM) return 39;
+        kms_free_memory(&dev, m4);
+        rm_free_status_rc = 0U;
+        if (live_ida_slots != baseline_slots + 3) return 40; /* m4 pinned + m5 + m6 */
+
+        /* Sub-case 2: bind fails + free unconfirmed -> RM recovers -> retry succeeds -> final free releases slot */
+        bind_calls = 0; fail_bind_at = 2; rm_free_status_rc = 0xffffU;
+        if (kms_prepare_scanout(&dev, m5) != -ENOMEM) return 41;
+        fail_bind_at = 0; rm_free_status_rc = 0x57U;
+        if (kms_prepare_scanout(&dev, m5) != 0) return 42;
+        if (e5->unconfirmed_ctxdma_handle != 0U ||
+            m5->rm_ctxdma_handle != (NV_KMS_H_FB_CTX_BASE + e5->fb_slot))
+            return 43;
+        rm_free_status_rc = 0U;
+        kms_free_memory(&dev, m5);
+        if (live_ida_slots != baseline_slots + 2) return 44; /* m4 pinned + m6 only */
+
+        /* Sub-case 3: bind fails + free unconfirmed -> no retry -> RM recovers before teardown -> slot released */
+        bind_calls = 0; fail_bind_at = 2; rm_free_status_rc = 0xffffU;
+        if (kms_prepare_scanout(&dev, m6) != -ENOMEM) return 45;
+        if (e6->unconfirmed_ctxdma_handle != (NV_KMS_H_FB_CTX_BASE + e6->fb_slot)) return 46;
+        fail_bind_at = 0; rm_free_status_rc = 0U;
+        kms_free_memory(&dev, m6);
+        if (live_ida_slots != baseline_slots + 1) return 47; /* only m4 pinned */
+    }
+
+    ida_destroy(&dev.fb_slot_ida);
+    mutex_destroy(&dev.scanout_bind_lock);
+    return 0;
+}
+"""
+        compilers = [c for c in ("gcc", "clang") if shutil.which(c)]
+        self.assertTrue(compilers, "expected gcc or clang")
+        for idx, compiler in enumerate(compilers):
+            with tempfile.TemporaryDirectory() as tmp:
+                lib_path = Path(tmp) / f"lazy_ctxdma_{idx}.so"
+                subprocess.run(
+                    [compiler, "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", str(lib_path)],
+                    input=harness,
+                    text=True,
+                    check=True,
+                )
+                lib = ctypes.CDLL(str(lib_path))
+                lib.run_tests.restype = ctypes.c_int
+                self.assertEqual(lib.run_tests(), 0, f"failed with {compiler}")
 
 
 if __name__ == "__main__":

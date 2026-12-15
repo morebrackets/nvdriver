@@ -6666,6 +6666,36 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
         };
         let top = slice::from_raw_parts_mut(top_ptr, top_len);
         const MODESET_OWNER: u64 = nv_rs_core::rmapi::server::KERNEL_MODESET_OWNER;
+        // When modeset duplicates an object out of a non-modeset (userspace) RM client
+        // on behalf of an ioctl requester (e.g. DRM SEMSURF_FENCE_CTX_CREATE), enforce
+        // the requesting process's RM share policy before elevating to MODESET_OWNER so
+        // an unprivileged caller cannot import another process's live synchronization or
+        // memory object by numeric handle.
+        #[cfg(not(nv_rs_edu_guest))]
+        if escape == 0x34 && top.len() >= 0x1c {
+            let h_client_src = nv_rs_core::le::u32(top, 0x0c);
+            let h_object_src = nv_rs_core::le::u32(top, 0x10);
+            if (&*node).server.client_owner(h_client_src) != Some(MODESET_OWNER) {
+                let user_caller = Caller {
+                    owner: u64::MAX,
+                    pid: nv_rs_current_tgid(),
+                    admin: nv_rs_os_capable_admin(),
+                    gpu_access: 0,
+                    pinned: false,
+                };
+                if !(&*node)
+                    .server
+                    .may_dup_from(&user_caller, h_client_src, h_object_src)
+                {
+                    nv_rs_core::le::set::u32(
+                        top,
+                        0x18,
+                        nv_rs_core::rmapi::status::INSUFFICIENT_PERMISSIONS,
+                    );
+                    return;
+                }
+            }
+        }
         let call = Call {
             caller: Caller {
                 owner: MODESET_OWNER,

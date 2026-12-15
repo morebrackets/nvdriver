@@ -55,7 +55,7 @@ typedef void (*nv_rs_kms_semsurf_cb_t)(void *ctx);
 #define NV_SEMSURF_CMD_REGISTER_WAITER   0x00da0003U
 #define NV_SEMSURF_CMD_SET_VALUE         0x00da0004U
 #define NV_SEMSURF_CMD_UNREGISTER_WAITER 0x00da0005U
-#define NV_RM_STATUS_BUSY_RETRY          0x00000079U
+#define NV_ERR_BUSY_RETRY                0x00000003U
 #define NV_RM_STATUS_ALREADY_SIGNALLED   0x0000007bU
 
 struct list_head { struct list_head *next, *prev; };
@@ -210,7 +210,7 @@ int main(void)
     assert(kms_semsurf_signal(ss, 2, 100) == 0);
     assert(last_ctrl_cmd == NV_SEMSURF_CMD_SET_VALUE && last_ctrl_size == 16U);
     assert(last_ctrl_words[0] == 2ULL && last_ctrl_words[1] == 100ULL);
-    next_ctrl_rc = NV_RM_STATUS_BUSY_RETRY;
+    next_ctrl_rc = NV_ERR_BUSY_RETRY;
     assert(kms_semsurf_signal(ss, 2, 101) == -EAGAIN);
 
     /* 6. Destroy frees rm_semsurf_handle FIRST before memory handles and leaks 0 allocations. */

@@ -738,7 +738,6 @@ struct nv_rs_kms_mem_entry {
 #define NV_SEMSURF_CMD_REGISTER_WAITER   0x00da0003U
 #define NV_SEMSURF_CMD_SET_VALUE         0x00da0004U
 #define NV_SEMSURF_CMD_UNREGISTER_WAITER 0x00da0005U
-#define NV_RM_STATUS_BUSY_RETRY          0x00000079U
 #define NV_RM_STATUS_ALREADY_SIGNALLED   0x0000007bU
 
 /* Exact NVOS10_EVENT_KERNEL_CALLBACK_EX layout read by nvidia_rs.ko's
@@ -6162,24 +6161,35 @@ static struct nv_rs_kms_semsurf *kms_semsurf_import(struct nv_rs_kms_device *dev
 	ss = kms_semsurf_create(dev, size);
 	if (!ss)
 		return NULL;
-	if (dev && dev->h_client && rm_client != 0 && rm_object != 0) {
-		u32 h_dup = 0x000b0000U +
-			    ((u32)atomic64_inc_return(&nv_rs_kms_handle_gen) & 0xffffU);
-		/* Exact `nvKmsKapiImportSemaphoreSurface` sequence:
-		 * 1. DupObject (0x37) the user's 0x00da NV_SEMAPHORE_SURFACE under h_subdevice.
-		 * 2. NV_SEMSURF_CTRL_CMD_REF_MEMORY (0x00da0001, 8 bytes) to get backing mem handles. */
-		if (kms_rm_dup(dev->h_client, NV_KMS_H_SUBDEVICE, h_dup,
-			       rm_client, rm_object, 0) == 0) {
-			u32 ref_mem[2] = { 0, 0 };
+	if (rm_client != 0 || rm_object != 0) {
+		u32 h_dup;
+		u32 ref_mem[2] = { 0, 0 };
 
-			ss->rm_client = dev->h_client;
-			ss->rm_semsurf_handle = h_dup;
-			if (kms_rm_control(dev->h_client, h_dup, 0x00da0001U,
-					   ref_mem, sizeof(ref_mem)) == 0) {
-				ss->rm_sem_mem_handle = ref_mem[0];
-				ss->rm_max_mem_handle = ref_mem[1];
-			}
+		if (!dev || !dev->h_client || rm_client == 0 || rm_object == 0) {
+			kms_semsurf_destroy(dev, ss);
+			return NULL;
 		}
+		h_dup = 0x000b0000U +
+			((u32)atomic64_inc_return(&nv_rs_kms_handle_gen) & 0xffffU);
+		/* Exact `nvKmsKapiImportSemaphoreSurface` sequence:
+		 * 1. DupObject (0x37) the user's 0x00da NV_SEMAPHORE_SURFACE under h_subdevice
+		 *    (RM enforces requester share policy on non-modeset source clients).
+		 * 2. NV_SEMSURF_CTRL_CMD_REF_MEMORY (0x00da0001, 8 bytes) to verify class 0x00da
+		 *    and acquire backing memory handles. */
+		if (kms_rm_dup(dev->h_client, NV_KMS_H_SUBDEVICE, h_dup,
+			       rm_client, rm_object, 0) != 0) {
+			kms_semsurf_destroy(dev, ss);
+			return NULL;
+		}
+		ss->rm_client = dev->h_client;
+		ss->rm_semsurf_handle = h_dup;
+		if (kms_rm_control(dev->h_client, h_dup, NV_SEMSURF_CMD_REF_MEMORY,
+				   ref_mem, sizeof(ref_mem)) != 0) {
+			kms_semsurf_destroy(dev, ss);
+			return NULL;
+		}
+		ss->rm_sem_mem_handle = ref_mem[0];
+		ss->rm_max_mem_handle = ref_mem[1];
 	}
 	return ss;
 }
@@ -6283,7 +6293,7 @@ static int kms_semsurf_signal(struct nv_rs_kms_semsurf *ss, u64 index, u64 value
 		u32 st = kms_rm_control(ss->rm_client, ss->rm_semsurf_handle,
 					NV_SEMSURF_CMD_SET_VALUE,
 					params, sizeof(params));
-		if (st == NV_RM_STATUS_BUSY_RETRY)
+		if (st == NV_ERR_BUSY_RETRY)
 			return -EAGAIN;
 		if (st != 0U)
 			return -EIO;
@@ -6391,7 +6401,7 @@ static int kms_semsurf_register_waiter(struct nv_rs_kms_semsurf *ss,
 
 		if (st == NV_RM_STATUS_ALREADY_SIGNALLED)
 			return 1;
-		if (st == NV_RM_STATUS_BUSY_RETRY)
+		if (st == NV_ERR_BUSY_RETRY)
 			return -EAGAIN;
 		return -EIO;
 	}

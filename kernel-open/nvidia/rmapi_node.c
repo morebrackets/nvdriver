@@ -10234,6 +10234,7 @@ static void nv_rs_rmapi_events_retry_fn(struct work_struct *work)
 {
     extern u32 nv_rs_gpu_events_retry(void *node, struct nv_rs_pending_modeset *out, u32 cap);
     extern void nv_rs_gpu_events_dispatch_modeset(const struct nv_rs_pending_modeset *items, u32 count);
+    extern void nv_rs_gpu_dispatch_pending_kcbs(void);
     static struct nv_rs_pending_modeset pending[NV_RS_RMAPI_MAX_GPUS];
     u32 count = 0;
 
@@ -10246,6 +10247,7 @@ static void nv_rs_rmapi_events_retry_fn(struct work_struct *work)
     mutex_unlock(&nv_rs_rmapi_lock);
     if (count > 0)
         nv_rs_gpu_events_dispatch_modeset(pending, count);
+    nv_rs_gpu_dispatch_pending_kcbs();
     if (count >= ARRAY_SIZE(pending))
         schedule_delayed_work(&nv_rs_rmapi_events_retry, msecs_to_jiffies(1));
 }

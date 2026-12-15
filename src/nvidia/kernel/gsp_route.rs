@@ -5923,6 +5923,7 @@ fn rm_free_object(
     // Cancel any queued or in-flight `0x78`/`0x7e` callbacks for this object before
     // returning to the caller.
     purge_deferred_kcbs(root, object);
+    crate::ga10x_events::SEMSURF_KCB.cancel(root, object);
     ga10x::each_active(|g| {
         g.ev.cancel_kernel_cb(root, object);
     });
@@ -7292,6 +7293,7 @@ pub(crate) fn subdevice_of_for_gpu(client: u32, gpu: u32) -> Option<u32> {
 #[inline(never)]
 pub(crate) fn cancel_kernel_event(gpu: u32, client: u32, handle: u32) {
     purge_deferred_kcbs(client, handle);
+    crate::ga10x_events::SEMSURF_KCB.cancel(client, handle);
     if let Some(g) = ga10x::get(gpu) {
         g.ev.cancel_kernel_cb(client, handle);
     } else {
@@ -7343,6 +7345,9 @@ fn free_client(
     // session on another GPU, an unscoped purge would wipe that session's records and still leave
     // its firmware root bound.
     purge_deferred_kcbs_scoped(client, 0, Some(authorized));
+    if !authorized.is_empty() {
+        crate::ga10x_events::SEMSURF_KCB.cancel(client, 0);
+    }
     for &gpu in authorized {
         if let Some(g) = ga10x::get(gpu) {
             g.ev.cancel_kernel_cb(client, 0);
@@ -7727,12 +7732,7 @@ fn poll_semsurf_waiters_and_queue(
         mm_pending = pend;
         let mut pass_fired = false;
         loop {
-            let mut min_free = 8usize;
-            ga10x::each_active(|g| {
-                if gpu_filter.is_none_or(|id| id == g.gpu_id) {
-                    min_free = min_free.min(g.ev.kcb_free_slots());
-                }
-            });
+            let min_free = crate::ga10x_events::SEMSURF_KCB.free_slots();
             if min_free == 0 {
                 break;
             }
@@ -7750,8 +7750,8 @@ fn poll_semsurf_waiters_and_queue(
             pass_fired = true;
             for f in &batch[..n] {
                 if f.callback_fn != 0 {
-                    if let Some(g) = ga10x::get(f.gpu) {
-                        let _ = g.ev.queue_kernel_cb(crate::ga10x_events::PendingKernelCb {
+                    let _ = crate::ga10x_events::SEMSURF_KCB.queue(
+                        crate::ga10x_events::PendingKernelCb {
                             client: f.client,
                             class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX,
                             h_event: f.handle,
@@ -7761,8 +7761,8 @@ fn poll_semsurf_waiters_and_queue(
                             callback_arg: f.callback_arg,
                             ev_data: [0, 0],
                             ev_data_words: 0,
-                        });
-                    }
+                        },
+                    );
                 } else if f.os_file != 0 {
                     unsafe { nv_rs_rmapi_file_post(f.os_file) };
                 }
@@ -7882,6 +7882,9 @@ pub extern "C" fn nv_rs_gpu_dispatch_pending_kcbs() {
             g.ev.dispatch_kernel_cbs();
         }
     });
+    if crate::ga10x_events::SEMSURF_KCB.has_pending() {
+        crate::ga10x_events::SEMSURF_KCB.dispatch();
+    }
 }
 
 /// Dispatches snapshotted modeset VBLANK/hotplug work outside `nv_rs_rmapi_lock`.

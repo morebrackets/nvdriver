@@ -14,7 +14,8 @@ OUT=$(mktemp -d "$ROOT/target/acpi-psr-guest.XXXXXXXX")
 trap 'rm -rf -- "$OUT"' 0
 mkdir -p "$OUT/module" "$OUT/root/bin" "$OUT/root/dev" "$OUT/root/proc"
 cp "$FIXTURE/probe.c" "$ROOT/kernel-open/nvidia/acpi_power_adapter.c" \
-   "$ROOT/kernel-open/nvidia/acpi_power_adapter.h" "$ROOT/kernel-open/nvidia/pci_adapter.h" "$OUT/module/"
+   "$ROOT/kernel-open/nvidia/acpi_power_adapter.h" "$ROOT/kernel-open/nvidia/pci_adapter.h" \
+   "$ROOT/kernel-open/nvidia/nv_rs_wq.h" "$OUT/module/"
 cat > "$OUT/module/Makefile" <<'EOF'
 obj-m := nvrs_psr_test.o
 nvrs_psr_test-y := probe.o acpi_power_adapter.o

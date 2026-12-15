@@ -6000,6 +6000,11 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 				NVDISP_WIN_UPDATE, 0x1U);
 		nvdisp_pb_kickoff(win_ctrl, dev->win_put[head]);
+		/* For immediate tearing flips, wait for the window channel to consume
+		 * the UPDATE method before returning so DRM does not signal async flip
+		 * completion before hardware has latched the new scanout surface. */
+		if (commit->tearing && !nvdisp_pb_wait_idle(win_ctrl, dev->win_put[head]))
+			return -ETIMEDOUT;
 	}
 
 	/* 3. Update CursorImm PIO hotspot position if a hardware cursor is attached. */

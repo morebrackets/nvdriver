@@ -3370,6 +3370,8 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 	struct nv_rs_kms_head_commit commit;
 	unsigned long flags;
 
+	int commit_rc = 0;
+
 	if (nv_dev->kms_dev && crtc_state && crtc_state->active) {
 		struct drm_plane_state *ps = crtc->primary ? crtc->primary->state : NULL;
 		struct drm_plane_state *cs = crtc->cursor ? crtc->cursor->state : NULL;
@@ -3434,23 +3436,23 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				commit.cursor_mem = cur_fb->nv_gem->kms_mem;
 		}
 		{
-			int rc = 0, tries;
+			int tries;
 
 			for (tries = 0; tries < 3; tries++) {
-				rc = nv_kms.commit_head(nv_dev->kms_dev, &commit);
-				if (rc != -EBUSY)
+				commit_rc = nv_kms.commit_head(nv_dev->kms_dev, &commit);
+				if (commit_rc != -EBUSY)
 					break;
 				usleep_range(1000, 2000);
 			}
-			if (rc != 0)
+			if (commit_rc != 0)
 				pr_warn_ratelimited("nvidia_rs_drm: head %u flip commit failed (%d)\n",
-						    commit.head, rc);
+						    commit.head, commit_rc);
 		}
 	}
 
 	if (crtc_state && crtc_state->event) {
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
-		if (crtc_state->async_flip)
+		if (crtc_state->async_flip && commit_rc == 0)
 			drm_crtc_send_vblank_event(crtc, crtc_state->event);
 		else if (drm_crtc_vblank_get(crtc) == 0)
 			drm_crtc_arm_vblank_event(crtc, crtc_state->event);
@@ -3647,8 +3649,25 @@ static int nv_rs_drm_connector_type(u32 kms_type)
 	}
 }
 
+/* Wait on flip_done rather than vblanks so async tearing flips retire old
+ * framebuffers as soon as the immediate flip event fires, while synchronous
+ * flips still wait for their armed vblank event. */
+static void nv_rs_atomic_commit_tail(struct drm_atomic_state *old_state)
+{
+	struct drm_device *dev = old_state->dev;
+
+	drm_atomic_helper_commit_modeset_disables(dev, old_state);
+	drm_atomic_helper_commit_planes(dev, old_state,
+					DRM_PLANE_COMMIT_ACTIVE_ONLY);
+	drm_atomic_helper_commit_modeset_enables(dev, old_state);
+	drm_atomic_helper_fake_vblank(old_state);
+	drm_atomic_helper_commit_hw_done(old_state);
+	drm_atomic_helper_wait_for_flip_done(dev, old_state);
+	drm_atomic_helper_cleanup_planes(dev, old_state);
+}
+
 static const struct drm_mode_config_helper_funcs nv_rs_mode_config_helper_funcs = {
-	.atomic_commit_tail = drm_atomic_helper_commit_tail_rpm,
+	.atomic_commit_tail = nv_rs_atomic_commit_tail,
 };
 
 static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)

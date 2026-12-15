@@ -3583,7 +3583,12 @@ typedef int32_t s32;
 #define NVDISP_WIN_SET_CROPPED_SIZE_IN 0x0120U
 #define NVDISP_WIN_SET_SIZE_OUT 0x0124U
 #define NVDISP_WIN_SET_CONTROL 0x0128U
+#define NVDISP_WIN_PRESENT_CTRL_NON_TEARING 0x00000001U
+#define NVDISP_WIN_PRESENT_CTRL_IMMEDIATE   (1U << 4)
 #define NVDISP_WIN_UPDATE 0x0200U
+#ifndef ETIMEDOUT
+#define ETIMEDOUT 110
+#endif
 #define pr_warn(...) ((void)0)
 #define pr_warn_ratelimited pr_warn
 static inline u64 div_u64(u64 n, u32 d) {{ return n / d; }}

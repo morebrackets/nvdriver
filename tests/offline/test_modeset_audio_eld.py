@@ -113,6 +113,7 @@ static int call_count;
 static u32 fail_cmd;
 static struct pci_dev fake_hda;
 static int pm_refcount;
+static int pm_get_rc;
 static int hda_puts;
 
 static struct pci_dev *kms_hda_sibling_get(struct nv_rs_kms_device *dev)
@@ -125,7 +126,14 @@ static int pm_runtime_get_sync(struct device *dev)
 {
     assert(dev == &fake_hda.dev);
     pm_refcount++;
-    return 0;
+    return pm_get_rc;
+}
+
+static void pm_runtime_put_noidle(struct device *dev)
+{
+    assert(dev == &fake_hda.dev);
+    assert(pm_refcount > 0);
+    pm_refcount--;
 }
 
 static void pm_runtime_put_autosuspend(struct device *dev)
@@ -357,6 +365,39 @@ int main(void)
     kms_audio_enable_head(&dev, 1, &dev.heads[1], &commit);
     assert(dev.heads[1].hw_audio_active);
     assert(dev.heads[1].hw_audio_cleanup_mask == 0U && dev.heads[1].hw_audio_cleanup_dpy_id == 0U);
+
+    /* 8. Failed pm_runtime_get_sync skips SET_ELD_AUDIO_CAPS, balances PM refcount,
+     *    releases HDA PCI ref, and preserves pending cleanup for retry. */
+    pm_get_rc = -19; /* -ENODEV */
+    call_count = 0;
+    pm_refcount = 0;
+    hda_puts = 0;
+    kms_audio_disable_head(&dev, &dev.heads[1], false);
+    assert(!dev.heads[1].hw_audio_active);
+    assert(pm_refcount == 0 && hda_puts == 1);
+    /* ELD skipped due to failed HDA resume -> ELD cleanup bit retained; HDMI mute still ran. */
+    assert(call_count == 1 && calls[0].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_AUDIO_MUTESTREAM);
+    assert(dev.heads[1].hw_audio_cleanup_mask == NV_KMS_AUDIO_CLEANUP_ELD);
+    assert(dev.heads[1].hw_audio_cleanup_dpy_id == 0x00000100U);
+
+    /* 9. Video handoff to another head WITHOUT eligible ELD still drains or adopts
+     *    leftover display-scoped audio cleanup from the old head. */
+    memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
+    commit.dpy_id = 0x00000100U;
+    commit.connector_type = NV_RS_KMS_CONN_HDMI;
+    commit.audio_eld_len = 0U;
+    /* While HDA resume still fails, adoption moves the pending obligation onto head 0. */
+    kms_audio_enable_head(&dev, 0, &dev.heads[0], &commit);
+    assert(dev.heads[1].hw_audio_cleanup_mask == 0U && dev.heads[1].hw_audio_cleanup_dpy_id == 0U);
+    assert(dev.heads[0].hw_audio_cleanup_mask == NV_KMS_AUDIO_CLEANUP_ELD);
+    assert(dev.heads[0].hw_audio_cleanup_dpy_id == 0x00000100U);
+    /* Once HDA resume succeeds, disabling head 0 sends final PD=0 and clears the mask. */
+    pm_get_rc = 0;
+    call_count = 0;
+    kms_audio_disable_head(&dev, &dev.heads[0], false);
+    assert(call_count == 1 && calls[0].cmd == NV0073_CMD_DFP_SET_ELD_AUDIO_CAPS &&
+           rd32(calls[0].payload + 0x70) == 0U);
+    assert(dev.heads[0].hw_audio_cleanup_mask == 0U && dev.heads[0].hw_audio_cleanup_dpy_id == 0U);
 
     return 0;
 }

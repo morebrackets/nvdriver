@@ -3992,8 +3992,15 @@ static u32 kms_set_eld_audio_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 	memcpy(params + 0x74, &device_entry, sizeof(device_entry));
 
 	hda_pdev = kms_hda_sibling_get(dev);
-	if (hda_pdev)
-		(void)pm_runtime_get_sync(&hda_pdev->dev);
+	if (hda_pdev) {
+		int pm_rc = pm_runtime_get_sync(&hda_pdev->dev);
+
+		if (pm_rc < 0) {
+			pm_runtime_put_noidle(&hda_pdev->dev);
+			pci_dev_put(hda_pdev);
+			return 0x00000059U; /* NV_ERR_OPERATING_SYSTEM */
+		}
+	}
 
 	st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
 			    NV0073_CMD_DFP_SET_ELD_AUDIO_CAPS,
@@ -4077,12 +4084,40 @@ static void kms_audio_enable_head(struct nv_rs_kms_device *dev, u32 head,
 	u32 st_stream = 0U, st_eld = 0U, progressed_mask = 0U;
 	u32 max_freq, i;
 
-	if (!dev || !hs || !commit || commit->dpy_id == 0U ||
-	    commit->audio_eld_len == 0U)
+	if (!dev || !hs || !commit || commit->dpy_id == 0U)
 		return;
-	if (commit->connector_type != NV_RS_KMS_CONN_HDMI &&
-	    commit->connector_type != NV_RS_KMS_CONN_DP)
+	if (commit->audio_eld_len == 0U ||
+	    (commit->connector_type != NV_RS_KMS_CONN_HDMI &&
+	     commit->connector_type != NV_RS_KMS_CONN_DP)) {
+		/* Incoming commit owns commit->dpy_id without audio: drain or adopt
+		 * any leftover display-scoped audio obligations from other heads so
+		 * later disables on this head do not leave them orphaned. */
+		for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
+			struct nv_rs_kms_head_state *other = &dev->heads[i];
+
+			if (other == hs)
+				continue;
+			if ((other->hw_audio_active &&
+			     other->hw_audio_dpy_id == commit->dpy_id) ||
+			    (other->hw_audio_cleanup_mask != 0U &&
+			     other->hw_audio_cleanup_dpy_id == commit->dpy_id)) {
+				kms_audio_disable_head(dev, other, false);
+				if (other->hw_audio_cleanup_mask != 0U &&
+				    other->hw_audio_cleanup_dpy_id == commit->dpy_id &&
+				    (hs->hw_audio_cleanup_mask == 0U ||
+				     hs->hw_audio_cleanup_dpy_id == commit->dpy_id)) {
+					hs->hw_audio_cleanup_dpy_id = other->hw_audio_cleanup_dpy_id;
+					hs->hw_audio_cleanup_conn_type =
+						other->hw_audio_cleanup_conn_type;
+					hs->hw_audio_cleanup_mask |= other->hw_audio_cleanup_mask;
+					other->hw_audio_cleanup_mask = 0U;
+					other->hw_audio_cleanup_dpy_id = 0U;
+					other->hw_audio_cleanup_conn_type = NV_RS_KMS_CONN_UNKNOWN;
+				}
+			}
+		}
 		return;
+	}
 
 	if ((hs->hw_audio_active && hs->hw_audio_dpy_id != commit->dpy_id) ||
 	    (hs->hw_audio_cleanup_mask != 0U &&
@@ -5419,6 +5454,8 @@ static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 
 	if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 64U))
 		return false;
+	/* Tear down head audio only after confirming Core ring space for detach. */
+	kms_audio_disable_head(dev, hs, false);
 	/* Detach the SOR as well: nouveau does it in
 	 * nv50_sor_atomic_disable() -> nv_encoder->update(..., NULL, ...)
 	 * -> SOR_SET_CONTROL = 0.  Leaving the SOR enabled keeps the output
@@ -5892,15 +5929,15 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 
 		if (!hs->hw_active && !hs->hw_detach_pending && prev_dpy == 0U &&
 		    hs->hw_pending_cleanup_dpy_mask != 0U) {
-			/* Failed first enable never started active scanout: retry pending DSC
-			 * cleanup directly without detaching Core or treating it as active. */
+			/* Failed first enable never started active scanout: retry pending audio
+			 * and DSC cleanup directly without detaching Core. */
+			kms_audio_disable_head(dev, hs, false);
 			if (!kms_dp_drain_head_pending_mask(dev, hs, 0U))
 				return -EBUSY;
 			return 0;
 		}
 
 		if (!hs->hw_disable_cleanup_pending) {
-			kms_audio_disable_head(dev, hs, false);
 			if (!kms_hw_detach_head_core(dev, head)) {
 				/* Detach is unconfirmed; force quiesce + full Core modeset if
 				 * re-enabled. Keep compressed link controls armed while Core may
@@ -5922,6 +5959,9 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			hs->hw_active = false;
 			hs->hw_detach_pending = false;
 			hs->hw_disable_cleanup_pending = true;
+		} else {
+			/* Retry unresolved audio cleanup independently of Core detach. */
+			kms_audio_disable_head(dev, hs, false);
 		}
 		/* Core detach is confirmed (now or on a prior attempt). Stock
 		 * ApplyProposedModeSetHwStateOneHeadShutDown does NOT push HEAD_SET_DSC_*

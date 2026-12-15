@@ -20,9 +20,24 @@ NV_RS_RELEASE_DEFAULT=580.178.04
 
 # A 580 stock module at its canonical path, in whatever compression form is installed (the canonical .ko path when
 # none is, so diagnostics name it). Checks Ubuntu's desktop (`nvidia-580-open`), server (`nvidia-580srv-open`),
-# and proprietary (`nvidia-580`, `nvidia-580srv`) 580 module trees in order, requiring a single tree to contain
-# BOTH nvidia-modeset and nvidia-drm so Stage 1 never mixes modules across mismatched package releases.
+# and proprietary (`nvidia-580`, `nvidia-580srv`) 580 module trees in order.
 nv_rs_stock_580_ko() { # nv_rs_stock_580_ko KVER MODULE
+    local dir base path
+    for dir in nvidia-580-open nvidia-580srv-open nvidia-580 nvidia-580srv; do
+        base="/lib/modules/$1/kernel/${dir}/$2.ko"
+        for path in "$base"{,.zst,.xz,.gz}; do
+            if [ -f "$path" ]; then
+                printf '%s\n' "$path"
+                return
+            fi
+        done
+    done
+    printf '/lib/modules/%s/kernel/nvidia-580-open/%s.ko\n' "$1" "$2"
+}
+
+# Stage 1 matched-pair resolver: resolves MODULE only from the first 580 tree containing BOTH
+# nvidia-modeset and nvidia-drm so Stage 1 never mixes modules across mismatched package releases.
+nv_rs_stock_580_pair_ko() { # nv_rs_stock_580_pair_ko KVER MODULE
     local dir base path modeset_ok drm_ok
     for dir in nvidia-580-open nvidia-580srv-open nvidia-580 nvidia-580srv; do
         modeset_ok=0

@@ -134,7 +134,8 @@ class DesktopStockModulesTests(unittest.TestCase):
         release_sh = Path(__file__).resolve().parents[2] / "tools/desktop_release.sh"
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
-            # Split layout: modeset in nvidia-580-open, drm in nvidia-580srv-open -> must NOT mix.
+            # Split layout: modeset in nvidia-580-open, drm in nvidia-580srv-open -> Stage 1 pair
+            # resolver must NOT mix them, while single-module lookup still finds modeset for Stage 2.
             (work / "modules/test-kernel/kernel/nvidia-580-open").mkdir(parents=True)
             (work / "modules/test-kernel/kernel/nvidia-580srv-open").mkdir(parents=True)
             (work / "modules/test-kernel/kernel/nvidia-580-open/nvidia-modeset.ko.zst").touch()
@@ -147,13 +148,15 @@ class DesktopStockModulesTests(unittest.TestCase):
                  "--ro-bind", str(release_sh), "/release.sh",
                  "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
                  "/bin/bash", "-c",
-                 '. /release.sh; nv_rs_stock_580_ko test-kernel nvidia-modeset; nv_rs_stock_580_ko test-kernel nvidia-drm'],
+                 '. /release.sh; nv_rs_stock_580_pair_ko test-kernel nvidia-modeset; '
+                 'nv_rs_stock_580_pair_ko test-kernel nvidia-drm; '
+                 'nv_rs_stock_580_ko test-kernel nvidia-modeset'],
                 capture_output=True, text=True, timeout=5, check=True,
             )
-            lines = proc.stdout.splitlines()
-            self.assertEqual(lines, [
+            self.assertEqual(proc.stdout.splitlines(), [
                 "/lib/modules/test-kernel/kernel/nvidia-580-open/nvidia-modeset.ko",
                 "/lib/modules/test-kernel/kernel/nvidia-580-open/nvidia-drm.ko",
+                "/lib/modules/test-kernel/kernel/nvidia-580-open/nvidia-modeset.ko.zst",
             ])
 
             # Adding nvidia-modeset.ko.zst to nvidia-580srv-open completes that tree -> both come from it.
@@ -166,13 +169,52 @@ class DesktopStockModulesTests(unittest.TestCase):
                  "--ro-bind", str(release_sh), "/release.sh",
                  "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
                  "/bin/bash", "-c",
-                 '. /release.sh; nv_rs_stock_580_ko test-kernel nvidia-modeset; nv_rs_stock_580_ko test-kernel nvidia-drm'],
+                 '. /release.sh; nv_rs_stock_580_pair_ko test-kernel nvidia-modeset; '
+                 'nv_rs_stock_580_pair_ko test-kernel nvidia-drm'],
                 capture_output=True, text=True, timeout=5, check=True,
             )
             self.assertEqual(proc2.stdout.splitlines(), [
                 "/lib/modules/test-kernel/kernel/nvidia-580srv-open/nvidia-modeset.ko.zst",
                 "/lib/modules/test-kernel/kernel/nvidia-580srv-open/nvidia-drm.ko.zst",
             ])
+
+    def test_stage2_discovers_server_version_without_stock_drm(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            loader = _render_boot_loader_580()
+            (work / "loader").write_text(loader)
+            (work / "cmdline").write_text("nv_rs_desktop=stage2\n")
+            stock = work / "modules/test-kernel/kernel/nvidia-580srv-open"
+            stock.mkdir(parents=True)
+            (stock / "nvidia-modeset.ko.zst").touch()
+            fw = work / "firmware/nvidia/580.196.07"
+            fw.mkdir(parents=True)
+            (fw / "gsp_ga10x.bin").touch()
+            (work / "sys/bus/pci/drivers/nvidia_rs/0000:01:00.0").mkdir(parents=True)
+            (work / "hooks").write_text(
+                "uname() { echo test-kernel; }\n"
+                "modprobe() { :; }\n"
+                "modinfo() { test -f \"$3\" && echo 580.196.07; }\n"
+                "mknod() { :; }\n"
+                "udevadm() { :; }\n"
+                "insmod() { echo \"$*\" >> /work/insmods; }\n"
+            )
+            proc = subprocess.run(
+                ["bwrap", "--unshare-all", "--die-with-parent", "--cap-drop", "ALL",
+                 "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+                 "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+                 "--dev", "/dev", "--tmpfs", "/run", "--bind", tmp, "/work",
+                 "--ro-bind", str(work / "sys"), "/sys",
+                 "--ro-bind", str(work / "cmdline"), "/proc/cmdline",
+                 "--ro-bind", str(work / "modules"), "/usr/lib/modules",
+                 "--ro-bind", str(work / "firmware"), "/usr/lib/firmware",
+                 "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
+                 "--setenv", "BASH_ENV", "/work/hooks",
+                 "/bin/bash", "/work/loader"],
+                capture_output=True, text=True, timeout=5,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("driver_version=580.196.07", (work / "insmods").read_text())
 
 
 if __name__ == "__main__":

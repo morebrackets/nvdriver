@@ -24,11 +24,10 @@ PCI_BDF="${NV_RS_PCI_TARGET:-0000:01:00.0}"
 nv_rs_desktop_lock || exit 1
 nv_rs_desktop_release "${KVER}"
 if [ "${NV_RS_FORM}" = 580 ]; then
-    STOCK_MODESET="$(nv_rs_stock_580_ko "${KVER}" nvidia-modeset)"
-    STOCK_DRM="$(nv_rs_stock_580_ko "${KVER}" nvidia-drm)"
+    STOCK_MODESET="$(nv_rs_stock_580_pair_ko "${KVER}" nvidia-modeset)"
+    STOCK_DRM="$(nv_rs_stock_580_pair_ko "${KVER}" nvidia-drm)"
     STOCK_MODESET_DIR="$(basename -- "$(dirname -- "${STOCK_MODESET}")")"
     STOCK_DRM_DIR="$(basename -- "$(dirname -- "${STOCK_DRM}")")"
-    DRIVER_VER="${NV_RS_DRIVER_VERSION:-$(modinfo -F version "${STOCK_MODESET}" 2>/dev/null || echo 580.178.04)}"
     # the dependencies are read from the canonical files this reload loads
     DEPS_MODESET="${STOCK_MODESET}"
     DEPS_DRM="${STOCK_DRM}"
@@ -63,6 +62,29 @@ STOCK_DRM="$(stage_module "${STOCK_DRM}")" || exit 1
 # the stock modules' dependencies are read from the copies this reload loads
 DEPS_MODESET="${STOCK_MODESET}"
 DEPS_DRM="${STOCK_DRM}"
+if [ "${NV_RS_FORM}" = 580 ]; then
+    # Derive and validate the 580 release from the staged private copies so a concurrent package
+    # update or mismatched NV_RS_DRIVER_VERSION override cannot separate the checked release from
+    # the bytes loaded below.
+    if [ "${STOCK_MODESET_DIR}" != "${STOCK_DRM_DIR}" ]; then
+        echo "error: stock nvidia-modeset (kernel/${STOCK_MODESET_DIR}) and nvidia-drm" \
+            "(kernel/${STOCK_DRM_DIR}) come from different trees; refusing to mix releases." >&2
+        exit 1
+    fi
+    STOCK_MODESET_VER="$(modinfo -F version "${STOCK_MODESET}" 2>/dev/null || true)"
+    STOCK_DRM_VER="$(modinfo -F version "${STOCK_DRM}" 2>/dev/null || true)"
+    DRIVER_VER="${NV_RS_DRIVER_VERSION:-${STOCK_MODESET_VER:-580.178.04}}"
+    if [ -n "${STOCK_MODESET_VER}" ] && [ "${STOCK_MODESET_VER}" != "${DRIVER_VER}" ]; then
+        echo "error: staged stock nvidia-modeset (${STOCK_MODESET_VER}) does not match selected" \
+            "release ${DRIVER_VER}; refusing to tear down the running desktop." >&2
+        exit 1
+    fi
+    if [ -n "${STOCK_DRM_VER}" ] && [ "${STOCK_DRM_VER}" != "${DRIVER_VER}" ]; then
+        echo "error: staged stock nvidia-drm (${STOCK_DRM_VER}) does not match selected" \
+            "release ${DRIVER_VER}; refusing to tear down the running desktop." >&2
+        exit 1
+    fi
+fi
 if [ "${NV_RS_FORM}" = 615 ]; then
     # The stock modules and the bridge (its NV_RS_MODESET_RELEASE as MODULE_VERSION) must be this release; checked on
     # the copies, which are the bytes installed and loaded below.
@@ -102,19 +124,6 @@ if nv_rs_hook_differs "${NV_RS_FORM}" "${DRIVER_VER}"; then
     exit 1
 fi
 if [ "${NV_RS_FORM}" = 580 ]; then
-    if [ "${STOCK_MODESET_DIR}" != "${STOCK_DRM_DIR}" ]; then
-        echo "error: stock nvidia-modeset (kernel/${STOCK_MODESET_DIR}) and nvidia-drm" \
-            "(kernel/${STOCK_DRM_DIR}) come from different trees; refusing to mix releases." >&2
-        exit 1
-    fi
-    STOCK_MODESET_VER="$(modinfo -F version "${STOCK_MODESET}" 2>/dev/null || true)"
-    STOCK_DRM_VER="$(modinfo -F version "${STOCK_DRM}" 2>/dev/null || true)"
-    if [ -n "${STOCK_MODESET_VER}" ] && [ -n "${STOCK_DRM_VER}" ] && \
-       [ "${STOCK_MODESET_VER}" != "${STOCK_DRM_VER}" ]; then
-        echo "error: stock nvidia-modeset (${STOCK_MODESET_VER}) and nvidia-drm (${STOCK_DRM_VER})" \
-            "versions differ; refusing to tear down the running desktop." >&2
-        exit 1
-    fi
     for stock_dir in "${STOCK_MODESET_DIR}" "${STOCK_DRM_DIR}"; do
         if nv_rs_hook_missing_580_dir "${stock_dir}"; then
             echo "error: the installed boot hook (${NV_RS_BOOT_HOOK}) does not resolve stock modules under" \

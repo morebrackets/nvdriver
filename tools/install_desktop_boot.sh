@@ -132,12 +132,12 @@ else
     # 580 also installs Stage 2, which loads no stock module: without readable stock modules at their canonical
     # paths, or with a dependency of theirs missing from this kernel's module tree, the install goes on and only the
     # Stage 1 entry refuses at boot, before it changes anything.
-    STOCK_MODESET_580="$(nv_rs_stock_580_ko "${KVER}" nvidia-modeset)"
+    STOCK_MODESET_580="$(nv_rs_stock_580_pair_ko "${KVER}" nvidia-modeset)"
     if [ -f "${STOCK_MODESET_580}" ]; then
         STOCK_DESC="$(dirname "${STOCK_MODESET_580}")"
     fi
     for module in nvidia-modeset nvidia-drm; do
-        if ! nv_rs_stock_deps_installed "${KVER}" "$(nv_rs_stock_580_ko "${KVER}" "${module}")" > /dev/null; then
+        if ! nv_rs_stock_deps_installed "${KVER}" "$(nv_rs_stock_580_pair_ko "${KVER}" "${module}")" > /dev/null; then
             echo "note: the Stage 1 entry will refuse to load (${module}); Stage 2 does not need it" >&2
         fi
     done
@@ -285,10 +285,15 @@ EOF
     # the shared rules, copied from tools/desktop_release.sh
     declare -f nv_rs_release_args nv_rs_stock_deps nv_rs_load_stock_deps
     if [ "${NV_RS_FORM}" = 580 ]; then
-        declare -f nv_rs_stock_580_ko nv_rs_fw_suffixes fw_file_exists nv_rs_gsp_image_present
+        declare -f nv_rs_stock_580_ko nv_rs_stock_580_pair_ko nv_rs_fw_suffixes fw_file_exists nv_rs_gsp_image_present
         cat <<'EOF'
-STOCK_MODESET="$(nv_rs_stock_580_ko "$KVER" nvidia-modeset)"
-STOCK_DRM="$(nv_rs_stock_580_ko "$KVER" nvidia-drm)"
+if [ "$STAGE" = "stage2" ]; then
+    STOCK_MODESET="$(nv_rs_stock_580_ko "$KVER" nvidia-modeset)"
+    STOCK_DRM=""
+else
+    STOCK_MODESET="$(nv_rs_stock_580_pair_ko "$KVER" nvidia-modeset)"
+    STOCK_DRM="$(nv_rs_stock_580_pair_ko "$KVER" nvidia-drm)"
+fi
 DRIVER_VER="$(modinfo -F version "$STOCK_MODESET" 2>/dev/null || echo 580.178.04)"
 if [ "$STAGE" = "stage2" ] && [ "$DRIVER_VER" != "580.178.04" ]; then
     # Stage 2 does not load stock nvidia-modeset.ko; do not let a server-layout

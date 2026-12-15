@@ -122,18 +122,13 @@ static struct pci_dev *kms_hda_sibling_get(struct nv_rs_kms_device *dev)
     return &fake_hda;
 }
 
-static int pm_runtime_get_sync(struct device *dev)
+static int pm_runtime_resume_and_get(struct device *dev)
 {
     assert(dev == &fake_hda.dev);
+    if (pm_get_rc < 0)
+        return pm_get_rc;
     pm_refcount++;
     return pm_get_rc;
-}
-
-static void pm_runtime_put_noidle(struct device *dev)
-{
-    assert(dev == &fake_hda.dev);
-    assert(pm_refcount > 0);
-    pm_refcount--;
 }
 
 static void pm_runtime_put_autosuspend(struct device *dev)

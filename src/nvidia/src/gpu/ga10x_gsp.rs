@@ -7519,7 +7519,7 @@ mod tests {
             ),
             (
                 // Function-1 sibling HDA audio controller (PCI_CLASS_MULTIMEDIA_HD_AUDIO),
-                // never the GPU PCI function, balancing pm_runtime_get_sync around ELD writes.
+                // never the GPU PCI function, balancing pm_runtime_resume_and_get around ELD writes.
                 "kernel-open/nvidia-modeset/nvidia_rs_modeset.c",
                 "pm_runtime_put_autosuspend(",
                 1,
@@ -7576,7 +7576,7 @@ mod tests {
         assert!(put.contains("pm_runtime_put_noidle(&p->pdev->dev);"));
         let modeset = include_str!("../../../../kernel-open/nvidia-modeset/nvidia_rs_modeset.c");
         let eld = glue_fn(modeset, "static u32 kms_set_eld_audio_caps_gsp(");
-        assert!(eld.contains("pm_runtime_get_sync(&hda_pdev->dev)"));
+        assert!(eld.contains("pm_runtime_resume_and_get(&hda_pdev->dev)"));
         assert!(eld.contains("pm_runtime_put_autosuspend(&hda_pdev->dev)"));
     }
 

@@ -3993,10 +3993,9 @@ static u32 kms_set_eld_audio_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 
 	hda_pdev = kms_hda_sibling_get(dev);
 	if (hda_pdev) {
-		int pm_rc = pm_runtime_get_sync(&hda_pdev->dev);
+		int pm_rc = pm_runtime_resume_and_get(&hda_pdev->dev);
 
 		if (pm_rc < 0) {
-			pm_runtime_put_noidle(&hda_pdev->dev);
 			pci_dev_put(hda_pdev);
 			return 0x00000059U; /* NV_ERR_OPERATING_SYSTEM */
 		}

@@ -6168,7 +6168,8 @@ static struct nv_rs_kms_semsurf *kms_semsurf_import(struct nv_rs_kms_device *dev
 		u32 h_dup;
 		u32 ref_mem[2] = { 0, 0 };
 
-		if (!dev || !dev->h_client || rm_client == 0 || rm_object == 0) {
+		if (!dev || !dev->h_client || rm_client == 0 || rm_object == 0 ||
+		    rm_client == dev->h_client) {
 			kms_semsurf_destroy(dev, ss);
 			return NULL;
 		}

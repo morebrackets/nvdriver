@@ -6666,16 +6666,25 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
         };
         let top = slice::from_raw_parts_mut(top_ptr, top_len);
         const MODESET_OWNER: u64 = nv_rs_core::rmapi::server::KERNEL_MODESET_OWNER;
-        // When modeset duplicates an object out of a non-modeset (userspace) RM client
-        // on behalf of an ioctl requester (e.g. DRM SEMSURF_FENCE_CTX_CREATE), enforce
-        // the requesting process's RM share policy before elevating to MODESET_OWNER so
-        // an unprivileged caller cannot import another process's live synchronization or
-        // memory object by numeric handle.
+        // When modeset duplicates an object on behalf of a userspace ioctl requester
+        // (e.g. DRM SEMSURF_FENCE_CTX_CREATE), enforce the requesting process's RM
+        // share policy before elevating to MODESET_OWNER. Also refuse unprivileged
+        // duplication of any `0x00da` semaphore surface alias owned by MODESET_OWNER
+        // itself so a caller cannot bypass requester checks by naming modeset's own
+        // `dev->h_client` and duplicated alias handle. Because the DRM import ABI
+        // carries only numeric `(rm_client, rm_object)` handles with no `/dev/nvidiactl`
+        // file descriptor, authorization intentionally relies on `Server::may_dup_from`
+        // (same TGID, CAP_SYS_ADMIN, or explicit `NV_ESC_RM_SHARE`).
         #[cfg(not(nv_rs_edu_guest))]
         if escape == 0x34 && top.len() >= 0x1c {
             let h_client_src = nv_rs_core::le::idx::u32(top, 0x0c);
             let h_object_src = nv_rs_core::le::idx::u32(top, 0x10);
-            if (&*node).server.client_owner(h_client_src) != Some(MODESET_OWNER) {
+            let src_is_modeset = (&*node).server.client_owner(h_client_src) == Some(MODESET_OWNER);
+            let src_is_semsurf = (&*node)
+                .server
+                .object(h_client_src, h_object_src)
+                .is_some_and(|obj| obj.class == nv_rs_core::rmapi::gpu::CLASS_SEMAPHORE_SURFACE);
+            if !src_is_modeset || src_is_semsurf {
                 let user_caller = Caller {
                     owner: u64::MAX,
                     pid: nv_rs_current_tgid(),
@@ -6683,9 +6692,10 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                     gpu_access: 0,
                     pinned: false,
                 };
-                if !(&*node)
-                    .server
-                    .may_dup_from(&user_caller, h_client_src, h_object_src)
+                if src_is_modeset
+                    || !(&*node)
+                        .server
+                        .may_dup_from(&user_caller, h_client_src, h_object_src)
                 {
                     nv_rs_core::le::idx::put_u32(
                         top,

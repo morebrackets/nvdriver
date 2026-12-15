@@ -73,11 +73,11 @@ enum nv_rs_kms_connector_type {
 struct device { int dummy; };
 struct pci_dev { struct device dev; };
 
+#define NV_RS_KMS_MAX_HEADS             4U
 #define NV_KMS_AUDIO_CLEANUP_ELD        (1U << 0)
 #define NV_KMS_AUDIO_CLEANUP_MUTE       (1U << 1)
 #define NV_KMS_AUDIO_CLEANUP_DP_DISABLE (1U << 2)
 
-struct nv_rs_kms_device { u32 h_client; };
 struct nv_rs_kms_head_state {
     bool hw_audio_active;
     u32  hw_audio_dpy_id;
@@ -88,6 +88,10 @@ struct nv_rs_kms_head_state {
     u32  hw_audio_cleanup_mask;
     u32  hw_audio_cleanup_dpy_id;
     u32  hw_audio_cleanup_conn_type;
+};
+struct nv_rs_kms_device {
+    u32 h_client;
+    struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
 };
 struct nv_rs_kms_head_commit {
     u32 dpy_id;
@@ -305,6 +309,35 @@ int main(void)
     kms_audio_disable_head(&dev, &hs, false);
     assert(call_count == 1 && calls[0].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_AUDIO_MUTESTREAM && calls[0].payload[8] == 1U);
     assert(hs.hw_audio_cleanup_mask == 0U && hs.hw_audio_cleanup_dpy_id == 0U);
+
+    /* 7. Live ELD refresh failure on active HDMI preserves ELD + mute cleanup bits. */
+    call_count = 0;
+    kms_audio_enable_head(&dev, 0, &hs, &commit);
+    assert(hs.hw_audio_active);
+    fail_cmd = NV0073_CMD_DFP_SET_ELD_AUDIO_CAPS;
+    call_count = 0;
+    kms_audio_enable_head(&dev, 0, &hs, &commit);
+    assert(!hs.hw_audio_active);
+    assert(hs.hw_audio_cleanup_mask == (NV_KMS_AUDIO_CLEANUP_ELD | NV_KMS_AUDIO_CLEANUP_MUTE));
+    assert(hs.hw_audio_cleanup_dpy_id == 0x00000100U);
+
+    /* Switching to another display while prior cleanup still fails keeps old display ID intact. */
+    commit.dpy_id = 0x00000200U;
+    commit.connector_type = NV_RS_KMS_CONN_DP;
+    kms_audio_enable_head(&dev, 0, &hs, &commit);
+    assert(!hs.hw_audio_active);
+    assert(hs.hw_audio_cleanup_dpy_id == 0x00000100U);
+    assert(hs.hw_audio_cleanup_mask == NV_KMS_AUDIO_CLEANUP_ELD);
+
+    /* Cross-head handoff clears stale cleanup on old head for the same dpy_id. */
+    fail_cmd = 0U;
+    dev.heads[0] = hs;
+    memset(&dev.heads[1], 0, sizeof(dev.heads[1]));
+    commit.dpy_id = 0x00000100U;
+    commit.connector_type = NV_RS_KMS_CONN_HDMI;
+    kms_audio_enable_head(&dev, 1, &dev.heads[1], &commit);
+    assert(dev.heads[1].hw_audio_active);
+    assert(dev.heads[0].hw_audio_cleanup_mask == 0U && dev.heads[0].hw_audio_cleanup_dpy_id == 0U);
 
     return 0;
 }

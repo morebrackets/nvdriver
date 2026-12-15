@@ -4053,7 +4053,7 @@ static void kms_audio_enable_head(struct nv_rs_kms_device *dev, u32 head,
 				  const struct nv_rs_kms_head_commit *commit)
 {
 	u32 st_stream = 0U, st_eld = 0U, progressed_mask = 0U;
-	u32 max_freq;
+	u32 max_freq, i;
 
 	if (!dev || !hs || !commit || commit->dpy_id == 0U ||
 	    commit->audio_eld_len == 0U)
@@ -4062,10 +4062,47 @@ static void kms_audio_enable_head(struct nv_rs_kms_device *dev, u32 head,
 	    commit->connector_type != NV_RS_KMS_CONN_DP)
 		return;
 
+	/* Retiring/handing off the same connector to another head clears any stale
+	 * audio ownership or deferred cleanup on the previous head so it cannot
+	 * later mute or invalidate ELD on this active display. */
+	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
+		struct nv_rs_kms_head_state *other = &dev->heads[i];
+
+		if (other == hs)
+			continue;
+		if (other->hw_audio_active && other->hw_audio_dpy_id == commit->dpy_id) {
+			other->hw_audio_active = false;
+			other->hw_audio_dpy_id = 0U;
+			other->hw_audio_conn_type = NV_RS_KMS_CONN_UNKNOWN;
+			other->hw_audio_eld_len = 0U;
+			other->hw_audio_max_freq = 0U;
+		}
+		if (other->hw_audio_cleanup_mask != 0U &&
+		    other->hw_audio_cleanup_dpy_id == commit->dpy_id) {
+			other->hw_audio_cleanup_mask = 0U;
+			other->hw_audio_cleanup_dpy_id = 0U;
+			other->hw_audio_cleanup_conn_type = NV_RS_KMS_CONN_UNKNOWN;
+		}
+	}
+
 	if ((hs->hw_audio_active && hs->hw_audio_dpy_id != commit->dpy_id) ||
 	    (hs->hw_audio_cleanup_mask != 0U &&
-	     hs->hw_audio_cleanup_dpy_id != commit->dpy_id))
+	     hs->hw_audio_cleanup_dpy_id != commit->dpy_id)) {
 		kms_audio_disable_head(dev, hs, false);
+		/* Keep unresolved cleanup associated with the previous display
+		 * rather than overwriting its display ID with the new one. */
+		if (hs->hw_audio_cleanup_mask != 0U &&
+		    hs->hw_audio_cleanup_dpy_id != commit->dpy_id)
+			return;
+	}
+
+	/* If this display already had active audio (e.g. live ELD refresh), retain
+	 * full teardown obligations if the refresh fails partway through. */
+	if (hs->hw_audio_active && hs->hw_audio_dpy_id == commit->dpy_id) {
+		progressed_mask |= NV_KMS_AUDIO_CLEANUP_ELD | NV_KMS_AUDIO_CLEANUP_MUTE;
+		if (hs->hw_audio_conn_type == NV_RS_KMS_CONN_DP)
+			progressed_mask |= NV_KMS_AUDIO_CLEANUP_DP_DISABLE;
+	}
 
 	max_freq = (commit->audio_max_freq >= 1U && commit->audio_max_freq <= 7U) ?
 		   (u32)commit->audio_max_freq : 3U;
@@ -5936,14 +5973,6 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	if (needs_modeset && commit->mode.hdisplay > 0 && commit->mode.vdisplay > 0) {
 		const struct nv_rs_kms_mode_timings *m = &commit->mode;
 		bool is_c67d_plus = dev->caps.core_channel_class >= 0xc67dU;
-
-		if (hs->hw_audio_active || hs->hw_audio_cleanup_mask != 0U) {
-			u32 cur_dpy = hs->hw_audio_active ?
-				      hs->hw_audio_dpy_id :
-				      hs->hw_audio_cleanup_dpy_id;
-			kms_audio_disable_head(dev, hs,
-					       cur_dpy == commit->dpy_id);
-		}
 		/* Turing (C57D) already validates the format, usage and usage-bounds
 		 * words the way C67D does: the older encodings below are rejected with a
 		 * display command error on TU106, so the new ones must not be gated on
@@ -5998,6 +6027,15 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		}
 		if (!kms_hw_quiesce_heads_for_enable(dev, head, commit->dpy_id))
 			return -EBUSY;
+		/* Tear down prior audio only after mode validation and Core quiesce succeed
+		 * so a rejected or busy modeset never interrupts currently running audio. */
+		if (hs->hw_audio_active || hs->hw_audio_cleanup_mask != 0U) {
+			u32 cur_dpy = hs->hw_audio_active ?
+				      hs->hw_audio_dpy_id :
+				      hs->hw_audio_cleanup_dpy_id;
+			kms_audio_disable_head(dev, hs,
+					       cur_dpy == commit->dpy_id);
+		}
 		/* Reusing commit->dpy_id invalidates any prior disconnect observation. */
 		if (commit->dpy_id != 0U) {
 			dev->dsc_disconnected_mask &= ~commit->dpy_id;

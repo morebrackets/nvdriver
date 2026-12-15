@@ -216,6 +216,32 @@ class DesktopStockModulesTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn("driver_version=580.196.07", (work / "insmods").read_text())
 
+    def test_gsp_image_present_maps_non_196_580_releases_to_580_178_04(self) -> None:
+        release_sh = Path(__file__).resolve().parents[2] / "tools/desktop_release.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            # Only 580.178.04 firmware exists (no 580.126.09 directory).
+            fw = work / "firmware/nvidia/580.178.04"
+            fw.mkdir(parents=True)
+            (fw / "gsp_ga10x.bin").touch()
+            for ver, expected_rc in (
+                ("580.126.09", 0),  # maps to 580.178.04 -> present
+                ("580.178.04", 0),  # present
+                ("580.196.07", 1),  # stays 580.196.07 -> absent
+            ):
+                proc = subprocess.run(
+                    ["bwrap", "--unshare-all", "--die-with-parent", "--cap-drop", "ALL",
+                     "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+                     "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+                     "--ro-bind", str(work / "firmware"), "/usr/lib/firmware",
+                     "--ro-bind", str(release_sh), "/release.sh",
+                     "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
+                     "/bin/bash", "-c",
+                     f'. /release.sh; nv_rs_gsp_image_present test-kernel "{ver}" 0000:01:00.0'],
+                    capture_output=True, text=True, timeout=5,
+                )
+                self.assertEqual(proc.returncode, expected_rc, (ver, proc.stderr))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -412,9 +412,15 @@ nv_rs_hook_missing_580_dir() { # nv_rs_hook_missing_580_dir STOCK_DIR
 # 0 when a kernel-loadable GSP-RM firmware file for VER matching PCI_BDF's chip family is
 # found by fw_file_exists; 2 when only a compressed file exists and kernel decompression
 # support is unknown (preserving fw_file_exists's note on stderr); 1 when absent.
+# Maps 580.x driver versions onto the exact GSP-RM release directory the R580 runtime loads
+# (`580.196.07` for 580.196.07, `580.178.04` for all other 580.x releases; see ga10x_gsp.rs).
 nv_rs_gsp_image_present() { # nv_rs_gsp_image_present KVER VER PCI_BDF
-    local kver="$1" ver="$2" bdf="$3" dev_id=0 sub name rc unknown=0
+    local kver="$1" ver="$2" bdf="$3" fw_ver="$2" dev_id=0 sub name rc unknown=0
     local names=(gsp_ga10x.bin gsp_tu10x.bin)
+    case "${ver}" in
+        580.196.07) fw_ver="580.196.07" ;;
+        580.*)      fw_ver="580.178.04" ;;
+    esac
     if [ -r "/sys/bus/pci/devices/${bdf}/device" ]; then
         dev_id=$(( $(cat "/sys/bus/pci/devices/${bdf}/device" 2>/dev/null || echo 0) ))
         if [ "${dev_id}" -ge $((0x1e00)) ] && [ "${dev_id}" -le $((0x21ff)) ]; then
@@ -426,7 +432,7 @@ nv_rs_gsp_image_present() { # nv_rs_gsp_image_present KVER VER PCI_BDF
     for sub in nvidia nvdriver; do
         for name in "${names[@]}"; do
             rc=0
-            fw_file_exists "${kver}" "${sub}/${ver}/${name}" || rc=$?
+            fw_file_exists "${kver}" "${sub}/${fw_ver}/${name}" || rc=$?
             case "${rc}" in
                 0) return 0 ;;
                 2) unknown=1 ;;

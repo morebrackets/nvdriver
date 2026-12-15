@@ -567,6 +567,11 @@ def ensure_all_vfio_bound(
         sys_root=sys_root,
         audio_bdfs=audio_bdfs,
     )
+    separate_audio: set[str] = set()
+    for bdf, aud in (audio_bdfs or {}).items():
+        gpu_grp = sys_root / "bus/pci/devices" / bdf / "iommu_group/devices"
+        if not (gpu_grp / aud).exists():
+            separate_audio.add(aud)
 
     # Bind every validated same-slot member to vfio-pci so VFIO group ownership succeeds.
     for bindable in plans:
@@ -575,6 +580,12 @@ def ensure_all_vfio_bound(
             if drv == "vfio-pci":
                 continue
             if drv is not None:
+                if dev in separate_audio:
+                    raise RuntimeError(
+                        f"refusing to unbind separately grouped audio {dev} from host driver "
+                        f"'{drv}' (acquired after preflight); bind {dev} to vfio-pci manually "
+                        "first or omit --pass-audio"
+                    )
                 sh(f"echo {dev} | sudo tee /sys/bus/pci/drivers/{drv}/unbind >/dev/null")
 
             if not (sys_root / "bus/pci/drivers/vfio-pci").exists():

@@ -78,7 +78,7 @@ class DesktopStockModulesTests(unittest.TestCase):
             (stock / "nvidia-drm.ko.zst").touch()
             fw = work / "firmware/nvidia/580.178.04"
             fw.mkdir(parents=True)
-            (fw / "gsp_ga10x.bin.zst").touch()
+            (fw / "gsp_ga10x.bin").touch()
             (work / "sys/bus/pci/drivers/nvidia_rs/0000:01:00.0").mkdir(parents=True)
             (work / "hooks").write_text(
                 "uname() { echo test-kernel; }\n"

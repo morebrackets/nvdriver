@@ -285,7 +285,7 @@ EOF
     # the shared rules, copied from tools/desktop_release.sh
     declare -f nv_rs_release_args nv_rs_stock_deps nv_rs_load_stock_deps
     if [ "${NV_RS_FORM}" = 580 ]; then
-        declare -f nv_rs_stock_580_ko nv_rs_gsp_image_present
+        declare -f nv_rs_stock_580_ko nv_rs_fw_suffixes fw_file_exists nv_rs_gsp_image_present
         cat <<'EOF'
 STOCK_MODESET="$(nv_rs_stock_580_ko "$KVER" nvidia-modeset)"
 STOCK_DRM="$(nv_rs_stock_580_ko "$KVER" nvidia-drm)"
@@ -294,8 +294,8 @@ if [ "$STAGE" = "stage2" ] && [ "$DRIVER_VER" != "580.178.04" ]; then
     # Stage 2 does not load stock nvidia-modeset.ko; do not let a server-layout
     # stock module pin a 580.x version whose target-GPU GSP-RM image is absent
     # when the default 580.178.04 image is installed in any firmware store.
-    if ! nv_rs_gsp_image_present "${DRIVER_VER}" "${PCI_BDF}" && \
-       nv_rs_gsp_image_present "580.178.04" "${PCI_BDF}"; then
+    if ! nv_rs_gsp_image_present "${KVER}" "${DRIVER_VER}" "${PCI_BDF}" && \
+       nv_rs_gsp_image_present "${KVER}" "580.178.04" "${PCI_BDF}"; then
         DRIVER_VER="580.178.04"
     fi
 fi

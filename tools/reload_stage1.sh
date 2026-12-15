@@ -111,7 +111,7 @@ if [ "${NV_RS_FORM}" = 580 ]; then
     done
     if [ "${STOCK_MODESET_DIR}" != "nvidia-580-open" ] && \
        [ "${NV_RS_ALLOW_MISSING_FW:-0}" != "1" ] && \
-       ! nv_rs_gsp_image_present "${DRIVER_VER}" "${PCI_BDF}"; then
+       ! nv_rs_gsp_image_present "${KVER}" "${DRIVER_VER}" "${PCI_BDF}"; then
         echo "error: GSP-RM ${DRIVER_VER} firmware not found for ${PCI_BDF} (needed by Stage 1 under" \
             "kernel/${STOCK_MODESET_DIR}); refusing to tear down the running desktop" \
             "(set NV_RS_ALLOW_MISSING_FW=1 to override)." >&2
